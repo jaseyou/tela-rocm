@@ -136,6 +136,140 @@ void test_conv3d_causal_stride2_active(cudaStream_t stream) {
   require(max_abs < 0.05, "conv3d stride_t=2 INITIALIZING+ACTIVE max_abs=" + std::to_string(max_abs));
 }
 
+void test_conv3d_all_paths(cudaStream_t stream) {
+  struct Case {
+    const char* name;
+    int t;
+    int h_in;
+    int w_in;
+    int c_in;
+    int c_out;
+    int kt;
+    int pad_t;
+    int pad_t_back;
+    bool rep_first;
+    bool near_up2x;
+    bool has_bias;
+    bool inplace_res;
+  };
+  const Case cases[] = {
+      {"c_in12_rep_first", 3, 6, 8, 12, 32, 3, 2, 0, true, false, true, false},
+      {"near_up2x_inplace_res", 4, 4, 6, 32, 24, 3, 2, 0, true, true, true, true},
+      {"scalar_cout_tail_pad", 3, 5, 7, 16, 19, 3, 1, 1, false, false, false, true},
+  };
+  std::mt19937 rng(20261215);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  for (const Case& cs : cases) {
+    const int h_out = cs.near_up2x ? (cs.h_in * 2) : cs.h_in;
+    const int w_out = cs.near_up2x ? (cs.w_in * 2) : cs.w_in;
+    const int h_lim = cs.near_up2x ? (cs.h_in * 2) : cs.h_in;
+    const int w_lim = cs.near_up2x ? (cs.w_in * 2) : cs.w_in;
+
+    std::vector<__nv_bfloat16> x_bf16(std::size_t(cs.t) * cs.h_in * cs.w_in * cs.c_in);
+    std::vector<double> x_f64(x_bf16.size());
+    for (std::size_t i = 0; i < x_bf16.size(); ++i) {
+      x_bf16[i] = __float2bfloat16_rn(dist(rng));
+      x_f64[i] = double(__bfloat162float(x_bf16[i]));
+    }
+    std::vector<__nv_bfloat16> w_bf16(std::size_t(cs.kt) * cs.c_out * 9 * cs.c_in);
+    std::vector<double> w_f64(w_bf16.size());
+    for (std::size_t i = 0; i < w_bf16.size(); ++i) {
+      w_bf16[i] = __float2bfloat16_rn(dist(rng) * 0.15f);
+      w_f64[i] = double(__bfloat162float(w_bf16[i]));
+    }
+    std::vector<float> b_f32(cs.c_out, 0.0f);
+    if (cs.has_bias) {
+      for (float& v : b_f32) v = dist(rng) * 0.2f;
+    }
+    const std::size_t out_elems = std::size_t(cs.t) * h_out * w_out * cs.c_out;
+    std::vector<__nv_bfloat16> res_bf16(out_elems);
+    std::vector<double> res_f64(out_elems, 0.0);
+    if (cs.inplace_res) {
+      for (std::size_t i = 0; i < out_elems; ++i) {
+        res_bf16[i] = __float2bfloat16_rn(dist(rng));
+        res_f64[i] = double(__bfloat162float(res_bf16[i]));
+      }
+    }
+
+    std::vector<double> ref(out_elems, 0.0);
+    for (int to = 0; to < cs.t; ++to) {
+      for (int oh = 0; oh < h_out; ++oh) {
+        for (int ow = 0; ow < w_out; ++ow) {
+          for (int co = 0; co < cs.c_out; ++co) {
+            const std::size_t oi = ((std::size_t(to) * h_out + oh) * w_out + ow) * cs.c_out + co;
+            double acc = (cs.has_bias ? double(b_f32[co]) : 0.0) + (cs.inplace_res ? res_f64[oi] : 0.0);
+            for (int dt = 0; dt < cs.kt; ++dt) {
+              const int src_t = to - cs.pad_t + dt;
+              int tf = -1;
+              if (src_t >= 0 && src_t < cs.t) tf = src_t;
+              else if (src_t < 0 && cs.rep_first) tf = 0;
+              if (tf < 0) continue;
+              for (int kh = 0; kh < 3; ++kh) {
+                for (int kw = 0; kw < 3; ++kw) {
+                  const int ih = oh - 1 + kh;
+                  const int iw = ow - 1 + kw;
+                  if (ih < 0 || ih >= h_lim || iw < 0 || iw >= w_lim) continue;
+                  const int ih_s = cs.near_up2x ? (ih >> 1) : ih;
+                  const int iw_s = cs.near_up2x ? (iw >> 1) : iw;
+                  const std::size_t x_base = ((std::size_t(tf) * cs.h_in + ih_s) * cs.w_in + iw_s) * cs.c_in;
+                  const std::size_t w_base = ((((std::size_t(dt) * cs.c_out + co) * 3 + kh) * 3 + kw) * cs.c_in);
+                  for (int ci = 0; ci < cs.c_in; ++ci) acc += x_f64[x_base + ci] * w_f64[w_base + ci];
+                }
+              }
+            }
+            ref[oi] = acc;
+          }
+        }
+      }
+    }
+
+    Arena d_x, d_w, d_b, d_out;
+    d_x.resize(x_bf16.size() * sizeof(__nv_bfloat16));
+    d_w.resize(w_bf16.size() * sizeof(__nv_bfloat16));
+    d_b.resize(b_f32.size() * sizeof(float));
+    d_out.resize(out_elems * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.at(0), x_bf16.data(), x_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_w.at(0), w_bf16.data(), w_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+    if (cs.has_bias) CUDA_CHECK(cudaMemcpyAsync(d_b.at(0), b_f32.data(), b_f32.size() * 4, cudaMemcpyHostToDevice, stream));
+    if (cs.inplace_res) CUDA_CHECK(cudaMemcpyAsync(d_out.at(0), res_bf16.data(), out_elems * 2, cudaMemcpyHostToDevice, stream));
+
+    conv::Conv3dParams cp{};
+    cp.x = reinterpret_cast<const __nv_bfloat16*>(d_x.at(0));
+    cp.weight = reinterpret_cast<const __nv_bfloat16*>(d_w.at(0));
+    cp.bias = cs.has_bias ? reinterpret_cast<const float*>(d_b.at(0)) : nullptr;
+    cp.residual = cs.inplace_res ? reinterpret_cast<const __nv_bfloat16*>(d_out.at(0)) : nullptr;
+    cp.out = reinterpret_cast<__nv_bfloat16*>(d_out.at(0));
+    cp.frames = cs.t;
+    cp.frames_in = cs.t;
+    cp.h_in = cs.h_in;
+    cp.w_in = cs.w_in;
+    cp.h_out = h_out;
+    cp.w_out = w_out;
+    cp.c_in = cs.c_in;
+    cp.c_out = cs.c_out;
+    cp.kt = cs.kt;
+    cp.stride = 1;
+    cp.pad_top = 1;
+    cp.pad_left = 1;
+    cp.nearest_up_2x = cs.near_up2x;
+    cp.stride_t = 1;
+    cp.replicate_first_frame = cs.rep_first;
+    cp.pad_t = cs.pad_t;
+    cp.pad_t_back = cs.pad_t_back;
+    conv::conv3d_bf16(cp, stream);
+
+    std::vector<__nv_bfloat16> got(out_elems);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_out.at(0), out_elems * 2, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < out_elems; ++i)
+      max_abs = std::max(max_abs, std::abs(double(__bfloat162float(got[i])) - ref[i]));
+    require(max_abs < 0.03, std::string("conv3d_all_paths ") + cs.name + " max_abs=" + std::to_string(max_abs));
+  }
+}
+
 void test_ada_and_patchify(cudaStream_t stream) {
   constexpr int D = 256;
   std::mt19937 rng(42);
@@ -393,6 +527,7 @@ int main() {
   return check::run("seedvr2_ops", [] {
     gpu::Stream stream = gpu::Stream::create(false);
     test_conv3d_causal_stride2_active(stream);
+    test_conv3d_all_paths(stream);
     test_ada_and_patchify(stream);
     test_window_attention_rope(RopeKind::mm_lang_3d, 3, 6, 8, 5, stream);
     test_window_attention_rope(RopeKind::pixel_3d, 1, 6, 8, 5, stream);

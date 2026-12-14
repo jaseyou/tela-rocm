@@ -6,6 +6,10 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
+#if defined(TELA_ROCM)
+#include "kernels/linear/blas.h"
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -508,6 +512,441 @@ __global__ void im2col_3d_kernel(const __nv_bfloat16* __restrict__ x, const __nv
   col[idx] = fptr ? fptr[(std::size_t(ih) * w_in + iw) * channels + c] : from_f32<__nv_bfloat16>(0.0f);
 }
 
+#if defined(TELA_ROCM)
+
+constexpr int k_rocm_conv3d_threads = 256;
+constexpr int k_rocm_max_batch_frames = 32;
+
+struct RocmFramePtrBatch {
+  const __nv_bfloat16* ptrs[k_rocm_max_batch_frames];
+};
+
+// 单帧空间分块向量化 im2col（128-bit 搬 8 个 BF16，或 c_in==12 时 64-bit 搬 4 个 BF16）
+template <typename VecT, bool NearUp2x>
+__global__ void rocm_im2col_2d_slice_kernel(const __nv_bfloat16* __restrict__ fptr, __nv_bfloat16* __restrict__ col,
+                                            int hw_begin, int m_cur, int h_in, int w_in, int w_out, int c_in,
+                                            int vec_c, int stride, int pad_top, int pad_left) {
+  const std::size_t row_vecs = std::size_t(9) * vec_c;
+  const std::size_t total = std::size_t(m_cur) * row_vecs;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int vc = static_cast<int>(idx % vec_c);
+  std::size_t rem = idx / vec_c;
+  const int tap = static_cast<int>(rem % 9);
+  const int local_r = static_cast<int>(rem / 9);
+
+  const int ghw = hw_begin + local_r;
+  const int oh = ghw / w_out;
+  const int ow = ghw - oh * w_out;
+  const int kh = tap / 3;
+  const int kw = tap - kh * 3;
+
+  int ih_src = 0, iw_src = 0;
+  bool ok = false;
+  if constexpr (NearUp2x) {
+    const int ih = oh - 1 + kh;
+    const int iw = ow - 1 + kw;
+    ok = (ih >= 0 && ih < h_in * 2 && iw >= 0 && iw < w_in * 2);
+    ih_src = ih >> 1;
+    iw_src = iw >> 1;
+  } else {
+    ih_src = oh * stride - pad_top + kh;
+    iw_src = ow * stride - pad_left + kw;
+    ok = (ih_src >= 0 && ih_src < h_in && iw_src >= 0 && iw_src < w_in);
+  }
+
+  auto* col_vec = reinterpret_cast<VecT*>(col);
+  if (ok) {
+    const auto* src_vec = reinterpret_cast<const VecT*>(fptr + (std::size_t(ih_src) * w_in + iw_src) * c_in);
+    col_vec[idx] = src_vec[vc];
+  } else {
+    col_vec[idx] = VecT{};
+  }
+}
+
+// 多帧合批向量化 im2col（面向小分辨率高帧数层，降低发射开销并喂饱 rocBLAS）
+template <typename VecT, bool NearUp2x>
+__global__ void rocm_im2col_multiframe_dt_kernel(RocmFramePtrBatch fb, __nv_bfloat16* __restrict__ col, int f_cur,
+                                                 int hw_out, int h_in, int w_in, int w_out, int c_in, int vec_c,
+                                                 int stride, int pad_top, int pad_left) {
+  const std::size_t row_vecs = std::size_t(9) * vec_c;
+  const std::size_t total = std::size_t(f_cur) * hw_out * row_vecs;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int vc = static_cast<int>(idx % vec_c);
+  std::size_t rem = idx / vec_c;
+  const int tap = static_cast<int>(rem % 9);
+  const int local_r = static_cast<int>(rem / 9);
+
+  const int lf = local_r / hw_out;
+  const __nv_bfloat16* fptr = fb.ptrs[lf];
+  auto* col_vec = reinterpret_cast<VecT*>(col);
+  if (fptr == nullptr) {
+    col_vec[idx] = VecT{};
+    return;
+  }
+
+  const int ghw = local_r - lf * hw_out;
+  const int oh = ghw / w_out;
+  const int ow = ghw - oh * w_out;
+  const int kh = tap / 3;
+  const int kw = tap - kh * 3;
+
+  int ih_src = 0, iw_src = 0;
+  bool ok = false;
+  if constexpr (NearUp2x) {
+    const int ih = oh - 1 + kh;
+    const int iw = ow - 1 + kw;
+    ok = (ih >= 0 && ih < h_in * 2 && iw >= 0 && iw < w_in * 2);
+    ih_src = ih >> 1;
+    iw_src = iw >> 1;
+  } else {
+    ih_src = oh * stride - pad_top + kh;
+    iw_src = ow * stride - pad_left + kw;
+    ok = (ih_src >= 0 && ih_src < h_in && iw_src >= 0 && iw_src < w_in);
+  }
+
+  if (ok) {
+    const auto* src_vec = reinterpret_cast<const VecT*>(fptr + (std::size_t(ih_src) * w_in + iw_src) * c_in);
+    col_vec[idx] = src_vec[vc];
+  } else {
+    col_vec[idx] = VecT{};
+  }
+}
+
+// 128-bit 向量化尾处理：FP32 累加结果 + FP32 偏置 + BF16 残差（允许 residual == out）写回 BF16
+__global__ void rocm_conv3d_epilogue_vec8_kernel(const float* __restrict__ acc, const float* __restrict__ bias,
+                                                 const __nv_bfloat16* __restrict__ residual,
+                                                 __nv_bfloat16* __restrict__ out, int m_rows, int c_out) {
+  const int vec_n = c_out >> 3;
+  const std::size_t total = std::size_t(m_rows) * vec_n;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int vn = static_cast<int>(idx % vec_n);
+  const int col = vn << 3;
+  const std::size_t base = idx << 3;
+
+  float v[8];
+  if (acc != nullptr) {
+    const float4 a0 = *reinterpret_cast<const float4*>(acc + base);
+    const float4 a1 = *reinterpret_cast<const float4*>(acc + base + 4);
+    v[0] = a0.x; v[1] = a0.y; v[2] = a0.z; v[3] = a0.w;
+    v[4] = a1.x; v[5] = a1.y; v[6] = a1.z; v[7] = a1.w;
+  } else {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = 0.0f;
+  }
+  if (bias != nullptr) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] += bias[col + k];
+  }
+  if (residual != nullptr) {
+    float r[8];
+    kernels::unpack_bf16x8(*reinterpret_cast<const uint4*>(residual + base), r);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] += r[k];
+  }
+  *reinterpret_cast<uint4*>(out + base) = kernels::pack_bf16x8(v);
+}
+
+__global__ void rocm_conv3d_epilogue_scalar_kernel(const float* __restrict__ acc, const float* __restrict__ bias,
+                                                   const __nv_bfloat16* __restrict__ residual,
+                                                   __nv_bfloat16* __restrict__ out, int m_rows, int c_out) {
+  const std::size_t total = std::size_t(m_rows) * c_out;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int col = static_cast<int>(idx % c_out);
+  float val = (acc != nullptr) ? acc[idx] : 0.0f;
+  if (bias != nullptr) val += bias[col];
+  if (residual != nullptr) val += to_f32(residual[idx]);
+  out[idx] = from_f32<__nv_bfloat16>(val);
+}
+
+struct RocmConv3dScratch {
+  void* col = nullptr;
+  std::size_t col_bytes = 0;
+  void* acc = nullptr;
+  std::size_t acc_bytes = 0;
+  int dev = -1;
+
+  void release() noexcept {
+    if (col) {
+      (void)cudaFree(col);
+      col = nullptr;
+      col_bytes = 0;
+    }
+    if (acc) {
+      (void)cudaFree(acc);
+      acc = nullptr;
+      acc_bytes = 0;
+    }
+    dev = -1;
+  }
+
+  ~RocmConv3dScratch() { release(); }
+
+  bool ensure(int cur_dev, std::size_t need_col, std::size_t need_acc, bool capturing, cudaStream_t stream) {
+    if (dev != -1 && dev != cur_dev) {
+      if (capturing) return false;
+      release();
+    }
+    if (need_col <= col_bytes && need_acc <= acc_bytes && (dev == cur_dev || (col == nullptr && acc == nullptr))) {
+      return true;
+    }
+    if (capturing) return false;
+
+    if (need_col > col_bytes) {
+      if (col) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        (void)cudaFree(col);
+        col = nullptr;
+        col_bytes = 0;
+      }
+      const std::size_t alloc_b = round_up(need_col, std::size_t(1 << 20));
+      CUDA_CHECK(cudaMalloc(&col, alloc_b));
+      col_bytes = alloc_b;
+      dev = cur_dev;
+    }
+    if (need_acc > acc_bytes) {
+      if (acc) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        (void)cudaFree(acc);
+        acc = nullptr;
+        acc_bytes = 0;
+      }
+      const std::size_t alloc_b = round_up(need_acc, std::size_t(1 << 20));
+      CUDA_CHECK(cudaMalloc(&acc, alloc_b));
+      acc_bytes = alloc_b;
+      dev = cur_dev;
+    }
+    return true;
+  }
+};
+
+RocmConv3dScratch& rocm_conv3d_scratch() {
+  thread_local RocmConv3dScratch s;
+  return s;
+}
+
+bool rocm_conv3d_force_implicit() noexcept {
+  static const bool force = [] {
+    const char* v = std::getenv("TELA_ROCM_CONV3D_IMPLICIT");
+    return v != nullptr && v[0] == '1';
+  }();
+  return force;
+}
+
+// 尝试使用 ROCm L3 驻留分块 im2col + rocBLAS BF16->FP32 WMMA GEMM；图捕获且未预分配时返回 false 回退旧核
+bool try_rocm_conv3d_bf16(const Conv3dParams& p, int eff_frames_in, int eff_pad_t, cudaStream_t stream) {
+  if (rocm_conv3d_force_implicit()) return false;
+
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
+
+  int cur_dev = 0;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess) cur_dev = 0;
+
+  const int hw_out = p.h_out * p.w_out;
+  const int k_dt = 9 * p.c_in;
+  const std::size_t col_row_bytes = std::size_t(k_dt) * sizeof(__nv_bfloat16);
+  const std::size_t acc_row_bytes = std::size_t(p.c_out) * sizeof(float);
+
+  // 目标将 col(<=36 MiB) + acc(<=16 MiB) 控制在 52 MiB 以内，热驻留 RDNA4 64 MiB Infinity Cache 避免击穿
+  std::size_t col_budget = std::size_t(36) << 20;
+  std::size_t acc_budget = std::size_t(16) << 20;
+
+  RocmConv3dScratch& sc = rocm_conv3d_scratch();
+  const std::size_t total_rows = std::size_t(p.frames) * hw_out;
+  const std::size_t max_possible_col = total_rows * col_row_bytes;
+  const std::size_t max_possible_acc = total_rows * acc_row_bytes;
+  if (!capturing && (sc.dev != cur_dev || std::min(col_budget, max_possible_col) > sc.col_bytes ||
+                     std::min(acc_budget, max_possible_acc) > sc.acc_bytes)) {
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
+      const std::size_t safe_total = std::max<std::size_t>(std::size_t(4) << 20, free_b / 4);
+      if (safe_total < col_budget + acc_budget) {
+        col_budget = std::max<std::size_t>(std::size_t(2) << 20, (safe_total * 2) / 3);
+        acc_budget = std::max<std::size_t>(std::size_t(2) << 20, safe_total - col_budget);
+      }
+    }
+  }
+
+  int m_chunk = static_cast<int>(std::min(col_budget / col_row_bytes, acc_budget / acc_row_bytes));
+  if (m_chunk >= 64) {
+    m_chunk &= ~63;
+  } else {
+    m_chunk = std::max(1, m_chunk);
+  }
+  const int m_need = static_cast<int>(std::min<std::size_t>(total_rows, std::size_t(m_chunk)));
+  if (!sc.ensure(cur_dev, std::size_t(m_need) * col_row_bytes, std::size_t(m_need) * acc_row_bytes, capturing, stream)) {
+    return false;
+  }
+
+  auto* col_buf = reinterpret_cast<__nv_bfloat16*>(sc.col);
+  auto* acc_buf = reinterpret_cast<float*>(sc.acc);
+
+  const std::size_t in_frame = std::size_t(p.h_in) * p.w_in * p.c_in;
+  const std::size_t out_frame = std::size_t(hw_out) * p.c_out;
+  const std::size_t dt_stride = std::size_t(p.c_out) * k_dt;
+  const bool is_c12 = (p.c_in == k_patch_channels);
+
+  auto resolve_frame = [&](int to, int dt) -> const __nv_bfloat16* {
+    const int src_t = to * p.stride_t - eff_pad_t + dt;
+    if (src_t >= 0 && src_t < eff_frames_in) return p.x + std::size_t(src_t) * in_frame;
+    if (src_t >= eff_frames_in) return nullptr;
+    if (src_t + p.c_len >= 0) return p.cache + std::size_t(src_t + p.c_len) * in_frame;
+    if (p.replicate_first_frame) return p.x;
+    return nullptr;
+  };
+
+  auto launch_epilogue = [&](const float* acc_ptr, const __nv_bfloat16* res_ptr, __nv_bfloat16* out_ptr, int m_cur) {
+    const bool use_vec8 = (p.c_out % 8 == 0) && is_aligned16(out_ptr) && (res_ptr == nullptr || is_aligned16(res_ptr));
+    if (use_vec8) {
+      const std::size_t total_v = std::size_t(m_cur) * (p.c_out >> 3);
+      rocm_conv3d_epilogue_vec8_kernel<<<blocks_for(total_v, k_rocm_conv3d_threads), k_rocm_conv3d_threads, 0, stream>>>(
+          acc_ptr, p.bias, res_ptr, out_ptr, m_cur, p.c_out);
+    } else {
+      const std::size_t total_s = std::size_t(m_cur) * p.c_out;
+      rocm_conv3d_epilogue_scalar_kernel<<<blocks_for(total_s, k_rocm_conv3d_threads), k_rocm_conv3d_threads, 0,
+                                           stream>>>(acc_ptr, p.bias, res_ptr, out_ptr, m_cur, p.c_out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  };
+
+  auto launch_gemm = [&](int dt, int m_cur, bool accumulate) {
+    linear::DenseGemm g{};
+    g.w = p.weight + std::size_t(dt) * dt_stride;
+    g.x = col_buf;
+    g.y = acc_buf;
+    g.m = m_cur;
+    g.n = p.c_out;
+    g.k = k_dt;
+    g.ab_type = CUDA_R_16BF;
+    g.cd_type = CUDA_R_32F;
+    g.compute = CUBLAS_COMPUTE_32F;
+    g.alpha = 1.0f;
+    g.beta = accumulate ? 1.0f : 0.0f;
+    g.trans_w = true;
+    g.trans_x = false;
+    linear::dense_gemm(g, stream);
+  };
+
+  auto run_im2col_slice = [&](const __nv_bfloat16* fptr, int hw0, int m_cur) {
+    if (is_c12) {
+      const int vec_c = p.c_in / 4;
+      const std::size_t total = std::size_t(m_cur) * 9 * vec_c;
+      rocm_im2col_2d_slice_kernel<uint2, false><<<blocks_for(total, k_rocm_conv3d_threads), k_rocm_conv3d_threads, 0,
+                                                  stream>>>(fptr, col_buf, hw0, m_cur, p.h_in, p.w_in, p.w_out, p.c_in,
+                                                            vec_c, p.stride, p.pad_top, p.pad_left);
+    } else {
+      const int vec_c = p.c_in / 8;
+      const std::size_t total = std::size_t(m_cur) * 9 * vec_c;
+      if (p.nearest_up_2x) {
+        rocm_im2col_2d_slice_kernel<uint4, true><<<blocks_for(total, k_rocm_conv3d_threads), k_rocm_conv3d_threads, 0,
+                                                   stream>>>(fptr, col_buf, hw0, m_cur, p.h_in, p.w_in, p.w_out, p.c_in,
+                                                             vec_c, p.stride, p.pad_top, p.pad_left);
+      } else {
+        rocm_im2col_2d_slice_kernel<uint4, false><<<blocks_for(total, k_rocm_conv3d_threads), k_rocm_conv3d_threads, 0,
+                                                    stream>>>(fptr, col_buf, hw0, m_cur, p.h_in, p.w_in, p.w_out,
+                                                              p.c_in, vec_c, p.stride, p.pad_top, p.pad_left);
+      }
+    }
+    CUDA_CHECK(cudaGetLastError());
+  };
+
+  auto run_im2col_batch = [&](const RocmFramePtrBatch& fb, int f_cur) {
+    const int m_cur = f_cur * hw_out;
+    if (is_c12) {
+      const int vec_c = p.c_in / 4;
+      const std::size_t total = std::size_t(m_cur) * 9 * vec_c;
+      rocm_im2col_multiframe_dt_kernel<uint2, false><<<blocks_for(total, k_rocm_conv3d_threads), k_rocm_conv3d_threads,
+                                                       0, stream>>>(fb, col_buf, f_cur, hw_out, p.h_in, p.w_in, p.w_out,
+                                                                    p.c_in, vec_c, p.stride, p.pad_top, p.pad_left);
+    } else {
+      const int vec_c = p.c_in / 8;
+      const std::size_t total = std::size_t(m_cur) * 9 * vec_c;
+      if (p.nearest_up_2x) {
+        rocm_im2col_multiframe_dt_kernel<uint4, true><<<blocks_for(total, k_rocm_conv3d_threads), k_rocm_conv3d_threads,
+                                                        0, stream>>>(fb, col_buf, f_cur, hw_out, p.h_in, p.w_in,
+                                                                     p.w_out, p.c_in, vec_c, p.stride, p.pad_top,
+                                                                     p.pad_left);
+      } else {
+        rocm_im2col_multiframe_dt_kernel<uint4, false><<<blocks_for(total, k_rocm_conv3d_threads),
+                                                         k_rocm_conv3d_threads, 0, stream>>>(
+            fb, col_buf, f_cur, hw_out, p.h_in, p.w_in, p.w_out, p.c_in, vec_c, p.stride, p.pad_top, p.pad_left);
+      }
+    }
+    CUDA_CHECK(cudaGetLastError());
+  };
+
+  if (p.frames > 1 && hw_out <= m_chunk / 2) {
+    const int f_batch = std::min(p.frames, std::min(k_rocm_max_batch_frames, m_chunk / hw_out));
+    for (int to0 = 0; to0 < p.frames; to0 += f_batch) {
+      const int f_cur = std::min(f_batch, p.frames - to0);
+      const int m_cur = f_cur * hw_out;
+      bool has_acc = false;
+      bool has_prev_fb = false;
+      RocmFramePtrBatch prev_fb{};
+
+      for (int dt = 0; dt < p.kt; ++dt) {
+        RocmFramePtrBatch fb{};
+        bool any_valid = false;
+        bool same_as_prev = has_prev_fb;
+        for (int lf = 0; lf < f_cur; ++lf) {
+          const __nv_bfloat16* fp = resolve_frame(to0 + lf, dt);
+          fb.ptrs[lf] = fp;
+          if (fp != nullptr) any_valid = true;
+          if (same_as_prev && fp != prev_fb.ptrs[lf]) same_as_prev = false;
+        }
+        if (!any_valid) continue;
+        if (!same_as_prev) {
+          run_im2col_batch(fb, f_cur);
+          prev_fb = fb;
+          has_prev_fb = true;
+        }
+        launch_gemm(dt, m_cur, has_acc);
+        has_acc = true;
+      }
+
+      const std::size_t off = std::size_t(to0) * out_frame;
+      launch_epilogue(has_acc ? acc_buf : nullptr, p.residual ? (p.residual + off) : nullptr, p.out + off, m_cur);
+    }
+  } else {
+    for (int to = 0; to < p.frames; ++to) {
+      const __nv_bfloat16* fptrs[3] = {nullptr, nullptr, nullptr};
+      for (int dt = 0; dt < p.kt; ++dt) fptrs[dt] = resolve_frame(to, dt);
+      const std::size_t frame_off = std::size_t(to) * out_frame;
+
+      for (int hw0 = 0; hw0 < hw_out; hw0 += m_chunk) {
+        const int m_cur = std::min(m_chunk, hw_out - hw0);
+        bool has_acc = false;
+        const __nv_bfloat16* last_fptr = nullptr;
+
+        for (int dt = 0; dt < p.kt; ++dt) {
+          const __nv_bfloat16* fp = fptrs[dt];
+          if (fp == nullptr) continue;
+          if (fp != last_fptr) {
+            run_im2col_slice(fp, hw0, m_cur);
+            last_fptr = fp;
+          }
+          launch_gemm(dt, m_cur, has_acc);
+          has_acc = true;
+        }
+
+        const std::size_t off = frame_off + std::size_t(hw0) * p.c_out;
+        launch_epilogue(has_acc ? acc_buf : nullptr, p.residual ? (p.residual + off) : nullptr, p.out + off, m_cur);
+      }
+    }
+  }
+  return true;
+}
+
+#endif  // defined(TELA_ROCM)
+
 }
 
 bool supports_bf16_3d(int c_in, int c_out) noexcept {
@@ -545,6 +984,9 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
     TELA_CHECK(!p.nearest_up_2x, "conv3d_bf16: c_in==12 does not support nearest_up_2x");
     TELA_CHECK(is_aligned8(p.x) && is_aligned8(p.weight) && (p.cache == nullptr || is_aligned8(p.cache)),
              "conv3d_bf16: c_in==12 requires 8-byte alignment");
+#if defined(TELA_ROCM)
+    if (try_rocm_conv3d_bf16(p, eff_frames_in, eff_pad_t, stream)) return;
+#endif
     if (p.c_out % 160 == 0) {
       launch_implicit_gemm<128, 160, 16, 2, 4, 4, 1, false, true>(p, stream);
     } else {
@@ -555,6 +997,10 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
 
   TELA_CHECK(is_aligned16(p.x) && is_aligned16(p.weight) && (p.cache == nullptr || is_aligned16(p.cache)),
            "conv3d_bf16: x, cache, and weight must be 16-byte aligned");
+
+#if defined(TELA_ROCM)
+  if (try_rocm_conv3d_bf16(p, eff_frames_in, eff_pad_t, stream)) return;
+#endif
 
   const std::size_t total_m = std::size_t(p.frames) * std::size_t(p.h_out) * std::size_t(p.w_out);
   kernels::dispatch_bool(p.nearest_up_2x, [&](auto up_tag) {

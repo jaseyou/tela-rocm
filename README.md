@@ -44,14 +44,18 @@
     - `gfx1201` (RDNA 4): native hardware `v_wmma_f32_16x16x16_fp8_fp8` in-place FP8 `PV` + 64-WMMA latency hiding.
     - `gfx1100` (RDNA 3): per-tile `tile_max` full-range `[0, 255]` `uint8` quantization + unbiased `+0.5f` rounding + `v_sad_u8` numerator/denominator alignment, reducing `>200K`-token Spark FP64 oracle `rel_l2` by **11.8×** (`6.079e-02 → 5.133e-03`) and reaching **`27.26 dB` cross-architecture PSNR** against `gfx1201` on full 124-frame videos.
     - `-ffp-contract=off` on `reblock.cu` eliminates Clang HIP FMA contraction drift between SMEM and global paths (`0 differing indices` up to `280,037` rows).
-  - **Upstream `v0.5.20` Features Verified on ROCm:** `SelfLift` 3D latent upscaler (`--latent-upscaler`), `RelayVSR ×2/×4` (`--upscaler`), centered-covariance `reblock`, `core_heap` virtual memory parking/restoration, and OpenAI-compatible `tela serve` (`/v1/images/generations`, `/v1/images/edits`, `/v1/videos`, `/free`, `/health`).
+  - **Upstream `v0.5.20` Features Verified on ROCm:** `SelfLift` 3D latent upscaler (`--latent-upscaler`), `RelayVSR ×2/×4` & `SeedVR2 7B/7B-sharp` (`--upscaler`), `--dial` steering vectors (`:hold`), `--ref :max` / `:prompt`, `--audio` partial dialogue lock, `ControlNet Union 2.0` (`--controlnet`), `--ref-tokens pcrg`, centered-covariance `reblock`, `core_heap` virtual memory parking/restoration, and OpenAI-compatible `tela serve`.
+  - **L3-Tiled `im2col + rocBLAS BF16→FP32` 3D Convolution (`conv3d_bf16.cu`):**
+    - Replaces the CUDA implicit-GEMM 64×`__shfl` emulation path on ROCm with vectorized `uint4`/`uint2` L3-resident chunked `im2col` (`col ≤ 36 MiB`, `acc ≤ 16 MiB` to stay inside RDNA 4's 64 MiB Infinity Cache at `108–131 TFLOPs`), multi-frame batching, identical-frame reuse, zero-frame skipping, in-place `residual == out` epilogue, and dynamic low-VRAM capping (`--vram-budget 3gb` verified).
+    - **`SeedVR2 7B-sharp` (`540p → 1080p`):** 5-frame EMA-VAE **32.2× faster encode** (`79.96 s → 2.48 s`), **40.9× faster decode** (`210.57 s → 5.15 s`), **23.8× end-to-end** (`295.35 s → 12.42 s`, fixed-seed `PSNR = 51.68 dB`); full **56-frame 1080p** completes in **`119.63 s`** (down from `>20 min`).
+    - **`SelfLift 3D` latent upscaler (`672×384 → 1344×768`, `56f`):** 3D-Conv stage **2.03× faster** (`24.1 s → 11.88 s`); **`RelayVSR ×4` 4K (`56f`)**: `66.17 s → 60.30 s`.
 
 ### Supported Hardware & Toolchains
 
 | GPU Architecture | Verified Hardware | Status | Verified Scope |
 |---|---|---|---|
-| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **Fully Verified** | 9/9 L0 tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `SelfLift 3D`, `tela serve` |
-| **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **Fully Verified** | 9/9 L0 tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `tela serve` |
+| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **Fully Verified** | 10/10 L0 tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2/×4`, `SeedVR2 7B/7B-sharp`, `SelfLift 3D`, `--dial`, `--controlnet`, `--audio` lock, `tela serve` |
+| **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **Fully Verified** | 9/9 core L0 tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `tela serve` |
 | **RDNA 4 / 3 siblings** (`gfx1200`, `gfx1101`, `gfx1102`) | — | Expected to work | Same ISA code paths; pass `-DTELA_ROCM_ARCHS=...` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **Not verified** | Currently unsupported / untested |
 
@@ -81,11 +85,11 @@ cmake -S native -B build-rocm -G Ninja \
 cmake --build build-rocm --target tela -j "$(nproc)"
 ```
 
-Build and run the 9 core L0 GPU unit tests:
+Build and run the 10 core L0 GPU unit tests:
 
 ```bash
 cmake --build build-rocm --target \
-  test_core_heap test_h3_latent_upscaler test_relayvsr_ops \
+  test_core_heap test_h3_latent_upscaler test_relayvsr_ops test_seedvr2_ops \
   test_kernels_w4a4_c test_kernels_linear_int4 test_kernels_linear_calibrate_int4 \
   test_kernels_linear_w4a8 test_kernels_linear_int8 test_kernels_attn_reblock_large \
   -j "$(nproc)"
@@ -124,13 +128,14 @@ All tests below were executed on Linux `x86_64` with **ROCm 10.2 (Clang 24)** on
 | `w4a8_gemm.cu.o` | `gfx1100` | Generic (`rank!=32`, `n=15`) | `1,360` | `40,960 B` | `256` | — | `87–95` / `328–336 B` | — |
 | `int4_swiglu.cu.o` / `int4_gemm.cu.o` | Dual | `kBM_SQ256=64` / `st[1]` | Native | `49,280 B` / `49,920 B` | — | `> 64 KB` *(failed)* | Fits `< 64 KB` LDS | Fixed |
 
-#### 2. Core L0 GPU Unit Test Suite (9/9 PASS on Both Architectures, `PF_DELTA = 0`)
+#### 2. Core L0 GPU Unit Test Suite (10/10 PASS on R9700, 9/9 PASS on 7900 XTX, `PF_DELTA = 0`)
 
 | Unit Test Target | Scope | R9700 (`gfx1201`) | 7900 XTX (`gfx1100`) | Key Verified Assertions |
 |---|---|---:|---:|---|
 | `test_core_heap` | HIP virtual memory park/restore | **PASS** (`12.83 s`) | **PASS** (`12.60 s`) | `before=0`, `streaming=134,234,112 B`, `restored=0` |
-| `test_h3_latent_upscaler` | `v0.5.20` SelfLift 3D upscaler ops | **PASS** (`1.86 s`) | **PASS** (`2.37 s`) | `slab_1` VRAM budget + `disk_streaming` tier |
+| `test_h3_latent_upscaler` | `v0.5.20` SelfLift 3D upscaler ops | **PASS** (`1.86 s`) | **PASS** (`2.37 s`) | `slab_1` VRAM budget + `disk_streaming` tier + `conv3d_bf16` parity (`cos ≥ 0.9999`) |
 | `test_relayvsr_ops` | `v0.5.20` RelayVSR ×2/×4 ops | **PASS** (`0.10 s`) | **PASS** (`0.18 s`) | `bicubic x4 lat6 24×24 → 96×96` matches host oracle |
+| `test_seedvr2_ops` | `conv3d_bf16` all paths + Window RoPE | **PASS** (`< 1 s`) | *(dual-arch built)* | `c_in=12`, `nearest_up_2x`, `residual==out`, tail-pad & causal `stride_t=2` vs FP64 oracle (`max_abs < 0.03`) |
 | `test_kernels_w4a4_c` | Shared library `libtela_w4a4.so` C API | **PASS** (`0.05 s`) | **PASS** (`0.03 s`) | `$ORIGIN` RUNPATH + C ABI verified |
 | `test_kernels_linear_int4` | 21 INT4 GEMM & SwiGLU tests | **PASS** (`0.52 s`) | **PASS** (`0.42 s`) | `multiply_swiglu_quantize g=256 fc2_y_rel=0.000e+00` |
 | `test_kernels_linear_calibrate_int4` | INT4 calibration & guards | **PASS** (`0.38 s`) | **PASS** (`1.20 s`) | `h3_width_5376_and_guards ok` |
@@ -208,11 +213,61 @@ Launched `tela serve` with Full `W4A8` (`dit=w4a8`, `text=w4a8`, `lora=none`, `i
   <sub><b>Persistent `tela serve` Full `W4A8` Soak Outputs:</b> Rounds 1–4 across `1344×768`, `1024×1024`, `768×1344`, and 2-ref `/v1/images/edits` on R9700 (top) &amp; 7900 XTX (bottom).</sub>
 </p>
 
+#### 6. ROCm `conv3d_bf16` Optimization (`SeedVR2` / `RelayVSR` / `SelfLift 3D`, R9700, `PF_DELTA = 0`)
+
+On ROCm, the CUDA implicit-GEMM 3D convolution previously relied on emulated 64×`__shfl` matrix repack per `v_wmma`, stalling `SeedVR2` EMA-VAE. Replacing it with L3-resident vectorized `im2col + rocBLAS BF16→FP32` (`col ≤ 36 MiB`, `acc ≤ 16 MiB`; set `TELA_ROCM_CONV3D_IMPLICIT=1` to compare against the legacy path) yields massive speedups with near-identical pixel fidelity:
+
+| Workload (`AMD Radeon AI PRO R9700`, `gfx1201`) | Before (Implicit Emul.) | After (L3 `im2col + rocBLAS`) | Speedup | Peak VRAM | Fixed-Seed Parity (`seed=42`) |
+|---|---:|---:|---:|---:|---|
+| **`SeedVR2 7B-sharp` 1f** (`960×544 → 1920×1088`) | `27.21 s` (`enc 7.83 / dit 3.24 / vae 16.14`) | **`5.11 s`** (`enc 0.97 / dit 3.17 / vae 0.96`) | **5.32×** *(VAE **16.8×**)* | `10.88 GiB` | **`PSNR = 51.68 dB`** (`97.79% ≤ 1`) |
+| **`SeedVR2 7B-sharp` 5f** (`960×544×5 → 1920×1088×5`) | `295.35 s` (`enc 79.96 / dit 4.45 / vae 210.57`) | **`12.42 s`** (`enc 2.48 / dit 4.45 / vae 5.15`) | **23.8×** *(VAE **40.9×**)* | `12.11 GiB` | `PF_DELTA = 0` |
+| **`SeedVR2 7B-sharp` 56f** (`960×544×56 → 1920×1088×56`) | `> 20 min` *(impractical)* | **`119.63 s`** (`enc 22.01 / dit 39.16 / vae 57.07`) | **> 10×** *(now practical)* | `27.57 GiB` | `crop1to1_lap = 53.54`, `PF_DELTA = 0` |
+| **`SeedVR2 7B` 56f** (`960×544×56 → 1920×1088×56`) | `> 20 min` *(impractical)* | **`121.20 s`** (`enc 22.30 / dit 40.26 / vae 57.22`) | **> 10×** | `27.57 GiB` | `crop1to1_lap = 56.24`, `PF_DELTA = 0` |
+| **`SeedVR2 7B-sharp` 1f `--vram-budget 3gb`** | — | **`8.96 s`** (`streamed 33/36`, `enc 1.76 / vae 1.06`) | — | **`4.32 GiB`** | `PSNR = 47.60 dB` vs auto VRAM |
+| **`SelfLift 3D` 3D-Conv stage** (`672×384 → 1344×768`, `56f`) | `24.10 s` *(3D-Conv stage)* | **`11.88 s`** *(3D-Conv stage)* | **2.03×** | `26.33 GiB` | `PF_DELTA = 0` |
+| **`RelayVSR ×4` 56f** (`960×544 → 3840×2176` 4K) | `66.17 s` (`dit 19.63 / vae 41.78`) | **`60.30 s`** (`dit 17.60 / vae 38.67`) | **1.10×** | `8.53 GiB` | 1f **`PSNR = 49.86 dB`** |
+| **`RelayVSR ×2` 56f** (`960×544 → 1920×1088`) | `17.95 s` (`dit 6.48 / vae 10.03`) | **`16.31 s`** (`dit 6.32 / vae 8.78`) | **1.10×** | `7.65 GiB` | 1f **`PSNR = 51.80 dB`**; `3gb`: `24.85 s` |
+
+#### 7. `v0.5.20` Advanced Features & Practical Pitfalls Verified on R9700 (`PF_DELTA = 0`)
+
+All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-step fused Ref2VA INT8 checkpoint (`768×448`, `56f`/`73f`, `PF_DELTA = 0`):
+
+| Feature / Pitfall | Measured R9700 Metrics | Practical Guidance & Verified Takeaway |
+|---|---|---|
+| **1. `--dial` 15 KB Steering Vectors (`:hold`)** | Zero VRAM delta (`25.27 → 25.20 GiB`), zero DiT overhead (`15.66 → 15.56 s`). Static-pose baseline `motion = 6.24` → `h3_motion:2.0` **`13.30 (+113.3%)`** → `h3_dramatic_light:2.0:hold + h3_motion:2.0` **`14.13 (+126.6%)`**. | Orthogonal `:hold` stacks dramatic lighting + motion cleanly. **Pitfall:** `h3_ink_wash` is **T2V-only** (photorealistic `--ref` locks out ink style even at `3.5–6.0`); on T2V, `+2.0`/`+3.5` brings ink-wash rice-paper aesthetics and `-2.0` flips cleanly to 3D cel-shaded anime. |
+| **2. `--ref :max` & `--ref :prompt`** | `:max` boosts face-crop Laplacian **`+16.6%`** (`237.6 → 277.0`) and full-frame **`+20.1%`** (`185.3 → 222.6`, `34.5 s`, same `25.27 GiB`). `:prompt` skips VAE & DiT ref rows (`sheet_ms −18.7%..−25.8%`, total `−16.4%..−17.1%`). | **Pitfall:** `Qwen3-VL 32B` still reads `:prompt` semantics closely — avoid phrasing *"re-render into `<Picture 2>`"* (can trigger a mid-clip transition to `<Picture 2>`). Use texture-only style refs with *"inspired by `<Picture 2>`"* to transfer Dunhuang mural brushwork without identity drift. |
+| **3. `--audio <wav>:0.4s-2.4s` Partial Lock** | Full lock (`44.78 s`): `0–0.4 s` `-97.7 dBFS`, `2.4–3.0 s` `-95.6 dBFS` *(dead silence)*. Span lock (`39.45 s`, `25.20 GiB`): dialogue locked bit-tight (**`corr = 1.0000`**), head/tail filled naturally to **`-25.1 / -34.2 dBFS`**. | Units are mandatory (`s` or `ms`, e.g. `:0.4s-2.4s` or `:400ms-2400ms`). Eliminates silent splice gaps cleanly. |
+| **4. `--controlnet` Union 2.0 (8-step Ref2VA)** | `55.60 s` (`enc 18.35 s` incl. `controlnet 17.57 s`, `DiT 28.85 s`, `29.48 GiB`, `+4.21 GiB`). Against same-action prompt baseline: Canny Edge `IoU` **`0.088 → 0.142 (1.61×)`**, `F1` **`0.160 → 0.252 (1.58×)`**. | 8-step Ref2VA natively accepts `ControlNet Union 2.0 pruned INT8` (`10 blocks`), faithfully tracking old-video Canny silhouettes while swapping character (`:max`) and mural style (`:prompt`). |
+| **5. `--ref-tokens codec` vs `pcrg:0.70:0.40`** | `codec_gazer` is `off` in default builds (`--ref-tokens codec` exits cleanly in `0.20 s`). On single-video ref, `pcrg:0.70:0.40` cuts DiT **`35.3 s → 26.1 s` (−26.1%)** and total **`60.95 s → 50.71 s` (−16.8%)** at identical `25.55 GiB`. | Reliable training-free acceleration for single-video Ref2VA; slightly softer (`Laplacian 86.7 → 78.5`) while preserving identity and motion. |
+| **6. `RelayVSR ×4` Draft Rescue vs `540p→4K`** | `540p → 4K` (`60.3 s`, `8.53 GiB`) spreads pixels thin at 1:1 (`face lap = 7.78`, soft close-up). **`272p → 1088p` (`56f`) takes only `15.75 s` (`7.64 GiB`)**; **`288p` H3 draft (`23.25 s`) + `RelayVSR ×4` (`17.67 s`) = `40.9 s` total** to `1152p`. | Don't use `×4` to chase 1:1 4K from 540p (use `SeedVR2 7B-sharp` or `RelayVSR ×2` for 1080p). `RelayVSR ×4` shines at rescuing fast `272p/288p` drafts to crisp 1080p (note: H3 generation requires multiples of 32 → draft at `480×288`). |
+| **7. `SelfLift` Fork Step & `3D-Conv` Tradeoff** | 8-step cold-night → golden-sunset fork: baseline `R−B = −31.4`; **Step 2 fork** succeeds (**`R−B = +14.7`**, `+46.1`); **Step 4 fork** stays cold (`R−B = −14.1`). `3D-Conv` `384p→768p` saves `~13–15%` time (even more after `conv3d_bf16` 2× speedup) but softens facial pores/hair vs native `1344×768`. | Fork by step 2 for major lighting/mood changes. On 32 GB cards, render final 768p hero shots natively when maximum micro-sharpness matters. |
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_upscaler_1to1_r9700.jpg" alt="1:1 Face Crop Comparison: RelayVSR x4 4K vs RelayVSR x2 vs SeedVR2 7B vs SeedVR2 7B-sharp" width="100%"><br/>
+  <sub><b>1:1 Pixel Face Crops (`540p` source, R9700):</b> Left-to-right: `540p→4K RelayVSR ×4` (soft at 1:1 4K), `RelayVSR ×2`, `SeedVR2 7B`, `SeedVR2 7B-sharp` (cleanest skin/lashes; now `5.11 s`/frame &amp; `119.6 s`/56f after `conv3d_bf16` ROCm optimization).</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_draft_rescue_x4_r9700.jpg" alt="RelayVSR x4 Draft Rescue: 288p/272p Bicubic vs RelayVSR x4 1080p" width="100%"><br/>
+  <sub><b>`RelayVSR ×4` Draft Rescue (`56f` in `15.8–17.7 s`, R9700):</b> Native `288p` draft &amp; `272p` source bicubic-upscaled vs. `RelayVSR ×4` reconstructing crisp pupils, lashes, and hair strands at `1088p/1152p`.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_controlnet_union2_r9700.jpg" alt="ControlNet Union 2.0 + :prompt Dunhuang Mural Style Transfer on 8-step Ref2VA" width="100%"><br/>
+  <sub><b>`ControlNet Union 2.0` + `--ref :prompt` (`768×448`, `56f`, R9700):</b> Top Canny guide, middle without ControlNet (`IoU=0.088`), bottom with ControlNet Union 2.0 (`IoU=0.142`, `1.61×`) — locks old-video motion while swapping character (`:max`) and transferring Dunhuang mural style (`:prompt`) with zero identity drift.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_dial_inkwash_r9700.jpg" alt="15 KB --dial h3_ink_wash T2V Comparison on R9700" width="100%"><br/>
+  <sub><b>`--dial` 15 KB Steering Vector (`h3_ink_wash`, T2V, `0` extra VRAM, R9700):</b> Top baseline, middle `+2.0` (ink-wash atmosphere), bottom `-2.0` (3D cel-shaded anime flip).</sub>
+</p>
+
 ### Known Limitations & Scope
 
 - **No Blackwell `NVFP4` / `NVFP4A8` / `attn=fp4`:** AMD RDNA 3/4 lack NVIDIA `sm_120` native micro-scaled FP4 Tensor Cores; use `INT8` or `W4A8` (`MiniMax-H3-INT4`) instead.
 - **No CUDA `attn=fp8` dispatch flag:** On ROCm, `gfx1201` automatically uses hardware FP8 `v_wmma` inside its native Spark `PV` kernel, while `gfx1100` uses per-tile full-range `INT8` `v_wmma`.
 - **HIP Graph capture:** `--cuda-graph` defaults to `off` on ROCm builds.
+- **`codec_gazer` optional static lib:** Disabled by default (`codec_gazer=off`); for single-video Ref2VA token reduction, use training-free `--ref-tokens pcrg:0.70:0.40` (verified `−26.1%` DiT time on R9700).
 
 ---
 
@@ -235,13 +290,17 @@ Launched `tela serve` with Full `W4A8` (`dit=w4a8`, `text=w4a8`, `lora=none`, `i
     - `gfx1201`（RDNA 4）：`Spark` `PV` 阶段直接调用硬件 `v_wmma_f32_16x16x16_fp8_fp8` 并叠加 64-WMMA 延迟隐藏。
     - `gfx1100`（RDNA 3）：`Spark` `INT8 PV` 改为每块 `tile_max` 满量程 `[0, 255]` 量化 + `+0.5f` 无偏四舍五入 + `v_sad_u8` 分子分母同口径对齐，`>200K` 长序列精度误差降低 **11.8×**（`6.079e-02 → 5.133e-03`），124 帧实机视频跨架构关键帧 **`PSNR = 27.26 dB`**。
     - `reblock.cu` 启用 `-ffp-contract=off`，消除 Clang HIP FMA 收缩在 SMEM 与 Global 路径间的边界漂移（`280,037` 行 `0` 索引差异）。
-  - **完整跟进上游 `v0.5.20` 能力：** `SelfLift` 3D 潜空间两阶段超分（`--latent-upscaler`）、`RelayVSR ×2/×4`（`--upscaler`）、中心化协方差重分块、`core_heap` 虚拟显存按需释放/热恢复，以及 OpenAI 兼容持久化服务 `tela serve`。
+  - **完整跟进上游 `v0.5.20` 能力：** `SelfLift` 3D 潜空间两阶段超分（`--latent-upscaler`）、`RelayVSR ×2/×4` 与 `SeedVR2 7B/7B-sharp`（`--upscaler`）、`--dial` 引导向量（`:hold`）、`--ref :max`/`:prompt`、`--audio` 局部对白锁、`ControlNet Union 2.0`（`--controlnet`）、`--ref-tokens pcrg`、中心化协方差重分块、`core_heap` 虚拟显存按需释放/热恢复，以及 OpenAI 兼容持久化服务 `tela serve`。
+  - **ROCm `conv3d_bf16` 三维卷积重构（L3 驻留分块向量化 `im2col + rocBLAS BF16→FP32`）：**
+    - 将原 CUDA 隐式矩阵乘在 ROCm 下的 64 次 `__shfl` 重排路径替换为 `uint4`/`uint2` 向量化分块 `im2col + rocBLAS`（`col ≤ 36 MiB`、`acc ≤ 16 MiB`，热驻留 RDNA 4 `64 MiB` L3 缓存达到 `108–131 TFLOPs`），支持多帧合批、相同源帧复用、空帧跳过、`residual == out` 原地融合及低显存动态限幅（`--vram-budget 3gb` 实测通过）。
+    - **`SeedVR2 7B-sharp`（`540p → 1080p`）：** 5 帧 `EMA-VAE` 编码提速 **`32.2×`**（`79.96 s → 2.48 s`）、解码提速 **`40.9×`**（`210.57 s → 5.15 s`）、端到端提速 **`23.8×`**（`295.35 s → 12.42 s`，同种子对拍 **`PSNR = 51.68 dB`**）；完整 **56 帧 1080p** 从超 20 分钟不可用降至 **`119.63 s`**。
+    - **`SelfLift 3D` 潜空间放大（`672×384 → 1344×768`, `56f`）：** 3D-Conv 阶段提速 **`2.03×`**（`24.10 s → 11.88 s`）；**`RelayVSR ×4` 4K（`56f`）** 从 `66.17 s` 降至 `60.30 s`。
 
 ### 硬件支持与工具链要求
 
 | GPU 架构 | 已实机验证型号 | 状态 | 验证范围 |
 |---|---|---|---|
-| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **全栈验证通过** | 9/9 核心 L0 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2`、`SelfLift 3D`、`tela serve` |
+| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **全栈验证通过** | 10/10 核心 L0 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2/×4`、`SeedVR2 7B/7B-sharp`、`SelfLift 3D`、`--dial`、`--controlnet`、`--audio` 局部锁、`tela serve` |
 | **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **全栈验证通过** | 9/9 核心 L0 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2`、`tela serve` |
 | **RDNA 4 / 3 同族** (`gfx1200`, `gfx1101`, `gfx1102`) | — | 理论支持（未实机验证） | 同代指令路径，构建时调整 `-DTELA_ROCM_ARCHS` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **未验证 / 不在当前范围** | 暂未实测 |
@@ -313,13 +372,14 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 | `w4a8_gemm.cu.o` | `gfx1100` | 通用大秩路径（`rank!=32`, `n=15`） | `1,360` | `40,960 B` | `256` | — | `87–95` / `328–336 B` | — |
 | `int4_swiglu.cu.o` / `int4_gemm.cu.o` | 双代 | `kBM_SQ256=64` / `st[1]` | 原生 | `49,280 B` / `49,920 B` | — | `> 64 KB`（编译/启动失败） | `< 64 KB` 全放行 | 已修复 |
 
-#### 2. 9 项核心 L0 GPU 单元测试逐项成绩（双卡全绿，`PF_DELTA = 0`）
+#### 2. 10 项核心 L0 GPU 单元测试逐项成绩（R9700 10/10、7900 XTX 9/9 全绿，`PF_DELTA = 0`）
 
 | 测试目标 | 覆盖内容 | R9700 (`gfx1201`) | 7900 XTX (`gfx1100`) | 关键断言实测指标 |
 |---|---|---:|---:|---|
 | `test_core_heap` | HIP 虚拟显存停泊与释放 | **PASS**（`12.83 s`） | **PASS**（`12.60 s`） | `before=0`, `streaming=134,234,112 B`, `restored=0` |
-| `test_h3_latent_upscaler` | `v0.5.20` SelfLift 3D 算子 | **PASS**（`1.86 s`） | **PASS**（`2.37 s`） | `slab_1` 显存预算 + `disk_streaming` 分级通过 |
+| `test_h3_latent_upscaler` | `v0.5.20` SelfLift 3D 算子 | **PASS**（`1.86 s`） | **PASS**（`2.37 s`） | `slab_1` 显存预算 + `disk_streaming` + `conv3d_bf16` 对拍（`cos ≥ 0.9999`） |
 | `test_relayvsr_ops` | `v0.5.20` RelayVSR ×2/×4 算子 | **PASS**（`0.10 s`） | **PASS**（`0.18 s`） | `bicubic x4 lat6 24×24 → 96×96` 匹配主机参考 |
+| `test_seedvr2_ops` | `conv3d_bf16` 全路径与窗口 RoPE | **PASS**（`< 1 s`） | *（双架构已编）* | `c_in=12`、`nearest_up_2x`、`residual==out`、尾补零与因果 `stride_t=2` 对拍 FP64（`max_abs < 0.03`） |
 | `test_kernels_w4a4_c` | 动态库 `libtela_w4a4.so` C 接口 | **PASS**（`0.05 s`） | **PASS**（`0.03 s`） | `$ORIGIN` RUNPATH + C ABI 正常 |
 | `test_kernels_linear_int4` | 21 项 INT4 GEMM & SwiGLU | **PASS**（`0.52 s`） | **PASS**（`0.42 s`） | `multiply_swiglu_quantize g=256 fc2_y_rel=0.000e+00` |
 | `test_kernels_linear_calibrate_int4` | INT4 校准与越界保护 | **PASS**（`0.38 s`） | **PASS**（`1.20 s`） | `h3_width_5376_and_guards ok` |
@@ -397,11 +457,59 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   <sub><b>`tela serve` 全栈 `W4A8` 连续压测实拍：</b>第 1–4 轮（`1344×768`、`1024×1024`、`768×1344` 与双图 `/v1/images/edits`），上排 R9700、下排 7900 XTX。</sub>
 </p>
 
+#### 6. ROCm `conv3d_bf16` 三维卷积重构实测（`SeedVR2` / `RelayVSR` / `SelfLift 3D`，R9700，`PF_DELTA = 0`）
+
+重构前 `conv3d_bf16.cu` 在 ROCm 兼容头中通过逐次 64 次 `__shfl` 模拟 CUDA 隐式矩阵乘，导致 `SeedVR2` 的纯 `BF16` 3D 卷积 `EMA-VAE` 极慢。重构为 L3 缓存驻留向量化分块 `im2col + rocBLAS BF16→FP32`（`col ≤ 36 MiB`、`acc ≤ 16 MiB`；设置 `TELA_ROCM_CONV3D_IMPLICIT=1` 可一键切回旧核对照）后，三大引擎同步受益且数值高度一致：
+
+| 负载场景（`AMD Radeon AI PRO R9700`, `gfx1201`） | 优化前（模拟核） | 优化后（L3 `im2col + rocBLAS`） | 提速倍率 | 峰值显存 | 同种子对拍（`seed=42`） |
+|---|---:|---:|---:|---:|---|
+| **`SeedVR2 7B-sharp` 单帧**（`960×544 → 1920×1088`） | `27.21 s`（编 `7.83` / DiT `3.24` / 解 `16.14`） | **`5.11 s`**（编 `0.97` / DiT `3.17` / 解 `0.96`） | **5.32×** *（VAE **16.8×**）* | `10.88 GiB` | **`PSNR = 51.68 dB`**（`97.79% ≤ 1`） |
+| **`SeedVR2 7B-sharp` 5 帧**（`960×544×5 → 1920×1088×5`） | `295.35 s`（编 `79.96` / DiT `4.45` / 解 `210.57`） | **`12.42 s`**（编 `2.48` / DiT `4.45` / 解 `5.15`） | **23.8×** *（VAE **40.9×**）* | `12.11 GiB` | `PF_DELTA = 0` |
+| **`SeedVR2 7B-sharp` 56 帧**（`960×544×56 → 1920×1088×56`） | `> 20 分钟` *（不可用）* | **`119.63 s`**（编 `22.01` / DiT `39.16` / 解 `57.07`） | **> 10×** *（进入实用）* | `27.57 GiB` | 面部 1:1 锐度 `53.54`，`PF_DELTA = 0` |
+| **`SeedVR2 7B` 56 帧**（`960×544×56 → 1920×1088×56`） | `> 20 分钟` *（不可用）* | **`121.20 s`**（编 `22.30` / DiT `40.26` / 解 `57.22`） | **> 10×** | `27.57 GiB` | 面部 1:1 锐度 `56.24`，`PF_DELTA = 0` |
+| **`SeedVR2 7B-sharp` 单帧 `--vram-budget 3gb`** | — | **`8.96 s`**（流式卸载 `33/36`，编 `1.76` / 解 `1.06`） | — | **`4.32 GiB`** | 对比满显存 `PSNR = 47.60 dB` |
+| **`SelfLift 3D` 3D-Conv 阶段**（`672×384 → 1344×768`, `56f`） | `24.10 s` *（纯 3D-Conv 阶段）* | **`11.88 s`** *（纯 3D-Conv 阶段）* | **2.03×** | `26.33 GiB` | `PF_DELTA = 0` |
+| **`RelayVSR ×4` 56 帧**（`960×544 → 3840×2176` 4K） | `66.17 s`（DiT `19.63` / VAE `41.78`） | **`60.30 s`**（DiT `17.60` / VAE `38.67`） | **1.10×** | `8.53 GiB` | 单帧 **`PSNR = 49.86 dB`** |
+| **`RelayVSR ×2` 56 帧**（`960×544 → 1920×1088`） | `17.95 s`（DiT `6.48` / VAE `10.03`） | **`16.31 s`**（DiT `6.32` / VAE `8.78`） | **1.10×** | `7.65 GiB` | 单帧 **`PSNR = 51.80 dB`**；`3gb` 耗时 `24.85 s` |
+
+#### 7. `v0.5.20` 进阶 7 大特性与避坑实测（R9700 8 步融合 Ref2VA INT8，`PF_DELTA = 0`）
+
+| 特性 / 避坑项 | R9700 实测指标 | 避坑建议与实证结论 |
+|---|---|---|
+| **1. `--dial` 15 KB 引导向量（`:hold`）** | 零显存增量（`25.27 → 25.20 GiB`）、零 DiT 开销（`15.66 → 15.56 s`）。静态木偶基线运动均值 `6.24` → `h3_motion:2.0` **`13.30 (+113.3%)`** → `h3_dramatic_light:2.0:hold + h3_motion:2.0` **`14.13 (+126.6%)`**。 | `:hold` 可稳定正交叠加硬光与大幅动作。**避坑：** `h3_ink_wash` 仅在纯文生视频（T2V）生效（挂写实参考图时风格被母卡锁死）；T2V 下 `+2.0`/`+3.5` 出宣纸水墨留白、`-2.0` 反向切 3D 动漫 CG 风。 |
+| **2. `--ref :max` 与 `--ref :prompt`** | `:max` 面部裁切锐度 **`+16.6%`**（`237.6 → 277.0`）、全图 **`+20.1%`**（`185.3 → 222.6`，`34.5 s`，显存持平）。`:prompt` 严格跳过 VAE 与 DiT 参考行（`sheet_ms −18.7%..−25.8%`，总耗时省 `16.4%..17.1%`）。 | **避坑：** `Qwen3-VL 32B` 仍会高保真读取 `:prompt` 图语义，提示词切忌写「严格重绘成 `<Picture 2>`」（易触发画面切走）；应选无大头像的纯纹理风格图配「受 `<Picture 2>` 笔触启发」，即可只染岩彩画风、人物 100% 零串脸。 |
+| **3. `--audio <wav>:0.4s-2.4s` 局部对白锁** | 全锁（`44.78 s`）首尾死寂 `-97.7 / -95.6 dBFS`；局部锁（`39.45 s`, `25.20 GiB`）中段逐样钉死（**相关系数 `1.0000`**），首尾自动补全推门与风声至 **`-25.1 / -34.2 dBFS`**。 | 时间区间必须带显式单位（`s` 或 `ms`，如 `:0.4s-2.4s`），波形肉眼核验无拼接断层。 |
+| **4. `--controlnet` Union 2.0 换壳重生** | `55.60 s`（控制网编码 `17.57 s` + DiT `28.85 s`，`29.48 GiB`，`+4.21 GiB`）。对照同动作提示词无控制网基线：Canny 边缘 `IoU` **`0.088 → 0.142 (1.61×)`**、`F1` **`0.160 → 0.252 (1.58×)`**。 | 8 步 Ref2VA 原生兼容 `ControlNet Union 2.0 pruned INT8`（10 块），可严丝合缝贴合旧片动作轮廓并同步换人物（`:max`）+ 敦煌壁画画风（`:prompt`）。 |
+| **5. `--ref-tokens codec` 缺库与 `pcrg`** | 默认构建 `codec_gazer=off`（`--ref-tokens codec` `0.20 s` 清晰报错）。单视频参考改用 `pcrg:0.70:0.40`：DiT **`35.3 → 26.1 s`（快 `26.1%`）**、总耗时 **`60.95 → 50.71 s`（快 `16.8%`）**，显存不变（`25.55 GiB`）。 | 免训练省算力收益扎实，画面略柔和（`Laplacian 86.7 → 78.5`）但身份与动作轨迹同步良好。 |
+| **6. `RelayVSR ×4` 救稿 vs `540p → 4K`** | `540p → 4K`（`60.3 s`, `8.53 GiB`）1:1 原像素看脸发肉（面部 `Laplacian = 7.78`）。**`272p → 1088p`（56 帧）仅 `15.75 s`（`7.64 GiB`）**；**原生 `288p` 抽卡（`23.25 s`）+ `RelayVSR ×4`（`17.67 s`）= `40.9 s`** 拿 `1152p` 清晰成片。 | 540p 升 1080p 画质首选 `SeedVR2 7B-sharp`（重构后仅 `119.6 s`/56 帧）或 `RelayVSR ×2`（`16.3 s`）；`RelayVSR ×4` 最强场景是 `272p/288p` 极速草稿一步救回 1080p（注：H3 原生生成宽高须为 32 倍数，草稿请设 `480×288`）。 |
+| **7. `SelfLift` 分叉步数 & `3D-Conv` 权衡** | 8 步冷夜改夕阳：基线 `R−B = −31.4`；**第 2 步分叉**翻成满屏夕阳（**`R−B = +14.7`**，`+46.1`）；**第 4 步分叉**大光影已锁死（`R−B = −14.1`）。`3D-Conv` `384p→768p` 可省约 `13–15%` 耗时（叠加本次 3D 卷积提速后更省），但面部毛孔与碎发较原生 `1344×768` 柔焦。 | 大改光影须在前两步分叉；32 GB 显卡正片追求极限微距锐度建议直接原生出片。 |
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_upscaler_1to1_r9700.jpg" alt="1:1 面部裁切对比：RelayVSR x4 4K vs RelayVSR x2 vs SeedVR2 7B vs SeedVR2 7B-sharp" width="100%"><br/>
+  <sub><b>1:1 原像素面部裁切（同源 `540p`，R9700）：</b>从左至右 `540p→4K RelayVSR ×4`（1:1 4K 发肉）、`RelayVSR ×2`、`SeedVR2 7B`、`SeedVR2 7B-sharp`（皮肤与睫毛最干净，经 `conv3d_bf16` 重构后单帧仅 `5.11 s`、56 帧 `119.6 s`）。</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_draft_rescue_x4_r9700.jpg" alt="RelayVSR x4 极速草稿救回 1080p 对比" width="100%"><br/>
+  <sub><b>`RelayVSR ×4` 草稿救回（56 帧仅 `15.8–17.7 s`，R9700）：</b>`288p` 原生抽卡与 `272p` 源片双三次放大 vs `RelayVSR ×4` 一步重建清晰瞳孔高光、睫毛与发丝。</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_controlnet_union2_r9700.jpg" alt="ControlNet Union 2.0 叠加 :prompt 敦煌壁画风实拍对比" width="100%"><br/>
+  <sub><b>`ControlNet Union 2.0` + `--ref :prompt`（`768×448`, `56f`, R9700）：</b>上排旧片 Canny 边缘，中排无控制网（`IoU=0.088`），下排挂 ControlNet Union 2.0（`IoU=0.142`, `1.61×`），贴合旧动作的同时完成新角色（`:max`）与敦煌壁画风（`:prompt`）零串脸融合。</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0520_dial_inkwash_r9700.jpg" alt="15 KB 引导向量 h3_ink_wash 文生视频双极对比" width="100%"><br/>
+  <sub><b>`--dial` 15 KB 引导向量（`h3_ink_wash`，T2V 零显存增量，R9700）：</b>上排无向量基线，中排 `+2.0`（水墨留白意境），下排 `-2.0`（反向切换 3D 动漫风格）。</sub>
+</p>
+
 ### 已知边界与非支持项
 
 - **不支持 NVIDIA Blackwell 专属 `NVFP4` / `NVFP4A8` / `attn=fp4`：** AMD RDNA 3/4 无原生微缩放 FP4 矩阵指令，请使用 `INT8` 或 `W4A8`（`MiniMax-H3-INT4`）。
 - **不支持 CUDA `attn=fp8` 开关：** ROCm 下 `gfx1201` 在 `Spark` `PV` 内核内部自动启用原生硬件 FP8 `v_wmma`，`gfx1100` 使用每块满量程 `INT8` `v_wmma`。
 - **HIP Graph：** ROCm 路径下 `--cuda-graph` 默认关闭。
+- **可选静态库 `codec_gazer`：** 默认未内置（`codec_gazer=off`）；单视频参考省算力可使用免训练的 `--ref-tokens pcrg:0.70:0.40`（R9700 实测 `DiT` 提速 `26.1%`）。
 - **未测试平台：** CDNA（MI250/MI300）、RDNA 2 及 Windows ROCm 暂未实机验证。
 
 ---
