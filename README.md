@@ -18,7 +18,7 @@
   <a href="#简体中文"><b>简体中文</b></a> ·
   <a href="#verified-dual-gpu-test-results-v0520"><b>Benchmarks &amp; Visuals (EN)</b></a> ·
   <a href="#双代-amd-显卡完整实测结果v0520"><b>完整实测与实拍对比 (中文)</b></a> ·
-  <a href="docs/README_UPSTREAM.md"><b>Upstream v0.5.20 README</b></a> ·
+  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.5.20)</b></a> ·
   <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> ·
   <a href="LICENSE"><b>License (BUSL-1.1)</b></a>
 </p>
@@ -55,7 +55,7 @@
 | **RDNA 4 / 3 siblings** (`gfx1200`, `gfx1101`, `gfx1102`) | — | Expected to work | Same ISA code paths; pass `-DTELA_ROCM_ARCHS=...` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **Not verified** | Currently unsupported / untested |
 
-- **OS:** Linux (`x86_64`)
+- **OS:** Linux (`x86_64`) only — **Windows has not been built or tested**; upstream Windows / NVIDIA CUDA install scripts and GitHub Actions workflows have been removed from this fork.
 - **ROCm Toolchains:** Auto-detected in `native/CMakeLists.txt`:
   - Standard **ROCm 7.2.4** (`/opt/rocm` or `-DTELA_ROCM_ROOT=/opt/rocm-7.2.4`, Clang 22)
   - **ROCm 10.2 / TheRock** SDK wheels (`-DTELA_ROCM_ROOT=<venv>/lib/python3.12/site-packages/_rocm_sdk_devel`, Clang 24)
@@ -221,7 +221,7 @@ Launched `tela serve` with Full `W4A8` (`dit=w4a8`, `text=w4a8`, `lora=none`, `i
 ## 简体中文
 
 > [!NOTE]
-> **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.20`** 的独立社区 AMD ROCm / HIP 移植版本，完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。上游完整原版文档归档于 [`docs/README_UPSTREAM.md`](docs/README_UPSTREAM.md)。
+> **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.20`** 的独立社区 AMD ROCm / HIP 移植版本，完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。本仓库仅面向 Linux + AMD ROCm 源码构建，已移除上游 Windows / NVIDIA CUDA 安装脚本与 CI/Release 工作流。
 
 ### 本次 ROCm `v0.5.20` 移植核心特性
 
@@ -246,7 +246,7 @@ Launched `tela serve` with Full `W4A8` (`dit=w4a8`, `text=w4a8`, `lora=none`, `i
 | **RDNA 4 / 3 同族** (`gfx1200`, `gfx1101`, `gfx1102`) | — | 理论支持（未实机验证） | 同代指令路径，构建时调整 `-DTELA_ROCM_ARCHS` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **未验证 / 不在当前范围** | 暂未实测 |
 
-- **操作系统：** Linux（`x86_64`）
+- **操作系统：** 仅限 Linux（`x86_64`）——**未在 Windows 上做过构建或测试**，已移除上游 Windows / CUDA 安装脚本与自动构建工作流。
 - **ROCm 工具链：** `native/CMakeLists.txt` 自动探测以下两种工具链：
   - 标准 **ROCm 7.2.4**（`/opt/rocm` 或 `-DTELA_ROCM_ROOT=/opt/rocm-7.2.4`，Clang 22）
   - **ROCm 10.2 / TheRock** SDK（`-DTELA_ROCM_ROOT=<venv>/lib/python3.12/site-packages/_rocm_sdk_devel`，Clang 24）
