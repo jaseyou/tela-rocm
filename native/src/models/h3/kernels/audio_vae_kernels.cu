@@ -220,11 +220,19 @@ void launch_stem(const float* wave, int length, const float* weight, const float
 void launch_attention(const float* qkv, float* pooled, int steps, cudaStream_t stream) {
   const std::size_t smem_bytes = std::size_t(steps) * sizeof(float);
   int dev = 0, max_optin_bytes = 0, max_default_bytes = 0;
+#if defined(TELA_ROCM)
+  hipFuncAttributes attr{};
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&max_optin_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&max_default_bytes, cudaDevAttrMaxSharedMemoryPerBlock, dev));
+  CUDA_CHECK(hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(attention_kernel)));
+#else
   cudaFuncAttributes attr{};
   CUDA_CHECK(cudaGetDevice(&dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&max_optin_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&max_default_bytes, cudaDevAttrMaxSharedMemoryPerBlock, dev));
   CUDA_CHECK(cudaFuncGetAttributes(&attr, attention_kernel));
+#endif
   const std::size_t max_block_bytes = std::size_t(std::max(0, std::max(max_optin_bytes, max_default_bytes)));
   const std::size_t max_dyn_bytes = max_block_bytes > attr.sharedSizeBytes ? max_block_bytes - attr.sharedSizeBytes : 0;
   if (smem_bytes > max_dyn_bytes) {

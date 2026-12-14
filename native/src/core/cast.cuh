@@ -7,7 +7,7 @@
 #include <cstring>
 #include <type_traits>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define TELA_CAST_HD __host__ __device__ __forceinline__
 #else
 #define TELA_CAST_HD inline

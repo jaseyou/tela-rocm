@@ -52,10 +52,16 @@ Source source(const Args& args, int queries) {
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows) {
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
   const std::size_t dense = dense_bytes(path, eff_kv, heads);
-  if (kv_rows > 0 && kv_rows != rows) return dense;
-  if (path != Path::mma_int8 && path != Path::mma_fp8 && path != Path::mma_fp4) return dense;
-  const std::size_t rb = (rows >= k_spark_min_sparse_rows && rows <= k_spark_max_rows) ? reblock_bytes(rows, heads) : 0;
-  return std::max({dense, spark_bytes(rows, heads), rb});
+  std::size_t bytes = dense;
+  if (!(kv_rows > 0 && kv_rows != rows) &&
+      (path == Path::mma_int8 || path == Path::mma_fp8 || path == Path::mma_fp4)) {
+    const std::size_t rb = (rows >= k_spark_min_sparse_rows && rows <= k_spark_max_rows) ? reblock_bytes(rows, heads) : 0;
+    bytes = std::max({dense, spark_bytes(rows, heads), rb});
+  }
+#if defined(TELA_ROCM)
+  if (rocm_bf16_attn_enabled()) bytes = std::max(bytes, rocm_bf16_dense_bytes(eff_kv, heads));
+#endif
+  return bytes;
 }
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
@@ -89,6 +95,12 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
 
   Source src = source(args, plan.rows.active_rows);
   if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;
+#if defined(TELA_ROCM)
+  if (rocm_bf16_attn_enabled() && plan.keys == Keys::all) {
+    run_dense_bf16_rocm(src, plan.order, args.rows, args.heads, args.workspace, args.workspace_bytes, args.out, stream);
+    return;
+  }
+#endif
   switch (plan.keys) {
     case Keys::routed: return attend_routed(args, plan, src, stream);
     case Keys::listed: throw std::runtime_error("attend: listed key tiles are not implemented yet");

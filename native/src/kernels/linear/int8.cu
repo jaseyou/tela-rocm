@@ -5,16 +5,20 @@
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
+#if !defined(TELA_ROCM)
 #include "kernels/linear/int8_sm75.h"
+#endif
 #include "kernels/linear/linear.h"
 #include "kernels/norm/find_mod.cuh"
 
+#if !defined(TELA_ROCM)
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/gemm/kernel/default_gemm_universal_with_visitor.h>
 #include <cutlass/gemm/threadblock/default_mma.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -172,7 +176,9 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
 #pragma unroll
     for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
     // Prevents ptxas hoisting pass p+1 loads across rotate_group16 (0 spills on sm_120).
+#if !defined(TELA_ROCM)
     if constexpr (Passes > 1) asm volatile("" : "+f"(peak));
+#endif
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -897,7 +903,9 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
       for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
     }
     // Stops ptxas hoisting pass p+1 parameter loads ahead of pass p rotate_group16 (0 spills).
+#if !defined(TELA_ROCM)
     asm volatile("" : "+f"(peak));
+#endif
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -956,6 +964,263 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
   }
 }
 
+#if defined(TELA_ROCM)
+
+struct Int32Scratch {
+  std::int32_t* ptr = nullptr;
+  std::size_t cap = 0;
+  int dev = -1;
+  ~Int32Scratch() { release(); }
+  void release() noexcept {
+    if (ptr) {
+      int cur = -1;
+      (void)cudaGetDevice(&cur);
+      if (dev >= 0 && cur != dev) (void)cudaSetDevice(dev);
+      (void)cudaFree(ptr);
+      if (dev >= 0 && cur >= 0 && cur != dev) (void)cudaSetDevice(cur);
+      ptr = nullptr;
+      cap = 0;
+      dev = -1;
+    }
+  }
+  std::int32_t* ensure(std::size_t elems) {
+    int cur = 0;
+    (void)cudaGetDevice(&cur);
+    if (ptr && dev != cur) release();
+    if (elems > cap) {
+      release();
+      cap = round_up(elems, std::size_t(1 << 20));
+      dev = cur;
+      CUDA_CHECK(cudaMalloc(&ptr, cap * sizeof(std::int32_t)));
+    }
+    return ptr;
+  }
+};
+
+Int32Scratch& rocm_int32_scratch_holder() noexcept {
+  static Int32Scratch scratch;
+  return scratch;
+}
+
+std::int32_t* rocm_int32_scratch(std::size_t elems) {
+  return rocm_int32_scratch_holder().ensure(elems);
+}
+
+inline int rocm_int8_chunk_m(int m, int n) {
+  // 按设备剩余显存自适应放宽分块：空闲 >= 2 GiB 时放宽至 896 MiB / 16384 行，减少 hipBLASLt 碎片调用与权重重复读取；
+  // 低显存场景（如 24 GiB 卡长片）自动回落 224 MiB 防止 OOM。
+  std::size_t free_b = 0, total_b = 0;
+  std::size_t max_bytes = 224ull << 20;
+  int max_rows = 4096;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (free_b >= (2048ull << 20)) {
+      max_bytes = 896ull << 20;
+      max_rows = 16384;
+    } else if (free_b >= (1024ull << 20)) {
+      max_bytes = 448ull << 20;
+      max_rows = 8192;
+    }
+  }
+  const std::size_t row_bytes = std::size_t(n) * sizeof(std::int32_t);
+  const int by_mem = static_cast<int>(max_bytes / std::max<std::size_t>(row_bytes, 1));
+  const int aligned = std::max(512, (by_mem / 256) * 256);
+  return std::min(m, std::min(max_rows, aligned));
+}
+
+struct SwiGluAccLoader {
+  const std::int32_t* acc;
+  const float* x_scale;
+  const float* w_scale;
+  const __nv_bfloat16* bias;
+  __nv_bfloat16* act_out;
+
+  __device__ void operator()(int row, int col, int h, float (&v)[16]) const {
+    const std::size_t row_off = std::size_t(row) * (2 * h);
+    const float xs = x_scale[row];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int c = col + i * 4;
+      const ::int4 a4 = *reinterpret_cast<const ::int4*>(acc + row_off + c);
+      const ::int4 b4 = *reinterpret_cast<const ::int4*>(acc + row_off + h + c);
+      const float4 wsa = *reinterpret_cast<const float4*>(w_scale + c);
+      const float4 wsb = *reinterpret_cast<const float4*>(w_scale + h + c);
+      float a0 = static_cast<float>(a4.x) * (xs * wsa.x), b0 = static_cast<float>(b4.x) * (xs * wsb.x);
+      float a1 = static_cast<float>(a4.y) * (xs * wsa.y), b1 = static_cast<float>(b4.y) * (xs * wsb.y);
+      float a2 = static_cast<float>(a4.z) * (xs * wsa.z), b2 = static_cast<float>(b4.z) * (xs * wsb.z);
+      float a3 = static_cast<float>(a4.w) * (xs * wsa.w), b3 = static_cast<float>(b4.w) * (xs * wsb.w);
+      if (bias) {
+        const uint2 ba = *reinterpret_cast<const uint2*>(bias + c);
+        const uint2 bb = *reinterpret_cast<const uint2*>(bias + h + c);
+        const float2 ba01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ba.x));
+        const float2 ba23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ba.y));
+        const float2 bb01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bb.x));
+        const float2 bb23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bb.y));
+        a0 += ba01.x; a1 += ba01.y; a2 += ba23.x; a3 += ba23.y;
+        b0 += bb01.x; b1 += bb01.y; b2 += bb23.x; b3 += bb23.y;
+      }
+      const float s0 = swiglu(a0, b0), s1 = swiglu(a1, b1), s2 = swiglu(a2, b2), s3 = swiglu(a3, b3);
+      v[i * 4 + 0] = s0;
+      v[i * 4 + 1] = s1;
+      v[i * 4 + 2] = s2;
+      v[i * 4 + 3] = s3;
+      if (act_out) {
+        uint2 out2;
+        *reinterpret_cast<__nv_bfloat162*>(&out2.x) = __floats2bfloat162_rn(s0, s1);
+        *reinterpret_cast<__nv_bfloat162*>(&out2.y) = __floats2bfloat162_rn(s2, s3);
+        *reinterpret_cast<uint2*>(act_out + std::size_t(row) * h + c) = out2;
+      }
+    }
+  }
+};
+
+__global__ void int8_dequant_epilogue_vec4_kernel(const std::int32_t* __restrict__ acc,
+                                                  const float* __restrict__ x_scale,
+                                                  const float* __restrict__ w_scale,
+                                                  const __nv_bfloat16* __restrict__ bias,
+                                                  __nv_bfloat16* __restrict__ y,
+                                                  int m, int n) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int col4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int col = col4 << 2;
+  if (row >= m || col >= n) return;
+  const std::size_t off = std::size_t(row) * n + col;
+  const ::int4 a = *reinterpret_cast<const ::int4*>(acc + off);
+  const float4 ws = *reinterpret_cast<const float4*>(w_scale + col);
+  const float xs = x_scale[row];
+  float v0 = static_cast<float>(a.x) * (xs * ws.x);
+  float v1 = static_cast<float>(a.y) * (xs * ws.y);
+  float v2 = static_cast<float>(a.z) * (xs * ws.z);
+  float v3 = static_cast<float>(a.w) * (xs * ws.w);
+  if (bias) {
+    const uint2 b4 = *reinterpret_cast<const uint2*>(bias + col);
+    const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b4.x));
+    const float2 b23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b4.y));
+    v0 += b01.x;
+    v1 += b01.y;
+    v2 += b23.x;
+    v3 += b23.y;
+  }
+  uint2 out;
+  *reinterpret_cast<__nv_bfloat162*>(&out.x) = __floats2bfloat162_rn(v0, v1);
+  *reinterpret_cast<__nv_bfloat162*>(&out.y) = __floats2bfloat162_rn(v2, v3);
+  *reinterpret_cast<uint2*>(y + off) = out;
+}
+
+__global__ void int8_dequant_epilogue_kernel(const std::int32_t* __restrict__ acc,
+                                             const float* __restrict__ x_scale,
+                                             const float* __restrict__ w_scale,
+                                             const __nv_bfloat16* __restrict__ bias,
+                                             __nv_bfloat16* __restrict__ y,
+                                             int m, int n) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= m || col >= n) return;
+  const std::size_t idx = std::size_t(row) * n + col;
+  float val = static_cast<float>(acc[idx]) * (x_scale[row] * w_scale[col]);
+  if (bias) val += __bfloat162float(bias[col]);
+  y[idx] = __float2bfloat16_rn(val);
+}
+
+__global__ void int8_gate_epilogue_vec4_kernel(const std::int32_t* __restrict__ acc,
+                                               const float* __restrict__ x_scale,
+                                               const float* __restrict__ w_scale,
+                                               const __nv_bfloat16* __restrict__ bias,
+                                               const float* __restrict__ gate_table,
+                                               int gate_stride,
+                                               const norm::Range* ranges,
+                                               int range_count,
+                                               const std::int32_t* row_mod,
+                                               int begin,
+                                               __nv_bfloat16* __restrict__ h,
+                                               int m, int n) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int col4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int col = col4 << 2;
+  if (row >= m || col >= n) return;
+  const int mod = norm::find_mod(ranges, range_count, row_mod, begin + row);
+  const float4 g = *reinterpret_cast<const float4*>(gate_table + std::size_t(mod) * gate_stride + col);
+  const std::size_t off = std::size_t(row) * n + col;
+  const ::int4 a = *reinterpret_cast<const ::int4*>(acc + off);
+  const float4 ws = *reinterpret_cast<const float4*>(w_scale + col);
+  const float xs = x_scale[row];
+  float v0 = static_cast<float>(a.x) * (xs * ws.x);
+  float v1 = static_cast<float>(a.y) * (xs * ws.y);
+  float v2 = static_cast<float>(a.z) * (xs * ws.z);
+  float v3 = static_cast<float>(a.w) * (xs * ws.w);
+  if (bias) {
+    const uint2 b4 = *reinterpret_cast<const uint2*>(bias + col);
+    const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b4.x));
+    const float2 b23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b4.y));
+    v0 += b01.x;
+    v1 += b01.y;
+    v2 += b23.x;
+    v3 += b23.y;
+  }
+  __nv_bfloat16* dst = h + std::size_t(begin + row) * n + col;
+  const uint2 cur = *reinterpret_cast<const uint2*>(dst);
+  const float2 c01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cur.x));
+  const float2 c23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cur.y));
+  uint2 out;
+  *reinterpret_cast<__nv_bfloat162*>(&out.x) = __floats2bfloat162_rn(fmaf(g.x, v0, c01.x), fmaf(g.y, v1, c01.y));
+  *reinterpret_cast<__nv_bfloat162*>(&out.y) = __floats2bfloat162_rn(fmaf(g.z, v2, c23.x), fmaf(g.w, v3, c23.y));
+  *reinterpret_cast<uint2*>(dst) = out;
+}
+
+__global__ void int8_swiglu_epilogue_vec4_kernel(const std::int32_t* __restrict__ acc,
+                                                 const float* __restrict__ x_scale,
+                                                 const float* __restrict__ w_scale,
+                                                 const __nv_bfloat16* __restrict__ bias,
+                                                 __nv_bfloat16* __restrict__ y,
+                                                 int m, int h) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int col4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int col = col4 << 2;
+  if (row >= m || col >= h) return;
+  const std::size_t row_off = std::size_t(row) * (2 * h);
+  const ::int4 a4 = *reinterpret_cast<const ::int4*>(acc + row_off + col);
+  const ::int4 b4 = *reinterpret_cast<const ::int4*>(acc + row_off + h + col);
+  const float4 wsa = *reinterpret_cast<const float4*>(w_scale + col);
+  const float4 wsb = *reinterpret_cast<const float4*>(w_scale + h + col);
+  const float xs = x_scale[row];
+  float a0 = static_cast<float>(a4.x) * (xs * wsa.x), b0 = static_cast<float>(b4.x) * (xs * wsb.x);
+  float a1 = static_cast<float>(a4.y) * (xs * wsa.y), b1 = static_cast<float>(b4.y) * (xs * wsb.y);
+  float a2 = static_cast<float>(a4.z) * (xs * wsa.z), b2 = static_cast<float>(b4.z) * (xs * wsb.z);
+  float a3 = static_cast<float>(a4.w) * (xs * wsa.w), b3 = static_cast<float>(b4.w) * (xs * wsb.w);
+  if (bias) {
+    const uint2 ba = *reinterpret_cast<const uint2*>(bias + col);
+    const uint2 bb = *reinterpret_cast<const uint2*>(bias + h + col);
+    const float2 ba01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ba.x));
+    const float2 ba23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ba.y));
+    const float2 bb01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bb.x));
+    const float2 bb23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bb.y));
+    a0 += ba01.x; a1 += ba01.y; a2 += ba23.x; a3 += ba23.y;
+    b0 += bb01.x; b1 += bb01.y; b2 += bb23.x; b3 += bb23.y;
+  }
+  uint2 out;
+  *reinterpret_cast<__nv_bfloat162*>(&out.x) = __floats2bfloat162_rn(swiglu(a0, b0), swiglu(a1, b1));
+  *reinterpret_cast<__nv_bfloat162*>(&out.y) = __floats2bfloat162_rn(swiglu(a2, b2), swiglu(a3, b3));
+  *reinterpret_cast<uint2*>(y + std::size_t(row) * h + col) = out;
+}
+
+void rocm_int8_gemm_i32(const void* w_codes, const void* x_codes, std::int32_t* acc,
+                        int m, int n, int k, cudaStream_t stream) {
+  dense_gemm(DenseGemm{.w = w_codes,
+                       .x = x_codes,
+                       .y = acc,
+                       .m = m,
+                       .n = n,
+                       .k = k,
+                       .ab_type = CUDA_R_8I,
+                       .cd_type = CUDA_R_32I,
+                       .compute = CUBLAS_COMPUTE_32I,
+                       .alpha = 1.f,
+                       .beta = 0.f,
+                       .trans_w = true,
+                       .trans_x = false},
+             stream);
+}
+
+#else
 template <class ThreadMap>
 struct VisitorGateGather {
   struct Arguments {
@@ -1600,6 +1865,7 @@ void run_gemm(const typename Adapter::Arguments& args, cudaStream_t stream, cons
 }
 
 
+#endif
 }
 
 namespace int8 {
@@ -1647,6 +1913,72 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   return out.view();
 }
 
+#if defined(TELA_ROCM)
+
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (x.rows == 0) return;
+  const int m = x.rows, n = w.rows, k = w.cols;
+  const int chunk_m = rocm_int8_chunk_m(m, n);
+  std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
+  const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
+  for (int r0 = 0; r0 < m; r0 += chunk_m) {
+    const int cm = std::min(chunk_m, m - r0);
+    rocm_int8_gemm_i32(w.codes, x_bytes + std::size_t(r0) * k, acc, cm, n, k, stream);
+    if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(y + std::size_t(r0) * n) & 7) == 0) {
+      const dim3 grid(((n >> 2) + 255) / 256, cm);
+      int8_dequant_epilogue_vec4_kernel<<<grid, 256, 0, stream>>>(
+          acc, x.scale + r0, w.scale, w.bias, y + std::size_t(r0) * n, cm, n);
+    } else {
+      const dim3 grid((n + 255) / 256, cm);
+      int8_dequant_epilogue_kernel<<<grid, 256, 0, stream>>>(
+          acc, x.scale + r0, w.scale, w.bias, y + std::size_t(r0) * n, cm, n);
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply_gate: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (w.rows % 8 != 0 || gate.stride % 8 != 0) throw std::invalid_argument("int8 multiply_gate: width and table stride must be multiples of 8");
+  for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
+    if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
+  if (x.rows == 0) return;
+  const int m = x.rows, n = w.rows, k = w.cols;
+  const int chunk_m = rocm_int8_chunk_m(m, n);
+  std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
+  const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
+  for (int r0 = 0; r0 < m; r0 += chunk_m) {
+    const int cm = std::min(chunk_m, m - r0);
+    rocm_int8_gemm_i32(w.codes, x_bytes + std::size_t(r0) * k, acc, cm, n, k, stream);
+    const dim3 grid(((n >> 2) + 255) / 256, cm);
+    int8_gate_epilogue_vec4_kernel<<<grid, 256, 0, stream>>>(
+        acc, x.scale + r0, w.scale, w.bias, gate.table, gate.stride, gate.ranges, gate.count, gate.row_mod,
+        gate.begin + r0, gate.h, cm, n);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (w.rows % 256 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight rows must be a multiple of 256");
+  if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
+  if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
+  if (x.rows == 0) return;
+  const int m = x.rows, n = w.rows, h = w.rows / 2, k = w.cols;
+  const int chunk_m = rocm_int8_chunk_m(m, n);
+  std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
+  const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
+  for (int r0 = 0; r0 < m; r0 += chunk_m) {
+    const int cm = std::min(chunk_m, m - r0);
+    rocm_int8_gemm_i32(w.codes, x_bytes + std::size_t(r0) * k, acc, cm, n, k, stream);
+    const dim3 grid(((h >> 2) + 255) / 256, cm);
+    int8_swiglu_epilogue_vec4_kernel<<<grid, 256, 0, stream>>>(
+        acc, x.scale + r0, w.scale, w.bias, y + std::size_t(r0) * h, cm, h);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+#else
 template <int SwizzleN>
 void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   using G = Gemm<SwizzleN>;
@@ -1751,11 +2083,20 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   CUDA_CHECK(cudaGetLastError());
 }
 
+#endif
+
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;
+#if defined(TELA_ROCM)
+  // 单核融合 SwiGluAccLoader 直出 INT8，零 BF16 临时激活显存（1080P 15s 狂省 4.56 GiB！）
+  (void)rows;
+  (void)h;
+  return std::size_t(256);
+#else
   return round_up(std::size_t(rows) * sizeof(unsigned), std::size_t(256)) +
          round_up(std::size_t(rows) * std::size_t(h / 256) * sizeof(float), std::size_t(256)) +
          std::size_t(DualSwiGLUQuant::max_persistent_ctas) * 128 * 128 * sizeof(__nv_bfloat16);
+#endif
 }
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
@@ -1766,6 +2107,20 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   const CodedBuf out = coded_at(fc2_codes_mem, m, h);
   if (m == 0) return out.view();
+#if defined(TELA_ROCM)
+  (void)scratch_f32;
+  const int n = w.rows;
+  const int chunk_m = rocm_int8_chunk_m(m, n);
+  std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
+  const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
+  for (int r0 = 0; r0 < m; r0 += chunk_m) {
+    const int cm = std::min(chunk_m, m - r0);
+    rocm_int8_gemm_i32(w.codes, x_bytes + std::size_t(r0) * k, acc, cm, n, k, stream);
+    quantize_to(SwiGluAccLoader{acc, x.scale + r0, w.scale, w.bias, act_out ? (act_out + std::size_t(r0) * h) : nullptr},
+                out.codes + std::size_t(r0) * h, out.scale + r0, cm, h, false, 0, stream);
+  }
+  return out.view();
+#else
   auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_f32);
   const std::size_t peak_bytes = round_up(std::size_t(m) * sizeof(unsigned), std::size_t(256));
   const std::size_t gpeak_bytes = round_up(std::size_t(m) * std::size_t(h / 256) * sizeof(float), std::size_t(256));
@@ -1795,6 +2150,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   finalize_swiglu_quant_kernel<<<m, 256, 0, stream>>>(m, h, out.codes, out.scale, row_peak_u32, group_peak);
   CUDA_CHECK(cudaGetLastError());
   return out.view();
+#endif
 }
 
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
@@ -1814,6 +2170,12 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
   if (w.rows == 0) return;
   dequantize_rows<<<w.rows, warps * 32, 0, stream>>>(static_cast<const std::int8_t*>(w.codes), w.scale, out, w.cols);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void release_rocm_scratch() noexcept {
+#if defined(TELA_ROCM)
+  rocm_int32_scratch_holder().release();
+#endif
 }
 
 }

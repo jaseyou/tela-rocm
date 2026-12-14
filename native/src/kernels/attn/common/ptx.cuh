@@ -14,6 +14,546 @@
 
 namespace tela::attn::ptx {
 
+#if defined(TELA_ROCM)
+
+using lds_u8_p = __attribute__((address_space(3))) std::uint8_t*;
+using lds_u16_p = __attribute__((address_space(3))) std::uint16_t*;
+using lds_u32_p = __attribute__((address_space(3))) std::uint32_t*;
+using lds_u4_p = __attribute__((address_space(3))) uint4*;
+using lds_void_cp = const __attribute__((address_space(3))) void*;
+
+__device__ __forceinline__ std::uint32_t to_smem(const void* p) {
+  auto lp = (lds_void_cp)p;
+  return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(lp));
+}
+
+using tela::l2::cp_async16;
+
+__device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
+  if (src_bytes >= 16) {
+    const uint4 v = *static_cast<const uint4*>(src);
+    auto* lp = reinterpret_cast<lds_u32_p>(static_cast<std::uintptr_t>(dst));
+    lp[0] = v.x;
+    lp[1] = v.y;
+    lp[2] = v.z;
+    lp[3] = v.w;
+  } else if (src_bytes <= 0) {
+    auto* lp = reinterpret_cast<lds_u32_p>(static_cast<std::uintptr_t>(dst));
+    lp[0] = 0u;
+    lp[1] = 0u;
+    lp[2] = 0u;
+    lp[3] = 0u;
+  } else {
+    auto* d = reinterpret_cast<lds_u8_p>(static_cast<std::uintptr_t>(dst));
+    const auto* s = static_cast<const std::uint8_t*>(src);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : std::uint8_t(0);
+  }
+}
+
+__device__ __forceinline__ void cp_commit() {}
+
+template <int N>
+__device__ __forceinline__ void cp_wait() {}
+
+__device__ __forceinline__ void ldsm2(std::uint32_t (&r)[2], std::uint32_t addr) {
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+#pragma unroll
+  for (int m = 0; m < 2; ++m) {
+    const std::uint32_t a = __shfl_sync(0xffffffffu, addr, m * 8 + gid);
+    r[m] = reinterpret_cast<lds_u32_p>(static_cast<std::uintptr_t>(a))[t4];
+  }
+}
+
+__device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], std::uint32_t addr) {
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    const std::uint32_t a = __shfl_sync(0xffffffffu, addr, m * 8 + gid);
+    r[m] = reinterpret_cast<lds_u32_p>(static_cast<std::uintptr_t>(a))[t4];
+  }
+}
+
+__device__ __forceinline__ void ldsm4_t(std::uint32_t (&r)[4], std::uint32_t addr) {
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    const std::uint32_t a0 = __shfl_sync(0xffffffffu, addr, m * 8 + 2 * t4);
+    const std::uint32_t a1 = __shfl_sync(0xffffffffu, addr, m * 8 + 2 * t4 + 1);
+    const std::uint16_t lo = reinterpret_cast<lds_u16_p>(static_cast<std::uintptr_t>(a0))[gid];
+    const std::uint16_t hi = reinterpret_cast<lds_u16_p>(static_cast<std::uintptr_t>(a1))[gid];
+    r[m] = static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
+  }
+}
+
+__device__ __forceinline__ std::int32_t rocm_dp4a_s8s8(std::uint32_t a, std::uint32_t b) {
+  std::int32_t sum = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int va = static_cast<std::int8_t>((a >> (8 * i)) & 0xFFu);
+    const int vb = static_cast<std::int8_t>((b >> (8 * i)) & 0xFFu);
+    sum += va * vb;
+  }
+  return sum;
+}
+
+__device__ __forceinline__ std::int32_t rocm_dp4a_u8s8(std::uint32_t a, std::uint32_t b) {
+  std::int32_t sum = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int va = static_cast<std::uint8_t>((a >> (8 * i)) & 0xFFu);
+    const int vb = static_cast<std::int8_t>((b >> (8 * i)) & 0xFFu);
+    sum += va * vb;
+  }
+  return sum;
+}
+
+__device__ __forceinline__ float rocm_dp2_f16(std::uint32_t a, std::uint32_t b) {
+  const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&a));
+  const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&b));
+  return fmaf(fa.x, fb.x, fa.y * fb.y);
+}
+
+__device__ __forceinline__ float rocm_dp2_bf16(std::uint32_t a, std::uint32_t b) {
+  const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+  const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+  return fmaf(fa.x, fb.x, fa.y * fb.y);
+}
+
+using rocm_half8 = _Float16 __attribute__((ext_vector_type(8)));
+using rocm_half16 = _Float16 __attribute__((ext_vector_type(16)));
+using rocm_bf16_8 = short __attribute__((ext_vector_type(8)));
+using rocm_bf16_16 = short __attribute__((ext_vector_type(16)));
+using rocm_float8 = float __attribute__((ext_vector_type(8)));
+using rocm_int8v = int __attribute__((ext_vector_type(8)));
+using rocm_int2v = int __attribute__((ext_vector_type(2)));
+using rocm_int4v = int __attribute__((ext_vector_type(4)));
+
+template <bool AUnsigned>
+__device__ __forceinline__ void rocm_wmma_i8_impl(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                                  std::uint32_t b1) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  const int s0 = a_row_gid * 4 + k_hi * 2;
+  const int s1 = s0 + 1;
+  const int bs0 = (m_idx & 7) * 4 + k_hi * 2;
+  const int bs1 = bs0 + 1;
+
+  rocm_int2v va0, vb0;
+  {
+    const std::uint32_t t0 = __shfl(a[0], s0), t1 = __shfl(a[1], s0);
+    const std::uint32_t u0 = __shfl(a[0], s1), u1 = __shfl(a[1], s1);
+    va0[0] = static_cast<int>(a_is_bot ? t1 : t0);
+    va0[1] = static_cast<int>(a_is_bot ? u1 : u0);
+    vb0[0] = static_cast<int>(__shfl(b0, bs0));
+    vb0[1] = static_cast<int>(__shfl(b0, bs1));
+  }
+  rocm_int8v vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb0, !AUnsigned, va0, vc, false);
+
+  rocm_int2v va1, vb1;
+  {
+    const std::uint32_t t0 = __shfl(a[2], s0), t1 = __shfl(a[3], s0);
+    const std::uint32_t u0 = __shfl(a[2], s1), u1 = __shfl(a[3], s1);
+    va1[0] = static_cast<int>(a_is_bot ? t1 : t0);
+    va1[1] = static_cast<int>(a_is_bot ? u1 : u0);
+    vb1[0] = static_cast<int>(__shfl(b1, bs0));
+    vb1[1] = static_cast<int>(__shfl(b1, bs1));
+  }
+  vc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb1, !AUnsigned, va1, vc, false);
+
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  int r_top[8], r_bot[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    r_top[i] = __shfl(vc[i], gid);
+    r_bot[i] = __shfl(vc[i], gid + 8);
+  }
+  d[0] += (t4 == 0) ? r_top[0] : (t4 == 1) ? r_top[2] : (t4 == 2) ? r_top[4] : r_top[6];
+  d[1] += (t4 == 0) ? r_top[1] : (t4 == 1) ? r_top[3] : (t4 == 2) ? r_top[5] : r_top[7];
+  d[2] += (t4 == 0) ? r_bot[0] : (t4 == 1) ? r_bot[2] : (t4 == 2) ? r_bot[4] : r_bot[6];
+  d[3] += (t4 == 0) ? r_bot[1] : (t4 == 1) ? r_bot[3] : (t4 == 2) ? r_bot[5] : r_bot[7];
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  rocm_int4v va0, vb0, va1, vb1;
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t t0 = __shfl(a[0], sa), t1 = __shfl(a[1], sa);
+    const std::uint32_t t2 = __shfl(a[2], sa), t3 = __shfl(a[3], sa);
+    va0[kk] = static_cast<int>(a_is_bot ? t1 : t0);
+    va1[kk] = static_cast<int>(a_is_bot ? t3 : t2);
+    vb0[kk] = static_cast<int>(__shfl(b0, sb));
+    vb1[kk] = static_cast<int>(__shfl(b1, sb));
+  }
+  rocm_int8v vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb0, !AUnsigned, va0, vc, false);
+  vc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb1, !AUnsigned, va1, vc, false);
+  // On gfx11 wmma, C[row=2*i + (lane>>4), col=lane&15] => for C^T=B*A^T: col_m=lane&15, row_n=2*i + (lane>>4)
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  int r_top_e[4], r_top_o[4], r_bot_e[4], r_bot_o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r_top_e[i] = __shfl(vc[i], gid);
+    r_top_o[i] = __shfl(vc[i], gid + 16);
+    r_bot_e[i] = __shfl(vc[i], gid + 8);
+    r_bot_o[i] = __shfl(vc[i], gid + 24);
+  }
+  d[0] += (t4 == 0) ? r_top_e[0] : (t4 == 1) ? r_top_e[1] : (t4 == 2) ? r_top_e[2] : r_top_e[3];
+  d[1] += (t4 == 0) ? r_top_o[0] : (t4 == 1) ? r_top_o[1] : (t4 == 2) ? r_top_o[2] : r_top_o[3];
+  d[2] += (t4 == 0) ? r_bot_e[0] : (t4 == 1) ? r_bot_e[1] : (t4 == 2) ? r_bot_e[2] : r_bot_e[3];
+  d[3] += (t4 == 0) ? r_bot_o[0] : (t4 == 1) ? r_bot_o[1] : (t4 == 2) ? r_bot_o[2] : r_bot_o[3];
+#else
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int la = gid * 4 + kk;
+    const int lb0 = (2 * t4) * 4 + kk;
+    const int lb1 = (2 * t4 + 1) * 4 + kk;
+    const std::uint32_t ra0 = __shfl_sync(0xffffffffu, a[0], la);
+    const std::uint32_t ra1 = __shfl_sync(0xffffffffu, a[1], la);
+    const std::uint32_t ra2 = __shfl_sync(0xffffffffu, a[2], la);
+    const std::uint32_t ra3 = __shfl_sync(0xffffffffu, a[3], la);
+    const std::uint32_t rb0_0 = __shfl_sync(0xffffffffu, b0, lb0);
+    const std::uint32_t rb1_0 = __shfl_sync(0xffffffffu, b1, lb0);
+    const std::uint32_t rb0_1 = __shfl_sync(0xffffffffu, b0, lb1);
+    const std::uint32_t rb1_1 = __shfl_sync(0xffffffffu, b1, lb1);
+    if constexpr (AUnsigned) {
+      d[0] += rocm_dp4a_u8s8(ra0, rb0_0) + rocm_dp4a_u8s8(ra2, rb1_0);
+      d[1] += rocm_dp4a_u8s8(ra0, rb0_1) + rocm_dp4a_u8s8(ra2, rb1_1);
+      d[2] += rocm_dp4a_u8s8(ra1, rb0_0) + rocm_dp4a_u8s8(ra3, rb1_0);
+      d[3] += rocm_dp4a_u8s8(ra1, rb0_1) + rocm_dp4a_u8s8(ra3, rb1_1);
+    } else {
+      d[0] += rocm_dp4a_s8s8(ra0, rb0_0) + rocm_dp4a_s8s8(ra2, rb1_0);
+      d[1] += rocm_dp4a_s8s8(ra0, rb0_1) + rocm_dp4a_s8s8(ra2, rb1_1);
+      d[2] += rocm_dp4a_s8s8(ra1, rb0_0) + rocm_dp4a_s8s8(ra3, rb1_0);
+      d[3] += rocm_dp4a_s8s8(ra1, rb0_1) + rocm_dp4a_s8s8(ra3, rb1_1);
+    }
+  }
+#endif
+}
+
+__device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  rocm_wmma_i8_impl<false>(d, a, b0, b1);
+}
+
+__device__ __forceinline__ void mma_s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                           std::uint32_t b1) {
+  rocm_wmma_i8_impl<false>(d, a, b0, b1);
+}
+
+__device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  rocm_wmma_i8_impl<true>(d, a, b0, b1);
+}
+
+__device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                             std::uint32_t b1) {
+  rocm_wmma_i8_impl<true>(d, a, b0, b1);
+}
+
+__device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  std::uint32_t a_u32[4], b_u32[4];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t v0 = __shfl(a[0], sa), v1 = __shfl(a[1], sa);
+    const std::uint32_t v2 = __shfl(a[2], sa), v3 = __shfl(a[3], sa);
+    a_u32[kk] = k_hi ? (a_is_bot ? v3 : v2) : (a_is_bot ? v1 : v0);
+    const std::uint32_t vb0 = __shfl(b0, sb), vb1 = __shfl(b1, sb);
+    b_u32[kk] = k_hi ? vb1 : vb0;
+  }
+  const rocm_half8 va = *reinterpret_cast<const rocm_half8*>(a_u32);
+  const rocm_half8 vb = *reinterpret_cast<const rocm_half8*>(b_u32);
+  rocm_float8 vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vb, va, vc);
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  float r_top[8], r_bot[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    r_top[i] = __shfl(vc[i], gid);
+    r_bot[i] = __shfl(vc[i], gid + 8);
+  }
+  d[0] += (t4 == 0) ? r_top[0] : (t4 == 1) ? r_top[2] : (t4 == 2) ? r_top[4] : r_top[6];
+  d[1] += (t4 == 0) ? r_top[1] : (t4 == 1) ? r_top[3] : (t4 == 2) ? r_top[5] : r_top[7];
+  d[2] += (t4 == 0) ? r_bot[0] : (t4 == 1) ? r_bot[2] : (t4 == 2) ? r_bot[4] : r_bot[6];
+  d[3] += (t4 == 0) ? r_bot[1] : (t4 == 1) ? r_bot[3] : (t4 == 2) ? r_bot[5] : r_bot[7];
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  std::uint32_t a_u32[8], b_u32[8];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t v0 = __shfl(a[0], sa), v1 = __shfl(a[1], sa);
+    const std::uint32_t v2 = __shfl(a[2], sa), v3 = __shfl(a[3], sa);
+    a_u32[kk] = a_is_bot ? v1 : v0;
+    a_u32[kk + 4] = a_is_bot ? v3 : v2;
+    b_u32[kk] = __shfl(b0, sb);
+    b_u32[kk + 4] = __shfl(b1, sb);
+  }
+  const rocm_half16 va = *reinterpret_cast<const rocm_half16*>(a_u32);
+  const rocm_half16 vb = *reinterpret_cast<const rocm_half16*>(b_u32);
+  rocm_float8 vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vb, va, vc);
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  float r_top_e[4], r_top_o[4], r_bot_e[4], r_bot_o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r_top_e[i] = __shfl(vc[i], gid);
+    r_top_o[i] = __shfl(vc[i], gid + 16);
+    r_bot_e[i] = __shfl(vc[i], gid + 8);
+    r_bot_o[i] = __shfl(vc[i], gid + 24);
+  }
+  d[0] += (t4 == 0) ? r_top_e[0] : (t4 == 1) ? r_top_e[1] : (t4 == 2) ? r_top_e[2] : r_top_e[3];
+  d[1] += (t4 == 0) ? r_top_o[0] : (t4 == 1) ? r_top_o[1] : (t4 == 2) ? r_top_o[2] : r_top_o[3];
+  d[2] += (t4 == 0) ? r_bot_e[0] : (t4 == 1) ? r_bot_e[1] : (t4 == 2) ? r_bot_e[2] : r_bot_e[3];
+  d[3] += (t4 == 0) ? r_bot_o[0] : (t4 == 1) ? r_bot_o[1] : (t4 == 2) ? r_bot_o[2] : r_bot_o[3];
+#else
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int la = gid * 4 + kk;
+    const int lb0 = (2 * t4) * 4 + kk;
+    const int lb1 = (2 * t4 + 1) * 4 + kk;
+    const std::uint32_t ra0 = __shfl_sync(0xffffffffu, a[0], la);
+    const std::uint32_t ra1 = __shfl_sync(0xffffffffu, a[1], la);
+    const std::uint32_t ra2 = __shfl_sync(0xffffffffu, a[2], la);
+    const std::uint32_t ra3 = __shfl_sync(0xffffffffu, a[3], la);
+    const std::uint32_t rb0_0 = __shfl_sync(0xffffffffu, b0, lb0);
+    const std::uint32_t rb1_0 = __shfl_sync(0xffffffffu, b1, lb0);
+    const std::uint32_t rb0_1 = __shfl_sync(0xffffffffu, b0, lb1);
+    const std::uint32_t rb1_1 = __shfl_sync(0xffffffffu, b1, lb1);
+    d[0] += rocm_dp2_f16(ra0, rb0_0) + rocm_dp2_f16(ra2, rb1_0);
+    d[1] += rocm_dp2_f16(ra0, rb0_1) + rocm_dp2_f16(ra2, rb1_1);
+    d[2] += rocm_dp2_f16(ra1, rb0_0) + rocm_dp2_f16(ra3, rb1_0);
+    d[3] += rocm_dp2_f16(ra1, rb0_1) + rocm_dp2_f16(ra3, rb1_1);
+  }
+#endif
+}
+
+// Paired 16x16x16 f16 MMA: computes d0 (cols 0..7) and d1 (cols 8..15) in ONE hardware v_wmma!
+__device__ __forceinline__ void mma_f16_x2(float (&d0)[4], float (&d1)[4], const std::uint32_t (&a)[4],
+                                           std::uint32_t b0, std::uint32_t b1, std::uint32_t b2, std::uint32_t b3) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  std::uint32_t a_u32[4], b_u32[4];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t v0 = __shfl(a[0], sa), v1 = __shfl(a[1], sa);
+    const std::uint32_t v2 = __shfl(a[2], sa), v3 = __shfl(a[3], sa);
+    a_u32[kk] = k_hi ? (a_is_bot ? v3 : v2) : (a_is_bot ? v1 : v0);
+    const std::uint32_t vb0 = __shfl(b0, sb), vb1 = __shfl(b1, sb);
+    const std::uint32_t vb2 = __shfl(b2, sb), vb3 = __shfl(b3, sb);
+    b_u32[kk] = a_is_bot ? (k_hi ? vb3 : vb2) : (k_hi ? vb1 : vb0);
+  }
+  const rocm_half8 va = *reinterpret_cast<const rocm_half8*>(a_u32);
+  const rocm_half8 vb = *reinterpret_cast<const rocm_half8*>(b_u32);
+  rocm_float8 vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vb, va, vc);
+  // C^T = B * A^T: lane m (0..15) holds cols 0..7 in vc[0..7]; lane m+16 (16..31) holds cols 8..15 in vc[0..7]!
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  float r0t[8], r0b[8], r1t[8], r1b[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    r0t[i] = __shfl(vc[i], gid);
+    r0b[i] = __shfl(vc[i], gid + 8);
+    r1t[i] = __shfl(vc[i], gid + 16);
+    r1b[i] = __shfl(vc[i], gid + 24);
+  }
+  d0[0] += (t4 == 0) ? r0t[0] : (t4 == 1) ? r0t[2] : (t4 == 2) ? r0t[4] : r0t[6];
+  d0[1] += (t4 == 0) ? r0t[1] : (t4 == 1) ? r0t[3] : (t4 == 2) ? r0t[5] : r0t[7];
+  d0[2] += (t4 == 0) ? r0b[0] : (t4 == 1) ? r0b[2] : (t4 == 2) ? r0b[4] : r0b[6];
+  d0[3] += (t4 == 0) ? r0b[1] : (t4 == 1) ? r0b[3] : (t4 == 2) ? r0b[5] : r0b[7];
+  d1[0] += (t4 == 0) ? r1t[0] : (t4 == 1) ? r1t[2] : (t4 == 2) ? r1t[4] : r1t[6];
+  d1[1] += (t4 == 0) ? r1t[1] : (t4 == 1) ? r1t[3] : (t4 == 2) ? r1t[5] : r1t[7];
+  d1[2] += (t4 == 0) ? r1b[0] : (t4 == 1) ? r1b[2] : (t4 == 2) ? r1b[4] : r1b[6];
+  d1[3] += (t4 == 0) ? r1b[1] : (t4 == 1) ? r1b[3] : (t4 == 2) ? r1b[5] : r1b[7];
+#else
+  mma_f16(d0, a, b0, b1);
+  mma_f16(d1, a, b2, b3);
+#endif
+}
+
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  std::uint32_t a_u32[4], b_u32[4];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t v0 = __shfl(a[0], sa), v1 = __shfl(a[1], sa);
+    const std::uint32_t v2 = __shfl(a[2], sa), v3 = __shfl(a[3], sa);
+    a_u32[kk] = k_hi ? (a_is_bot ? v3 : v2) : (a_is_bot ? v1 : v0);
+    const std::uint32_t vb0 = __shfl(b0, sb), vb1 = __shfl(b1, sb);
+    b_u32[kk] = k_hi ? vb1 : vb0;
+  }
+  const rocm_bf16_8 va = *reinterpret_cast<const rocm_bf16_8*>(a_u32);
+  const rocm_bf16_8 vb = *reinterpret_cast<const rocm_bf16_8*>(b_u32);
+  rocm_float8 vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb, va, vc);
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  float r_top[8], r_bot[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    r_top[i] = __shfl(vc[i], gid);
+    r_bot[i] = __shfl(vc[i], gid + 8);
+  }
+  d[0] += (t4 == 0) ? r_top[0] : (t4 == 1) ? r_top[2] : (t4 == 2) ? r_top[4] : r_top[6];
+  d[1] += (t4 == 0) ? r_top[1] : (t4 == 1) ? r_top[3] : (t4 == 2) ? r_top[5] : r_top[7];
+  d[2] += (t4 == 0) ? r_bot[0] : (t4 == 1) ? r_bot[2] : (t4 == 2) ? r_bot[4] : r_bot[6];
+  d[3] += (t4 == 0) ? r_bot[1] : (t4 == 1) ? r_bot[3] : (t4 == 2) ? r_bot[5] : r_bot[7];
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  std::uint32_t a_u32[8], b_u32[8];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t v0 = __shfl(a[0], sa), v1 = __shfl(a[1], sa);
+    const std::uint32_t v2 = __shfl(a[2], sa), v3 = __shfl(a[3], sa);
+    a_u32[kk] = a_is_bot ? v1 : v0;
+    a_u32[kk + 4] = a_is_bot ? v3 : v2;
+    b_u32[kk] = __shfl(b0, sb);
+    b_u32[kk + 4] = __shfl(b1, sb);
+  }
+  const rocm_bf16_16 va = *reinterpret_cast<const rocm_bf16_16*>(a_u32);
+  const rocm_bf16_16 vb = *reinterpret_cast<const rocm_bf16_16*>(b_u32);
+  rocm_float8 vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(vb, va, vc);
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  float r_top_e[4], r_top_o[4], r_bot_e[4], r_bot_o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r_top_e[i] = __shfl(vc[i], gid);
+    r_top_o[i] = __shfl(vc[i], gid + 16);
+    r_bot_e[i] = __shfl(vc[i], gid + 8);
+    r_bot_o[i] = __shfl(vc[i], gid + 24);
+  }
+  d[0] += (t4 == 0) ? r_top_e[0] : (t4 == 1) ? r_top_e[1] : (t4 == 2) ? r_top_e[2] : r_top_e[3];
+  d[1] += (t4 == 0) ? r_top_o[0] : (t4 == 1) ? r_top_o[1] : (t4 == 2) ? r_top_o[2] : r_top_o[3];
+  d[2] += (t4 == 0) ? r_bot_e[0] : (t4 == 1) ? r_bot_e[1] : (t4 == 2) ? r_bot_e[2] : r_bot_e[3];
+  d[3] += (t4 == 0) ? r_bot_o[0] : (t4 == 1) ? r_bot_o[1] : (t4 == 2) ? r_bot_o[2] : r_bot_o[3];
+#else
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int la = gid * 4 + kk;
+    const int lb0 = (2 * t4) * 4 + kk;
+    const int lb1 = (2 * t4 + 1) * 4 + kk;
+    const std::uint32_t ra0 = __shfl_sync(0xffffffffu, a[0], la);
+    const std::uint32_t ra1 = __shfl_sync(0xffffffffu, a[1], la);
+    const std::uint32_t ra2 = __shfl_sync(0xffffffffu, a[2], la);
+    const std::uint32_t ra3 = __shfl_sync(0xffffffffu, a[3], la);
+    const std::uint32_t rb0_0 = __shfl_sync(0xffffffffu, b0, lb0);
+    const std::uint32_t rb1_0 = __shfl_sync(0xffffffffu, b1, lb0);
+    const std::uint32_t rb0_1 = __shfl_sync(0xffffffffu, b0, lb1);
+    const std::uint32_t rb1_1 = __shfl_sync(0xffffffffu, b1, lb1);
+    d[0] += rocm_dp2_bf16(ra0, rb0_0) + rocm_dp2_bf16(ra2, rb1_0);
+    d[1] += rocm_dp2_bf16(ra0, rb0_1) + rocm_dp2_bf16(ra2, rb1_1);
+    d[2] += rocm_dp2_bf16(ra1, rb0_0) + rocm_dp2_bf16(ra3, rb1_0);
+    d[3] += rocm_dp2_bf16(ra1, rb0_1) + rocm_dp2_bf16(ra3, rb1_1);
+  }
+#endif
+}
+
+__device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                             std::uint32_t b1) {
+  (void)d;
+  (void)a;
+  (void)b0;
+  (void)b1;
+  __trap();
+}
+
+__device__ __forceinline__ float ex2(float x) { return exp2f(x); }
+
+__device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
+  auto clamp_u8 = [](float x) -> std::uint32_t {
+    int v = __float2int_rn(x);
+    v = v < 0 ? 0 : (v > 255 ? 255 : v);
+    return static_cast<std::uint32_t>(v);
+  };
+  return clamp_u8(a) | (clamp_u8(b) << 8) | (clamp_u8(c) << 16) | (clamp_u8(d) << 24);
+}
+
+__device__ __forceinline__ std::uint32_t pack_f16(float lo, float hi) {
+  const __half2 h = __floats2half2_rn(lo, hi);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
+
+__device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
+  const __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
+
+__device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
+  (void)a;
+  (void)b;
+  __trap();
+  return 0u;
+}
+
+__device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  __trap();
+  return 0u;
+}
+
+#else
 __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
   return tela::kernels::smem_addr(p);
 }
@@ -203,6 +743,7 @@ __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, fl
   return 0u;
 #endif
 }
+#endif
 
 // XOR swizzle of 16-byte chunks: 8-row bank-conflict-free layout for >=128-byte rows.
 __device__ __forceinline__ std::uint32_t swizzle_xor8(int r, int c, int row_bytes) {

@@ -14,6 +14,194 @@
 #include <unordered_map>
 
 namespace tela::linear {
+
+#if defined(TELA_ROCM)
+
+void rocm_add_bias_epilogue(void* y, const void* bias, cudaDataType cd_type,
+                            int n, int m, int batches,
+                            std::int64_t ldy, std::int64_t stride_y,
+                            cudaStream_t stream);
+
+namespace {
+
+rocblas_datatype to_rocblas_dtype(cudaDataType t) {
+  switch (t) {
+    case CUDA_R_32F: return rocblas_datatype_f32_r;
+    case CUDA_R_16F: return rocblas_datatype_f16_r;
+    case CUDA_R_16BF: return rocblas_datatype_bf16_r;
+    case CUDA_R_8I: return rocblas_datatype_i8_r;
+    case CUDA_R_32I: return rocblas_datatype_i32_r;
+    default:
+      throw std::runtime_error("rocBLAS: unsupported cudaDataType " + std::to_string(int(t)));
+  }
+}
+
+rocblas_datatype to_rocblas_compute(cublasComputeType_t c) {
+  switch (c) {
+    case CUBLAS_COMPUTE_16F: return rocblas_datatype_f16_r;
+    case CUBLAS_COMPUTE_32I: return rocblas_datatype_i32_r;
+    default: return rocblas_datatype_f32_r;
+  }
+}
+
+rocblas_handle get_rocblas_handle() {
+  struct Handle {
+    rocblas_handle h = nullptr;
+    Handle() {
+      if (rocblas_create_handle(&h) != rocblas_status_success) {
+        throw std::runtime_error("rocblas_create_handle failed");
+      }
+      rocblas_set_pointer_mode(h, rocblas_pointer_mode_host);
+    }
+    ~Handle() {
+      if (h) rocblas_destroy_handle(h);
+    }
+  };
+  thread_local Handle tl;
+  return tl.h;
+}
+
+}  // namespace
+
+std::size_t device_l2_bytes(int dev) {
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+  static std::atomic<std::size_t> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int l2 = 0;
+  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+  const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
+  if (dev >= 0 && dev < 64) cache[dev].store(bytes, std::memory_order_relaxed);
+  return bytes;
+}
+
+bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
+  if (g.m == 0 || g.n == 0 || g.k == 0) return true;
+  if (g.ab_type == CUDA_R_8F_E4M3 || g.ab_type == CUDA_R_8F_E5M2) return false;
+
+  const int w_rows = g.trans_w ? g.k : g.n;
+  const int x_rows = g.trans_x ? g.m : g.k;
+  const int ldw = static_cast<int>(g.ldw > 0 ? g.ldw : w_rows);
+  const int ldx = static_cast<int>(g.ldx > 0 ? g.ldx : x_rows);
+  const int ldy = static_cast<int>(g.ldy > 0 ? g.ldy : g.n);
+
+  const rocblas_operation op_w = g.trans_w ? rocblas_operation_transpose : rocblas_operation_none;
+  const rocblas_operation op_x = g.trans_x ? rocblas_operation_transpose : rocblas_operation_none;
+  const rocblas_datatype ab_dt = to_rocblas_dtype(g.ab_type);
+  const rocblas_datatype cd_dt = to_rocblas_dtype(g.cd_type);
+  const rocblas_datatype comp_dt = to_rocblas_compute(g.compute);
+
+  rocblas_handle handle = get_rocblas_handle();
+  if (rocblas_set_stream(handle, stream) != rocblas_status_success) return false;
+
+  const float alpha_f = g.alpha;
+  const float beta_f = g.beta;
+  const __half alpha_h = __float2half_rn(g.alpha);
+  const __half beta_h = __float2half_rn(g.beta);
+  const std::int32_t alpha_i = static_cast<std::int32_t>(g.alpha);
+  const std::int32_t beta_i = static_cast<std::int32_t>(g.beta);
+
+  const void* alpha_ptr = &alpha_f;
+  const void* beta_ptr = &beta_f;
+  if (comp_dt == rocblas_datatype_f16_r) {
+    alpha_ptr = &alpha_h;
+    beta_ptr = &beta_h;
+  } else if (comp_dt == rocblas_datatype_i32_r) {
+    alpha_ptr = &alpha_i;
+    beta_ptr = &beta_i;
+  }
+
+  rocblas_status st = rocblas_status_success;
+  if (g.batches <= 1) {
+    st = rocblas_gemm_ex(handle, op_w, op_x,
+                         g.n, g.m, g.k,
+                         alpha_ptr,
+                         g.w, ab_dt, ldw,
+                         g.x, ab_dt, ldx,
+                         beta_ptr,
+                         g.y, cd_dt, ldy,
+                         g.y, cd_dt, ldy,
+                         comp_dt, rocblas_gemm_algo_standard, 0, 0);
+  } else {
+    st = rocblas_gemm_strided_batched_ex(handle, op_w, op_x,
+                                         g.n, g.m, g.k,
+                                         alpha_ptr,
+                                         g.w, ab_dt, ldw, 0,
+                                         g.x, ab_dt, ldx, g.stride_x,
+                                         beta_ptr,
+                                         g.y, cd_dt, ldy, g.stride_y,
+                                         g.y, cd_dt, ldy, g.stride_y,
+                                         g.batches, comp_dt, rocblas_gemm_algo_standard, 0, 0);
+  }
+  if (st != rocblas_status_success) return false;
+
+  if (g.bias != nullptr) {
+    rocm_add_bias_epilogue(g.y, g.bias, g.cd_type, g.n, g.m, g.batches, ldy, g.stride_y, stream);
+  }
+  return true;
+}
+
+void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
+  if (!try_dense_gemm(g, stream))
+    throw std::runtime_error("dense_gemm: rocBLAS failed for " + std::to_string(g.m) + " x " +
+                             std::to_string(g.n) + " x " + std::to_string(g.k));
+}
+
+void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const float* a, int lda, const float* b,
+              int ldb, float beta, float* c, int ldc, bool use_tf32, void* ws, std::size_t ws_bytes,
+              cudaStream_t stream) {
+  dense_gemm(DenseGemm{.w = b,
+                       .x = a,
+                       .y = c,
+                       .m = m,
+                       .n = n,
+                       .k = k,
+                       .ab_type = CUDA_R_32F,
+                       .cd_type = CUDA_R_32F,
+                       .compute = use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
+                       .ldx = lda,
+                       .ldy = ldc,
+                       .alpha = alpha,
+                       .beta = beta,
+                       .workspace = ws,
+                       .workspace_bytes = ws_bytes,
+                       .ldw = ldb,
+                       .trans_w = trans_b,
+                       .trans_x = trans_a},
+             stream);
+}
+
+int device_sm(int dev) {
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
+}
+
+int device_smem_optin_bytes(int dev) {
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int bytes = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < 64) cache[dev].store(bytes, std::memory_order_relaxed);
+  return bytes;
+}
+
+#else
 namespace {
 
 struct Descs {
@@ -388,4 +576,5 @@ void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, cons
              stream);
 }
 
+#endif  // TELA_ROCM
 }

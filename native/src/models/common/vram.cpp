@@ -91,8 +91,10 @@ std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::s
 }
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes) {
+#if !defined(TELA_ROCM)
   static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
   if (!has_driver) throw std::runtime_error("vram::usable_bytes: no CUDA driver");
+#endif
   gpu::DeviceGuard scope(device);
   std::size_t free_bytes = 0, total_bytes = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));

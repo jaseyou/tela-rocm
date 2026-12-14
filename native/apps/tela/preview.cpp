@@ -1,4 +1,7 @@
 #include "preview.h"
+#if defined(TELA_ROCM)
+#define cudaLaunchHostFunc hipLaunchHostFunc
+#endif
 
 #include "core/check.h"
 #include "core/os.h"

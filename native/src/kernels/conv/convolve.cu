@@ -3,11 +3,15 @@
 #include "kernels/common/launch.cuh"
 #include "kernels/conv/conv.h"
 
+#if defined(TELA_ROCM)
+#include "kernels/linear/blas.h"
+#else
 #include <cutlass/conv/conv3d_problem_size.h>
 #include <cutlass/conv/kernel/default_conv3d_fprop.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -19,6 +23,172 @@ namespace tela::conv {
 
 namespace {
 
+#if defined(TELA_ROCM)
+
+struct ConvScratch {
+  void* im2col = nullptr;
+  std::size_t im2col_bytes = 0;
+  void* acc = nullptr;
+  std::size_t acc_bytes = 0;
+  ~ConvScratch() {
+    if (im2col) (void)cudaFree(im2col);
+    if (acc) (void)cudaFree(acc);
+  }
+  void* ensure_im2col(std::size_t bytes) {
+    if (bytes > im2col_bytes) {
+      if (im2col) (void)cudaFree(im2col);
+      im2col_bytes = round_up(bytes, std::size_t(1 << 20));
+      CUDA_CHECK(cudaMalloc(&im2col, im2col_bytes));
+    }
+    return im2col;
+  }
+  void* ensure_acc(std::size_t bytes) {
+    if (bytes > acc_bytes) {
+      if (acc) (void)cudaFree(acc);
+      acc_bytes = round_up(bytes, std::size_t(1 << 20));
+      CUDA_CHECK(cudaMalloc(&acc, acc_bytes));
+    }
+    return acc;
+  }
+};
+
+ConvScratch& rocm_conv_scratch() {
+  thread_local ConvScratch s;
+  return s;
+}
+
+template <typename T>
+__global__ void im2col_3d_frame_kernel(const T* __restrict__ x, T* __restrict__ col,
+                                       int d, int h, int w, int c,
+                                       int kt, int kr, int ks,
+                                       int stride_t, int stride_hw,
+                                       int p, int q, int iz) {
+  const int k_dim = kt * kr * ks * c;
+  const std::size_t total = std::size_t(p) * q * k_dim;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int kk = static_cast<int>(idx % k_dim);
+  const int pq = static_cast<int>(idx / k_dim);
+  const int ip = pq / q;
+  const int iq = pq % q;
+  const int ic = kk % c;
+  int rem = kk / c;
+  const int is = rem % ks;
+  rem /= ks;
+  const int ir = rem % kr;
+  const int it = rem / kr;
+  const int id = iz * stride_t + it;
+  const int ih = ip * stride_hw + ir;
+  const int iw = iq * stride_hw + is;
+  const std::size_t src_idx = ((std::size_t(id) * h + ih) * w + iw) * c + ic;
+  col[idx] = x[src_idx];
+}
+
+template <bool IsInt8>
+__global__ void conv_epilogue_frame_kernel(const void* __restrict__ acc_ptr,
+                                           const float* __restrict__ x_scale,
+                                           int item_idx,
+                                           const float* __restrict__ w_scale,
+                                           const float* __restrict__ bias,
+                                           const __half* __restrict__ residual,
+                                           __half* __restrict__ y,
+                                           int rows, int k) {
+  const std::size_t total = std::size_t(rows) * k;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int col = static_cast<int>(idx % k);
+  float val = 0.f;
+  if constexpr (IsInt8) {
+    const auto* acc = static_cast<const std::int32_t*>(acc_ptr);
+    val = fmaf(static_cast<float>(acc[idx]), x_scale[item_idx] * w_scale[col], bias[col]);
+  } else {
+    const auto* acc = static_cast<const float*>(acc_ptr);
+    val = acc[idx] + bias[col];
+  }
+  if (residual) val += __half2float(residual[idx]);
+  y[idx] = __float2half_rn(val);
+}
+
+template <Format format, bool Fp16Acc = false>
+void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
+              cudaStream_t stream) {
+  (void)Fp16Acc;
+  const Shape in = x.shape;
+  TELA_CHECK(x.codes && w.codes && w.bias && y, "convolve: null pointer");
+  TELA_CHECK(in.c == w.c, "convolve: channel count mismatch between input and filter");
+  TELA_CHECK(in.c % 8 == 0 && w.k % 8 == 0, "convolve: c and k must be a multiple of 8");
+  TELA_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
+             "convolve: invalid stride or spatial extent smaller than filter");
+  if constexpr (format == Format::int8) {
+    TELA_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
+  }
+  const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
+  if (in.n <= 0 || z <= 0 || p <= 0 || q <= 0 || w.k <= 0) return;
+
+  const int m_frame = p * q;
+  const int k_gemm = w.t * w.r * w.s * in.c;
+  const int n_gemm = w.k;
+  ConvScratch& sc = rocm_conv_scratch();
+  constexpr bool is_i8 = (format == Format::int8);
+  void* col_buf = sc.ensure_im2col(std::size_t(m_frame) * k_gemm * (is_i8 ? 1 : 2));
+  void* acc_buf = sc.ensure_acc(std::size_t(m_frame) * n_gemm * sizeof(float));
+
+  const std::size_t item_in_elems = std::size_t(in.d) * in.h * in.w * in.c;
+  const std::size_t frame_out_elems = std::size_t(m_frame) * n_gemm;
+  const std::size_t im2col_total = std::size_t(m_frame) * k_gemm;
+  const int im2col_blocks = static_cast<int>((im2col_total + 255) / 256);
+  const int epi_blocks = static_cast<int>((frame_out_elems + 255) / 256);
+
+  for (int ni = 0; ni < in.n; ++ni) {
+    for (int iz = 0; iz < z; ++iz) {
+      const int frame_idx = ni * z + iz;
+      if constexpr (is_i8) {
+        const auto* x_item = static_cast<const std::int8_t*>(x.codes) + std::size_t(ni) * item_in_elems;
+        im2col_3d_frame_kernel<std::int8_t><<<im2col_blocks, 256, 0, stream>>>(
+            x_item, static_cast<std::int8_t*>(col_buf), in.d, in.h, in.w, in.c, w.t, w.r, w.s, stride_t, stride_hw, p, q, iz);
+        tela::linear::dense_gemm(tela::linear::DenseGemm{.w = w.codes,
+                                                         .x = col_buf,
+                                                         .y = acc_buf,
+                                                         .m = m_frame,
+                                                         .n = n_gemm,
+                                                         .k = k_gemm,
+                                                         .ab_type = CUDA_R_8I,
+                                                         .cd_type = CUDA_R_32I,
+                                                         .compute = CUBLAS_COMPUTE_32I,
+                                                         .alpha = 1.f,
+                                                         .beta = 0.f,
+                                                         .trans_w = true,
+                                                         .trans_x = false},
+                                 stream);
+      } else {
+        const auto* x_item = static_cast<const __half*>(x.codes) + std::size_t(ni) * item_in_elems;
+        im2col_3d_frame_kernel<__half><<<im2col_blocks, 256, 0, stream>>>(
+            x_item, static_cast<__half*>(col_buf), in.d, in.h, in.w, in.c, w.t, w.r, w.s, stride_t, stride_hw, p, q, iz);
+        tela::linear::dense_gemm(tela::linear::DenseGemm{.w = w.codes,
+                                                         .x = col_buf,
+                                                         .y = acc_buf,
+                                                         .m = m_frame,
+                                                         .n = n_gemm,
+                                                         .k = k_gemm,
+                                                         .ab_type = CUDA_R_16F,
+                                                         .cd_type = CUDA_R_32F,
+                                                         .compute = CUBLAS_COMPUTE_32F,
+                                                         .alpha = 1.f,
+                                                         .beta = 0.f,
+                                                         .trans_w = true,
+                                                         .trans_x = false},
+                                 stream);
+      }
+      const __half* res_frame = residual ? (residual + std::size_t(frame_idx) * frame_out_elems) : nullptr;
+      __half* y_frame = y + std::size_t(frame_idx) * frame_out_elems;
+      conv_epilogue_frame_kernel<is_i8><<<epi_blocks, 256, 0, stream>>>(
+          acc_buf, x.scale, ni, w.scale, w.bias, res_frame, y_frame, m_frame, n_gemm);
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+#else
 template <Format format, bool Fp16Acc = false, bool LegacySm75 = false>
 struct Operands;
 
@@ -314,6 +484,7 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   if (wide && format == Format::fp16 && c >= 256) return run.template operator()<64, 256, 32, 64, 3>();
   run.template operator()<128, 256, 64, 64, 3>();
 }
+#endif
 
 template <Format format>
 __global__ void prepare_weight_kernel(const __half* w, const __half* bias, int c, int t_all, int t_begin, Weight out) {

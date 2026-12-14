@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/reduce.cuh"
+#include <cuda_runtime.h>
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "models/h3/kernels/video_vae_kernels.h"

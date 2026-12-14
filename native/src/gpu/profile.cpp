@@ -54,8 +54,13 @@ Facts read(int device) {
   facts.smem_per_sm = props.sharedMemPerMultiprocessor;
   facts.smem = props.sharedMemPerBlockOptin;
   facts.vram = props.totalGlobalMem;
+#if defined(TELA_ROCM)
+  facts.has_fp8 = false;
+  facts.has_fp4 = false;
+#else
   facts.has_fp8 = facts.cc >= 89;
   facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
+#endif
   facts.is_integrated = props.integrated != 0;
   return facts;
 }
@@ -98,8 +103,13 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
     throw std::runtime_error("dit=" + std::string(label(p.weights)) + " with linear=" + std::string(label(p.linear)) +
                              " is unsupported on compute capability " + cc_label(facts.cc));
   }
+#if defined(TELA_ROCM)
+  p.dense = choose("attn-dense", overrides.dense, attn::Path::mma_int8_f16, facts);
+  p.sparse = choose("attn-sparse", overrides.sparse, attn::Path::mma_int8, facts);
+#else
   p.dense = choose("attn-dense", overrides.dense, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
   p.sparse = choose("attn-sparse", overrides.sparse, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
+#endif
   profile.residency = overrides.residency.value_or(Residency::keep);
   return profile;
 }

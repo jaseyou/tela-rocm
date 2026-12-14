@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_fp16.h>
 #define TELA_NVFP4_HD __host__ __device__ __forceinline__
 #else

@@ -20,9 +20,13 @@ constexpr int k_warps = k_block / 32;
 
 __device__ __forceinline__ float snake_inv_alpha(float a) {
   const float d = a + 1e-9f;
+#if defined(TELA_ROCM)
+  return 1.f / d;
+#else
   float r;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
   return fmaf(r, fmaf(-d, r, 1.f), r);
+#endif
 }
 
 __device__ __forceinline__ float snake_op(float x, float a) {

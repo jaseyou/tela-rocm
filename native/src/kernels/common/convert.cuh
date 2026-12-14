@@ -52,9 +52,13 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
 }
 
 __device__ __forceinline__ float ex2_approx_ftz(float x) {
+#if defined(TELA_ROCM)
+  return exp2f(x);
+#else
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#endif
 }
 
 // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.

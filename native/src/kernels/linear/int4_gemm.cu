@@ -180,7 +180,9 @@ __global__ void __launch_bounds__(kThreads, 2)
         if (ni2 > 0) {
           std::uint32_t dep;
           memcpy(&dep, &acc[3][ni2 * 2 - 1][3], sizeof(dep));
+#if !defined(TELA_ROCM)
           asm volatile("" : "+r"(br) : "r"(dep));
+#endif
         }
         const int bc = (lane >> 3) & 1;
         std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
@@ -252,8 +254,12 @@ __global__ void __launch_bounds__(kThreads, 2)
       }
     }
 
+#if defined(TELA_ROCM)
+    __syncthreads();
+#else
     if (kt + 1 < num_k_tiles) cp_async_wait<0>();
     __syncthreads();
+#endif
   }
 
   if (rank > 0 && lora_t != nullptr && lora_up != nullptr) {
@@ -364,16 +370,29 @@ struct SmemSvd256 {
 };
 
 struct SmemEpi256 {
+#if defined(TELA_ROCM)
+  // 兼容 DualSwiGLU(256x72=36,864 B) 与分半 Plain/Gate(128x136=34,816 B)，总联合体 <= 49,920 B (< 64 KB LDS)
+  alignas(128) __nv_bfloat16 plain[kBM256 * 72];
+#else
   alignas(128) __nv_bfloat16 plain[kBM256 * (kBN256 + 8)];
+#endif
 };
 
 union SmemUnion256 {
+#if defined(TELA_ROCM)
+  StageBuf256 st[1];
+#else
   StageBuf256 st[2];
+#endif
   SmemSvd256 svd;
   SmemEpi256 epi;
 };
 constexpr std::size_t kSmemBytes256 = sizeof(SmemUnion256);
+#if defined(TELA_ROCM)
+static_assert(kSmemBytes256 <= 65536);
+#else
 static_assert(kSmemBytes256 == 99840 && kSmemBytes256 <= 101376);
+#endif
 
 // Group-256 256x128x256 tile: 99,840 B SMEM (<= 101,376 B), 4x mma.m16n8k64/group, <= 255 regs (0 spills on sm_86/sm_89).
 struct Gemm256Args {
@@ -460,6 +479,13 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll
     for (int ni = 0; ni < 8; ++ni) acc_h2[mi][ni][0] = acc_h2[mi][ni][1] = h2_zero;
 
+#if defined(TELA_ROCM)
+#pragma unroll 1
+  for (int kt = 0; kt < num_k_tiles; ++kt) {
+    issue_stage(kt, 0);
+    __syncthreads();
+    const StageBuf256& buf = sm.st[0];
+#else
   if (num_k_tiles > 0) {
     issue_stage(0, 0);
     cp_async_wait<0>();
@@ -471,6 +497,7 @@ __global__ void __launch_bounds__(256, 1)
     const int st = kt & 1;
     if (kt + 1 < num_k_tiles) issue_stage(kt + 1, st ^ 1);
     const StageBuf256& buf = sm.st[st];
+#endif
 
     std::uint32_t fa[4][4][4];
 #pragma unroll
@@ -494,7 +521,9 @@ __global__ void __launch_bounds__(256, 1)
       if (ni2 > 0) {
         std::uint32_t dep;
         memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
+#if !defined(TELA_ROCM)
         asm volatile("" : "+r"(br) : "r"(dep));
+#endif
       }
       const int bc0 = (lane >> 3) & 1;
       const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
@@ -535,8 +564,12 @@ __global__ void __launch_bounds__(256, 1)
         acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(buf.sA[r0 + 8]), acc_h2[mi][n1][1]);
       }
     }
+#if defined(TELA_ROCM)
+    __syncthreads();
+#else
     if (kt + 1 < num_k_tiles) cp_async_wait<0>();
     __syncthreads();
+#endif
   }
 
   float acc[4][8][4];
@@ -652,6 +685,28 @@ __global__ void __launch_bounds__(256, 1)
   } else {
     constexpr int kLD = kBN256 + 8;
     __nv_bfloat16* sC = sm.epi.plain;
+#if defined(TELA_ROCM)
+    // 分两半各 128 行写出（34,816 B <= 36,864 B），适配 AMD 64 KB LDS
+#pragma unroll 1
+    for (int half_m = 0; half_m < 2; ++half_m) {
+      if ((wm >> 1) == half_m)
+        store_plain_smem<kLD, HasBias>(acc, a.bias, sC, (wm & 1) * 64, bn + wn * 64, wn, gid, t4, a.N);
+      __syncthreads();
+#pragma unroll 1
+      for (int it = 0; it < 8; ++it) {
+        const int idx = tid + it * 256;
+        const int r = idx >> 4, c = (idx & 15) * 8;
+        const int g_row = bm + half_m * 128 + r, g_col = bn + c;
+        if (g_row >= a.M || g_col >= a.N) continue;
+        if constexpr (Epilogue == EpilogueKind::Plain) {
+          *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * a.N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
+        } else {
+          apply_gate_epilogue8(sC + r * kLD + c, a.gate, g_row, g_col, a.N);
+        }
+      }
+      if (half_m == 0) __syncthreads();
+    }
+#else
     store_plain_smem<kLD, HasBias>(acc, a.bias, sC, wm * 64, bn + wn * 64, wn, gid, t4, a.N);
     __syncthreads();
 #pragma unroll 1
@@ -666,6 +721,7 @@ __global__ void __launch_bounds__(256, 1)
         apply_gate_epilogue8(sC + r * kLD + c, a.gate, g_row, g_col, a.N);
       }
     }
+#endif
   }
 }
 

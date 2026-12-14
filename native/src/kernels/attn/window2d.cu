@@ -68,8 +68,7 @@ __device__ __forceinline__ void compute_qk_bf16(std::uint32_t k_smem, const std:
         const int nnt2 = nxt & 3;
         ldsm4(b[cur ^ 1], k_smem + swizzle_d<D>(nnt2 * 16 + k_key_in_16, 2 * nkc + k_chunk_half));
       }
-      mma_bf16(s[2 * nt2], qa[kc], b[cur][0], b[cur][1]);
-      mma_bf16(s[2 * nt2 + 1], qa[kc], b[cur][2], b[cur][3]);
+      tela::kernels::mma_m16n8k16_bf16_x2(s[2 * nt2], s[2 * nt2 + 1], qa[kc], b[cur][0], b[cur][1], b[cur][2], b[cur][3]);
     }
   }
 }
@@ -96,8 +95,7 @@ __device__ __forceinline__ void compute_qk_bf16_qsmem(std::uint32_t k_smem, std:
         const int nnt2 = nxt & 3;
         ldsm4(b[cur ^ 1], k_smem + swizzle_d<D>(nnt2 * 16 + k_key_in_16, 2 * nkc + k_chunk_half));
       }
-      mma_bf16(s[2 * nt2], qa_k, b[cur][0], b[cur][1]);
-      mma_bf16(s[2 * nt2 + 1], qa_k, b[cur][2], b[cur][3]);
+      tela::kernels::mma_m16n8k16_bf16_x2(s[2 * nt2], s[2 * nt2 + 1], qa_k, b[cur][0], b[cur][1], b[cur][2], b[cur][3]);
     }
   }
 }
@@ -121,8 +119,7 @@ __device__ __forceinline__ void accumulate_pv_bf16(std::uint32_t v_smem, const f
         if (dp == 0 && kk + 1 < 4) {
           pack_p_chunk<pack_bf16>(s, kk + 1, scale_log2, ref0, ref1, sum, pa[pcur ^ 1]);
         }
-        mma_bf16(o[2 * dp], pa[pcur], b[0], b[1]);
-        mma_bf16(o[2 * dp + 1], pa[pcur], b[2], b[3]);
+        tela::kernels::mma_m16n8k16_bf16_x2(o[2 * dp], o[2 * dp + 1], pa[pcur], b[0], b[1], b[2], b[3]);
       }
     }
   } else {
@@ -144,8 +141,7 @@ __device__ __forceinline__ void accumulate_pv_bf16(std::uint32_t v_smem, const f
         if (dp == 0 && kk + 1 < 4) {
           pack_p_chunk<pack_bf16>(s, kk + 1, scale_log2, ref0, ref1, sum, pa[pcur ^ 1]);
         }
-        mma_bf16(o[2 * dp], pa[pcur], b[bcur][0], b[bcur][1]);
-        mma_bf16(o[2 * dp + 1], pa[pcur], b[bcur][2], b[bcur][3]);
+        tela::kernels::mma_m16n8k16_bf16_x2(o[2 * dp], o[2 * dp + 1], pa[pcur], b[bcur][0], b[bcur][1], b[bcur][2], b[bcur][3]);
       }
     }
   }
@@ -214,7 +210,7 @@ __device__ __forceinline__ void apply_box_mask(const std::int32_t* coords, int t
 
 // 2 CTAs/SM fits inside 100 KB SMEM on sm_86/sm_89/sm_120 with 0 register spills across all archs.
 template <int D, int QHeadsPerCta, bool Clamp>
-__global__ void __launch_bounds__(k_cta_threads<D, QHeadsPerCta>, 2) attend_kernel(Args a) {
+__global__ void __launch_bounds__((k_cta_threads<D, QHeadsPerCta>), 2) attend_kernel(Args a) {
   static_assert(D == 64 || D == 128);
   static_assert(QHeadsPerCta == 1 || QHeadsPerCta == 4);
 

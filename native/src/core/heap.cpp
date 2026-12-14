@@ -25,6 +25,46 @@ void reserve_one(std::vector<T>& table) {
 
 constexpr std::size_t k_bounce_min_bytes = std::size_t(4) << 20;
 
+#if defined(TELA_ROCM)
+void check_driver(hipError_t result, const char* what, int device = -1) {
+  if (result == hipSuccess) return;
+  if (result == hipErrorMemoryAllocation) {
+    int dev = device;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
+    throw std::runtime_error(oom_message(dev, std::string("Heap: ") + what));
+  }
+  throw std::runtime_error(std::string("Heap: ") + what + " failed: " + hipGetErrorString(result));
+}
+
+hipMemAllocationProp device_prop(int device) {
+  hipMemAllocationProp prop{};
+  prop.type = hipMemAllocationTypePinned;
+  prop.location.type = hipMemLocationTypeDevice;
+  prop.location.id = device;
+  return prop;
+}
+
+unsigned long long map_pages(std::uintptr_t base, std::uintptr_t address, std::size_t size, int device) {
+  const hipMemAllocationProp prop = device_prop(device);
+  hipMemGenericAllocationHandle_t handle = nullptr;
+  check_driver(hipMemCreate(&handle, size, &prop, 0), "physical allocation", device);
+  hipError_t result = hipMemMap(reinterpret_cast<void*>(address), size, 0, handle, 0);
+  if (result != hipSuccess) {
+    (void)hipMemRelease(handle);
+    check_driver(result, "map");
+  }
+  hipMemAccessDesc access{};
+  access.location = prop.location;
+  access.flags = hipMemAccessFlagsProtReadWrite;
+  result = hipMemSetAccess(reinterpret_cast<void*>(base), (address - base) + size, &access, 1);
+  if (result != hipSuccess) {
+    (void)hipMemUnmap(reinterpret_cast<void*>(address), size);
+    (void)hipMemRelease(handle);
+    check_driver(result, "access");
+  }
+  return static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(handle));
+}
+#else
 struct Driver {
   CUresult(CUDAAPI* get_error_name)(CUresult, const char**) = nullptr;
   CUresult(CUDAAPI* mem_create)(CUmemGenericAllocationHandle*, std::size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
@@ -82,7 +122,9 @@ CUmemAllocationProp device_prop(int device) {
 }
 
 CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size, int device) {
+#if !defined(TELA_ROCM)
   const Driver& cu = driver();
+#endif
   const CUmemAllocationProp prop = device_prop(device);
   CUmemGenericAllocationHandle handle = 0;
   check_driver(cu.mem_create(&handle, size, &prop, 0), "physical allocation", device);
@@ -99,6 +141,7 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
   }
   return handle;
 }
+#endif
 
 }
 
@@ -175,7 +218,11 @@ void Heap::clear_allocations() noexcept {
 void Heap::release() noexcept {
   reset_nothrow();
   if (base_ != 0) {
+#if defined(TELA_ROCM)
+    (void)hipMemAddressFree(reinterpret_cast<void*>(base_), reserved_);
+#else
     (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
+#endif
     base_ = 0;
     reserved_ = 0;
     granularity_ = 0;
@@ -197,7 +244,9 @@ void Heap::reset_nothrow() noexcept {
 
 void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
   if (keep_chunks >= handles_.size()) return;
+#if !defined(TELA_ROCM)
   const Driver& cu = driver();
+#endif
   const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
   if (!is_nothrow) CUDA_CHECK(sync_err);
 
@@ -205,8 +254,14 @@ void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
   for (std::size_t i = 0; i < keep_chunks; ++i) offset += sizes_[i];
   std::size_t cursor = offset;
   for (std::size_t i = keep_chunks; i < handles_.size(); ++i) {
+#if defined(TELA_ROCM)
+    (void)hipMemUnmap(reinterpret_cast<void*>(base_ + cursor), sizes_[i]);
+    auto handle = reinterpret_cast<hipMemGenericAllocationHandle_t>(static_cast<std::uintptr_t>(handles_[i]));
+    (void)hipMemRelease(handle);
+#else
     (void)cu.mem_unmap(CUdeviceptr(base_ + cursor), sizes_[i]);
     (void)cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
+#endif
     cursor += sizes_[i];
   }
   handles_.resize(keep_chunks);
@@ -219,11 +274,19 @@ void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
 
 void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept {
   if (from_chunk >= handles_.size()) return;
+#if !defined(TELA_ROCM)
   const Driver& cu = driver();
+#endif
   std::size_t at = from_offset;
   for (std::size_t i = from_chunk; i < handles_.size(); ++i) {
+#if defined(TELA_ROCM)
+    (void)hipMemUnmap(reinterpret_cast<void*>(base_ + at), sizes_[i]);
+    auto handle = reinterpret_cast<hipMemGenericAllocationHandle_t>(static_cast<std::uintptr_t>(handles_[i]));
+    (void)hipMemRelease(handle);
+#else
     cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
     cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
+#endif
     at += sizes_[i];
   }
   handles_.resize(from_chunk);
@@ -242,15 +305,27 @@ void Heap::reserve(std::size_t bytes) {
       throw std::logic_error("Heap::reserve: already reserved with smaller VA range");
     }
   }
+#if !defined(TELA_ROCM)
   const Driver& cu = driver();
+#endif
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
+#if defined(TELA_ROCM)
+  const hipMemAllocationProp prop = device_prop(dev);
+  std::size_t gran = 0;
+  check_driver(hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum), "granularity", dev);
+  const std::size_t res = round_up(bytes, gran);
+  void* address_ptr = nullptr;
+  check_driver(hipMemAddressReserve(&address_ptr, res, gran, nullptr, 0), "address reserve", dev);
+  const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(address_ptr);
+#else
   const CUmemAllocationProp prop = device_prop(dev);
   std::size_t gran = 0;
   check_driver(cu.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity", dev);
   const std::size_t res = round_up(bytes, gran);
   CUdeviceptr address = 0;
   check_driver(cu.mem_address_reserve(&address, res, gran, 0, 0), "address reserve", dev);
+#endif
   device_ = dev;
   granularity_ = gran;
   reserved_ = res;
@@ -293,8 +368,12 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
   try {
     while (mapped_ < aligned_target) {
       const std::size_t delta = std::min(step, aligned_target - mapped_);
+#if defined(TELA_ROCM)
+      handles_.push_back(map_pages(base_, base_ + mapped_, delta, device_));
+#else
       const CUmemGenericAllocationHandle h = map_pages(base_ + mapped_, delta, device_);
       handles_.push_back(static_cast<unsigned long long>(h));
+#endif
       sizes_.push_back(delta);
       mapped_ += delta;
       virtual_mapped_ = mapped_;
@@ -731,7 +810,11 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     try {
       handles_.reserve(keep_chunks);
       for (std::size_t i = cur; i < keep_chunks; ++i) {
+#if defined(TELA_ROCM)
+        handles_.push_back(map_pages(base_, base_ + at, sizes_[i], device_));
+#else
         handles_.push_back(map_pages(base_ + at, sizes_[i], device_));
+#endif
         at += sizes_[i];
       }
       if (copy_bytes > 0) {

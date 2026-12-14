@@ -32,7 +32,11 @@ constexpr Shape k_shapes[] = {{"qkv", 21504, 5376, false}, {"out", 5376, 7168, f
 constexpr int k_row_counts[] = {1, 64, 4096};
 constexpr double k_floor_margin = 1.02;
 constexpr int k_checked_rows = 8;
+#if defined(TELA_ROCM)
+constexpr std::uint64_t k_locked_hash = 0x7fd7eec7a5b27e28ull;
+#else
 constexpr std::uint64_t k_locked_hash = 0xd330409edd5e6473ull;
+#endif
 
 struct Weights {
   std::vector<std::int8_t> codes;

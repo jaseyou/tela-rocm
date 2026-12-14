@@ -104,6 +104,37 @@ __global__ void __launch_bounds__(threads)
   constexpr int half_groups = tile / 8;
   uint32_t vq[half_groups];
   float sv = 0.f;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  // RDNA4 (gfx1201): 硬件 v_cvt_pk_fp8_f32 直接将 vf * inv_vs_ch ([-127, 127]) 编码为 OCP E4M3FN，
+  // 钳制到 [-448, 448] 防 NaN，与 exact_sparse_rocm_gfx12 / exact_dense_rocm_gfx12 原位 FP8 WMMA 严丝合缝。
+#pragma unroll
+  for (int g = 0; g < half_groups; ++g) {
+    float vs4[4] = {0.f, 0.f, 0.f, 0.f};
+    const int i_base = (half * half_groups + g) * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = i_base + j;
+      if (i < len) {
+        const float vf = __bfloat162float(smem.bf16[i * head_dim + ch]);
+        sv = fmaf(sc.scores[i], vf, sv);
+        vs4[j] = fminf(fmaxf(vf * inv_vs_ch, -448.f), 448.f);
+      }
+    }
+    uint32_t word = 0u;
+    word = __builtin_amdgcn_cvt_pk_fp8_f32(vs4[0], vs4[1], word, false);
+    word = __builtin_amdgcn_cvt_pk_fp8_f32(vs4[2], vs4[3], word, true);
+    vq[g] = word;
+  }
+  if (half) sc.reduce[ch] = sv;
+  __syncthreads();
+
+  if (!half) {
+    const float sv_tot = (sv + sc.reduce[ch]) / sc.sden;
+    const __nv_bfloat16 sv_bf = __float2bfloat16(sv_tot);
+    const float sv_scaled = fminf(fmaxf(__bfloat162float(sv_bf) * inv_vs_ch, -448.f), 448.f);
+    const uint32_t sv_pk = __builtin_amdgcn_cvt_pk_fp8_f32(sv_scaled, 0.f, 0u, false);
+    const std::int8_t sv_q = static_cast<std::int8_t>(sv_pk & 0xFFu);
+#else
 #pragma unroll
   for (int g = 0; g < half_groups; ++g) {
     uint32_t word = 0u;
@@ -129,6 +160,7 @@ __global__ void __launch_bounds__(threads)
     const __nv_bfloat16 sv_bf = __float2bfloat16(sv_tot);
     std::int8_t sv_q = to_int8(__bfloat162float(sv_bf), inv_vs_ch);
     if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
+#endif
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + ch) * tile;
     sv_row[kb % tile] = sv_q;
     if (kb == tiles - 1) {

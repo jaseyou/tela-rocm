@@ -15,7 +15,11 @@ struct SmemSvd {
 
 template <int StagesA>
 struct SmemEpilogueT {
+#if defined(TELA_ROCM)
+  alignas(128) __nv_bfloat16 buf[kBM * (kBN + 8)];
+#else
   alignas(128) __nv_bfloat16 buf[(StagesA == 2 ? (kBM / 2) : kBM) * (kBN + 8)];
+#endif
 };
 
 template <int StagesA>
@@ -27,7 +31,11 @@ union SmemUnionT {
 
 constexpr std::size_t kSmemBytes = sizeof(SmemUnionT<3>);
 constexpr std::size_t kSmemBytes2 = sizeof(SmemUnionT<2>);
+#if defined(TELA_ROCM)
+static_assert(kSmemBytes <= 65536 && kSmemBytes2 <= 65536);
+#else
 static_assert(kSmemBytes == 67840 && kSmemBytes <= 101376 && kSmemBytes2 <= 65536);
+#endif
 
 struct GemmArgs {
   const std::int8_t* q_x;
@@ -45,7 +53,8 @@ struct GemmArgs {
 
 template <bool IsDualSwiGLU>
 __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat16* lora_t, const __nv_bfloat16* lora_up,
-                                                int M, int N, int bm, int bn, int rank, float (&acc)[4][8][4]) {
+                                                int M, int N, int bm, int bn, int rank, float (&acc)[kAccM][8][4]) {
+  constexpr int kTIters = (kBM * 8) / kThreads;
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 2, wn = warp & 3;
@@ -57,7 +66,7 @@ __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat1
     const int r_rem = min(kRankTile, rank - r0);
     const int r_chunks = (r_rem + 7) >> 3;
 #pragma unroll
-    for (int it = 0; it < 4; ++it) {
+    for (int it = 0; it < kTIters; ++it) {
       const int idx = tid + it * kThreads, row = idx >> 3, chunk = idx & 7;
       const int g_row = bm + row;
       const bool pred = (g_row < M) && (chunk < r_chunks);
@@ -87,12 +96,17 @@ __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat1
         ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
         const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
 #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
+        for (int mi = 0; mi < kAccM; ++mi) {
           std::uint32_t a0, a1, a2, a3;
-          const int ra = wm * 64 + mi * 16 + (lane & 15);
+          const int ra = wm * (kAccM * 16) + mi * 16 + (lane & 15);
           ldmatrix_x4(a0, a1, a2, a3, sT + swizzle128_offset(ra, ks * 2 + (lane >> 4)));
+#if defined(TELA_ROCM)
+          const std::uint32_t af[4] = {a0, a1, a2, a3};
+          tela::kernels::mma_m16n8k16_bf16_x2(acc[mi][n0], acc[mi][n1], af, lb00, lb10, lb01, lb11);
+#else
           mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, lb00, lb10);
           mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, lb01, lb11);
+#endif
         }
       }
     }
@@ -100,7 +114,7 @@ __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat1
   }
 }
 
-template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false, int StagesA = 3>
+template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false, int StagesA = 3, bool GenericRank = true>
 __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   constexpr bool kDual = (Epilogue == EpilogueKind::DualSwiGLU);
   extern __shared__ std::uint8_t smem_raw[];
@@ -113,7 +127,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   map_cta(blockIdx.x, m_tiles, n_tiles, a.n_serpentine, tile_m, tile_n);
   const std::uint32_t tm_tn = (static_cast<std::uint32_t>(tile_m) << 16) | static_cast<std::uint32_t>(tile_n);
 
-  float acc[4][8][4];
+  float acc[kAccM][8][4];
   run_mainloop<kDual, GroupSize, StagesA>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride,
                                           a.w_scale_stride, static_cast<int>(tm_tn >> 16) * kBM,
                                           static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : kBN), acc);
@@ -121,12 +135,17 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   const int bm = static_cast<int>(tm_tn >> 16) * kBM;
   const int bn = static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : kBN);
   if (a.rank > 0 && a.lora_t != nullptr && a.lora_up != nullptr) {
-    if (a.rank == 32) add_svd_r32<kDual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
-    else add_svd_generic<kDual>(sm.svd, a.lora_t, a.lora_up, a.M, a.N, bm, bn, a.rank, acc);
+    if (a.rank == 32) add_svd_r32<kDual, kBM, kAccM>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
+    else if constexpr (GenericRank) add_svd_generic<kDual>(sm.svd, a.lora_t, a.lora_up, a.M, a.N, bm, bn, a.rank, acc);
   }
 
   const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
-  store_epilogue_256<kDual, Epilogue == EpilogueKind::Gate, HasBias, StagesA == 2>(
+#if defined(TELA_ROCM)
+  constexpr bool kHalfEpi = false;
+#else
+  constexpr bool kHalfEpi = (StagesA == 2);
+#endif
+  store_epilogue_256<kDual, Epilogue == EpilogueKind::Gate, HasBias, kHalfEpi, kBM, kAccM>(
       sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
@@ -138,17 +157,22 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
   const int grid = m_tiles * n_tiles;
   if (grid <= 0) return;
 
-  auto run = [&]<int StagesA>(std::size_t smem_bytes) {
-    const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias, StagesA>>(int(smem_bytes));
+  auto run = [&]<int StagesA, bool GenericRank>(std::size_t smem_bytes) {
+    const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias, StagesA, GenericRank>>(int(smem_bytes));
     GemmArgs args{static_cast<const std::int8_t*>(x.codes), x.group_scale, x.lora_t,
                   static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
                   x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank,
                   use_n_serpentine_swizzle(dev)};
-    gemm_kernel<Epilogue, GroupSize, HasBias, StagesA><<<grid, kThreads, smem_bytes, stream>>>(args);
+    gemm_kernel<Epilogue, GroupSize, HasBias, StagesA, GenericRank><<<grid, kThreads, smem_bytes, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
   };
-  if (kernels::device_smem_per_block_optin() < int(kSmemBytes)) run.template operator()<2>(kSmemBytes2);
-  else run.template operator()<3>(kSmemBytes);
+#if defined(TELA_ROCM)
+  if (w.rank == 32 || w.rank == 0) run.template operator()<3, false>(kSmemBytes);
+  else run.template operator()<3, true>(kSmemBytes);
+#else
+  if (kernels::device_smem_per_block_optin() < int(kSmemBytes)) run.template operator()<2, true>(kSmemBytes2);
+  else run.template operator()<3, true>(kSmemBytes);
+#endif
 }
 
 template <EpilogueKind Epilogue>

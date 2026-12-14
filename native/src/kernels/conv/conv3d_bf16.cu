@@ -266,8 +266,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   auto mma_b_pair = [&](const std::uint32_t (&fa)[k_mt][4], const std::uint32_t (&fb)[4], int ni) {
 #pragma unroll
     for (int mi = 0; mi < k_mt; ++mi) {
-      kernels::mma_m16n8k16_bf16(acc[mi][ni], fa[mi], fb[0], fb[1]);
-      kernels::mma_m16n8k16_bf16(acc[mi][ni + 1], fa[mi], fb[2], fb[3]);
+      kernels::mma_m16n8k16_bf16_x2(acc[mi][ni], acc[mi][ni + 1], fa[mi], fb[0], fb[1], fb[2], fb[3]);
     }
   };
 
@@ -337,7 +336,9 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
 
     if (step + 1 < total_k) {
       // Prevents ptxas from hoisting cp_async_wait above the trailing MMA instructions.
-      asm volatile("" :: "f"(acc[k_mt - 1][0][0]) : "memory");
+  #if !defined(TELA_ROCM)
+    asm volatile("" :: "f"(acc[k_mt - 1][0][0]) : "memory");
+#endif
       kernels::cp_async_wait<Stages - 2>();
       __syncthreads();
       const std::uint32_t nxt_base = smem_base + std::uint32_t(r_stage) * k_stage_bytes;

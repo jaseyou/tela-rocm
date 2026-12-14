@@ -13,6 +13,9 @@
 
 #include "test_gpu_utils.h"
 #include "core/check.h"
+#if defined(TELA_ROCM)
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#endif
 #include "core/heap.h"
 #include "core/pinned_uploader.h"
 #include "core/os.h"

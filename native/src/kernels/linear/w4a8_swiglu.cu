@@ -6,10 +6,20 @@ namespace {
 using namespace detail;
 
 constexpr int kRank32 = 32;
-constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
+#if defined(TELA_ROCM)
+// 保留至少 32,768 B 给 sX1(16KB)+sL0(8KB)+sL1(8KB) 与单缓冲 SVD(20KB)，总计 49,408 B (<= 64 KB LDS)
+constexpr std::size_t kMainSmem = sizeof(SmemMain) < 32768 ? 32768 : sizeof(SmemMain);
+constexpr std::size_t kSwiGLUBaseSmem = kMainSmem + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
+constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
+static_assert(sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
+              kSwiGLUSmem == k_swiglu_quant_smem_bytes && kSwiGLUSmem <= 65536);
+#else
+constexpr std::size_t kMainSmem = sizeof(SmemMain);
+constexpr std::size_t kSwiGLUBaseSmem = kMainSmem + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
 static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
               kSwiGLUSmem == k_swiglu_quant_smem_bytes && kSwiGLUSmem <= 101376);
+#endif
 
 template <bool HasBranch, bool EmitAct>
 __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLUQuantArgs<std::int8_t> a) {
@@ -32,7 +42,7 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
 
 #pragma unroll 1
   for (int sub_out = 0; sub_out < 2; ++sub_out) {
-    float acc[4][8][4];
+    float acc[kAccM][8][4];
     run_mainloop<true, 256>(main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N_half * 2, a.K, a.s_x_stride, a.N_half * 2,
                             static_cast<int>(tm_tg >> 16) * kBM,
                             static_cast<int>(tm_tg & 0xffffu) * 256 + sub_out * 128, acc);
@@ -42,24 +52,24 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
     const int N = a.N_half * 2;
     const bool has_svd = (a.fc1_rank == kRank32 && a.lora_t != nullptr && a.lora_up != nullptr);
     if constexpr (HasBranch) {
-      add_svd_and_branches_smem<true>(smem_raw, a.lora_t, a.lora_up, has_svd,
-                                      reinterpret_cast<const SwiGLUBranch*>(smem_raw + kSwiGLUBaseSmem),
-                                      a.branch_count, a.M, N, bm, bn, acc, sub_out == 1);
+      add_svd_and_branches_smem<true, kBM, kAccM>(smem_raw, a.lora_t, a.lora_up, has_svd,
+                                                  reinterpret_cast<const SwiGLUBranch*>(smem_raw + kSwiGLUBaseSmem),
+                                                  a.branch_count, a.M, N, bm, bn, acc, sub_out == 1);
     } else if (has_svd) {
-      add_svd_r32<true>(smem_raw, a.lora_t, a.lora_up, a.M, N, bm, bn, acc);
+      add_svd_r32<true, kBM, kAccM>(smem_raw, a.lora_t, a.lora_up, a.M, N, bm, bn, acc);
     }
 
     const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
-    auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(SmemMain) : 0));
-    store_swiglu_smem<128, true>(acc, sX_dst, wm, wn, gid, t4);
+    auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? kMainSmem : 0));
+    store_swiglu_smem<128, true, kBM, kAccM>(acc, sX_dst, wm, wn, gid, t4);
     __syncthreads();
   }
 
   const int bm = static_cast<int>(tm_tg >> 16) * kBM;
   const int tg_out = static_cast<int>(tm_tg & 0xffffu);
-  quantize_and_lora_down_256<false, EmitAct>(smem_raw, sizeof(SmemMain), a.fc2_smooth, a.fc2_lora_down, a.fc2_codes,
-                                             a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half, a.fc2_s_stride, bm,
-                                             tg_out * 256, tg_out);
+  quantize_and_lora_down_256<false, EmitAct, kBM>(smem_raw, kMainSmem, a.fc2_smooth, a.fc2_lora_down, a.fc2_codes,
+                                                  a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half, a.fc2_s_stride,
+                                                  bm, tg_out * 256, tg_out);
 }
 
 }

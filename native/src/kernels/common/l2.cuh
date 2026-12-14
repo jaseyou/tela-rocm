@@ -155,8 +155,8 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, uint64_t pol) {
 
 template <Evict E>
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, uint64_t pol) {
-    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     if constexpr (k_hinted<E>) {
         asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                      :: "r"(dst), "l"(gmem), "l"(pol)
@@ -366,7 +366,14 @@ __device__ __forceinline__ void st8(void* ptr, uint2 v, uint64_t pol) {
 }
 
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TELA_ROCM)
+    const uint4 v = *static_cast<const uint4*>(gmem);
+    auto* lp = reinterpret_cast<__attribute__((address_space(3))) uint32_t*>(static_cast<std::uintptr_t>(dst));
+    lp[0] = v.x;
+    lp[1] = v.y;
+    lp[2] = v.z;
+    lp[3] = v.w;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
 #else
     const uint4 v = *static_cast<const uint4*>(gmem);

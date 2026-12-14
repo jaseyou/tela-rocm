@@ -182,7 +182,11 @@ inline std::size_t swiglu_quant_scratch_bytes(int rows, int h, int group, int ra
 }
 
 inline constexpr std::size_t k_swiglu_quant128_smem_bytes = 50176;
+#if defined(TELA_ROCM)
+inline constexpr std::size_t k_swiglu_quant256_smem_bytes = 49280;
+#else
 inline constexpr std::size_t k_swiglu_quant256_smem_bytes = 99584;
+#endif
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
@@ -204,7 +208,11 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+#if defined(TELA_ROCM)
+inline constexpr std::size_t k_swiglu_quant_smem_bytes = 49408;
+#else
 inline constexpr std::size_t k_swiglu_quant_smem_bytes = 100992;
+#endif
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
                                const SwiGLUBranch* branches = nullptr, int branch_count = 0,

@@ -534,6 +534,256 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   }
 }
 
+#if defined(TELA_ROCM)
+struct RocmDecAttnSmem {
+  alignas(128) std::int8_t k[64][64];
+  alignas(128) std::int8_t vt[64][64];
+  alignas(16) float vs[64];
+};
+
+__global__ void __launch_bounds__(256, 2)
+attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restrict__ bf16_out) {
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  constexpr bool kGfx12 = true;
+#else
+  constexpr bool kGfx12 = false;
+#endif
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int bh = int(blockIdx.y);
+  const int b = bh / k_dec_heads;
+  const int h = bh % k_dec_heads;
+  const int q_row = int(blockIdx.x) * 128 + warp * 16 + m_idx;
+  const int q_safe = min(q_row, S - 1);
+
+  __shared__ RocmDecAttnSmem sm;
+
+  const std::int8_t* q_ptr = bufs.q_i8 + (std::size_t(bh) * bufs.s_pad + q_safe) * k_dec_head_dim;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  ptx::rocm_int2v q_reg[4];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    q_reg[kk] = *reinterpret_cast<const ptx::rocm_int2v*>(q_ptr + kk * 16 + k_hi * 8);
+  }
+#else
+  ptx::rocm_int4v q_reg[4];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    q_reg[kk] = *reinterpret_cast<const ptx::rocm_int4v*>(q_ptr + kk * 16);
+  }
+#endif
+  const float q_sc = bufs.q_scale[std::size_t(bh) * bufs.s_pad + q_safe] * k_dec_attn_scale_log2;
+
+  ptx::rocm_float8 o_acc[4];
+#pragma unroll
+  for (int dp = 0; dp < 4; ++dp) o_acc[dp] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float m_max = -1e30f;
+  float l_sum = 0.f;
+
+  const int n_tiles = bufs.num_tiles;
+  const std::size_t k_bh_base = std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
+  const std::size_t vt_bh_base = std::size_t(bh) * n_tiles * k_dec_head_dim * k_attn_tile;
+  const std::size_t ks_bh_base = std::size_t(bh) * n_tiles;
+  const std::size_t vs_bh_base = std::size_t(bh) * n_tiles * k_dec_head_dim;
+  constexpr float kU8Shift = 7.99435344f;
+
+  for (int t = 0; t < n_tiles; ++t) {
+    // 64x64 int8 = 4096 bytes = 256 uint4 -> 1 uint4 per thread
+    const int r_loc = tid >> 2;
+    const int c_loc = (tid & 3) << 4;
+    const std::int8_t* k_src = bufs.k_i8 + k_bh_base + std::size_t(t) * (k_attn_tile * k_dec_head_dim);
+    const std::int8_t* vt_src = reinterpret_cast<const std::int8_t*>(bufs.vt_q) + vt_bh_base + std::size_t(t) * (k_dec_head_dim * k_attn_tile);
+    *reinterpret_cast<uint4*>(&sm.k[r_loc][c_loc]) = *reinterpret_cast<const uint4*>(k_src + tid * 16);
+    *reinterpret_cast<uint4*>(&sm.vt[r_loc][c_loc]) = *reinterpret_cast<const uint4*>(vt_src + tid * 16);
+    if (tid < 64) sm.vs[tid] = bufs.v_scale[vs_bh_base + std::size_t(t) * k_dec_head_dim + tid];
+    __syncthreads();
+
+    const float qk_scale = q_sc * bufs.k_scale[ks_bh_base + t];
+    const int tile_k0 = t * k_attn_tile;
+    float scores[4][8];
+    float tile_max = -1e30f;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      ptx::rocm_int8v acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        const ptx::rocm_int2v kb_v = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[nt * 16 + m_idx][kk * 16 + k_hi * 8]);
+        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb_v, true, q_reg[kk], acc, false);
+#else
+        const ptx::rocm_int4v kb_v = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.k[nt * 16 + m_idx][kk * 16]);
+        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, kb_v, true, q_reg[kk], acc, false);
+#endif
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int k_pos = tile_k0 + (kGfx12 ? (nt * 16 + k_hi * 8 + i) : (nt * 16 + 2 * i + k_hi));
+        const float s = (k_pos < S) ? (static_cast<float>(acc[i]) * qk_scale) : -1e30f;
+        scores[nt][i] = s;
+        tile_max = fmaxf(tile_max, s);
+      }
+    }
+    tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
+
+    if (tile_max > m_max) {
+      const float alpha = (m_max > -1e29f) ? exp2f(m_max - tile_max) : 0.f;
+      m_max = tile_max;
+      l_sum *= alpha;
+#pragma unroll
+      for (int dp = 0; dp < 4; ++dp) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+      }
+    }
+
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    ptx::rocm_int2v p_u8[4];
+    unsigned int tile_sum = 0u;
+    const float ref = kU8Shift - m_max;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      float pw[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        pw[i] = (scores[nt][i] > -1e29f) ? exp2f(scores[nt][i] + ref) : 0.f;
+      }
+      float peer[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) peer[i] = __shfl_xor(pw[i], 16);
+      const float a0 = k_hi ? peer[4] : pw[0];
+      const float a1 = k_hi ? peer[5] : pw[1];
+      const float a2 = k_hi ? pw[4]   : peer[0];
+      const float a3 = k_hi ? pw[5]   : peer[1];
+      const float a4 = k_hi ? peer[6] : pw[2];
+      const float a5 = k_hi ? peer[7] : pw[3];
+      const float a6 = k_hi ? pw[6]   : peer[2];
+      const float a7 = k_hi ? pw[7]   : peer[3];
+      const std::uint32_t w0 = ptx::pack_u8(a0, a1, a2, a3);
+      const std::uint32_t w1 = ptx::pack_u8(a4, a5, a6, a7);
+      p_u8[nt][0] = static_cast<int>(w0);
+      p_u8[nt][1] = static_cast<int>(w1);
+      tile_sum = __dp4a(w0, 0x01010101u, __dp4a(w1, 0x01010101u, tile_sum));
+    }
+    tile_sum += __shfl_xor(tile_sum, 16);
+    l_sum += static_cast<float>(tile_sum);
+
+#pragma unroll
+    for (int dp = 0; dp < 4; ++dp) {
+      ptx::rocm_int8v pv_i32 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const ptx::rocm_int2v vb = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.vt[dp * 16 + m_idx][nt * 16 + k_hi * 8]);
+        pv_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb, false, p_u8[nt], pv_i32, false);
+      }
+      const int col0 = dp * 16 + k_hi * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        o_acc[dp][i] = fmaf(static_cast<float>(pv_i32[i]), sm.vs[col0 + i], o_acc[dp][i]);
+      }
+    }
+#else
+    ptx::rocm_int4v p_u8[4];
+    unsigned int tile_sum = 0u;
+    const float ref = kU8Shift - m_max;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      float pw[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        pw[i] = (scores[nt][i] > -1e29f) ? exp2f(scores[nt][i] + ref) : 0.f;
+      }
+      const std::uint32_t u_lo = ptx::pack_u8(pw[0], pw[1], pw[2], pw[3]);
+      const std::uint32_t u_hi = ptx::pack_u8(pw[4], pw[5], pw[6], pw[7]);
+      tile_sum = __dp4a(u_lo, 0x01010101u, __dp4a(u_hi, 0x01010101u, tile_sum));
+      const std::uint32_t p_lo = __shfl_xor(u_lo, 16);
+      const std::uint32_t p_hi = __shfl_xor(u_hi, 16);
+      const std::uint32_t ev_lo = k_hi ? p_lo : u_lo;
+      const std::uint32_t od_lo = k_hi ? u_lo : p_lo;
+      const std::uint32_t ev_hi = k_hi ? p_hi : u_hi;
+      const std::uint32_t od_hi = k_hi ? u_hi : p_hi;
+      p_u8[nt][0] = static_cast<int>((ev_lo & 0xFFu) | ((od_lo & 0xFFu) << 8) | ((ev_hi & 0xFFu) << 16) | ((od_hi & 0xFFu) << 24));
+      p_u8[nt][1] = static_cast<int>(((ev_lo >> 8) & 0xFFu) | (od_lo & 0xFF00u) | ((ev_hi & 0xFF00u) << 8) | ((od_hi & 0xFF00u) << 16));
+      p_u8[nt][2] = static_cast<int>(((ev_lo >> 16) & 0xFFu) | (((od_lo >> 16) & 0xFFu) << 8) | (ev_hi & 0xFF0000u) | ((od_hi & 0xFF0000u) << 8));
+      p_u8[nt][3] = static_cast<int>((ev_lo >> 24) | ((od_lo >> 16) & 0xFF00u) | ((ev_hi >> 8) & 0xFF0000u) | (od_hi & 0xFF000000u));
+    }
+    tile_sum += __shfl_xor(tile_sum, 16);
+    l_sum += static_cast<float>(tile_sum);
+
+#pragma unroll
+    for (int dp = 0; dp < 4; ++dp) {
+      ptx::rocm_int8v pv_i32 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const ptx::rocm_int4v vb = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.vt[dp * 16 + m_idx][nt * 16]);
+        pv_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb, false, p_u8[nt], pv_i32, false);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        o_acc[dp][i] = fmaf(static_cast<float>(pv_i32[i]), sm.vs[dp * 16 + 2 * i + k_hi], o_acc[dp][i]);
+      }
+    }
+#endif
+    __syncthreads();
+  }
+
+  if (q_row < S) {
+    const float inv_l = l_sum > 0.f ? (1.f / l_sum) : 0.f;
+    const int g_row = b * S + q_row;
+    __nv_bfloat16* dst = bf16_out + std::size_t(g_row) * k_dec_dim + h * k_dec_head_dim;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+#pragma unroll
+    for (int dp = 0; dp < 4; ++dp) {
+      const int col0 = dp * 16 + k_hi * 8;
+      __nv_bfloat162 out4[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out4[i] = __floats2bfloat162_rn(o_acc[dp][2 * i] * inv_l, o_acc[dp][2 * i + 1] * inv_l);
+      }
+      *reinterpret_cast<uint4*>(dst + col0) = *reinterpret_cast<const uint4*>(out4);
+    }
+#else
+#pragma unroll
+    for (int dp = 0; dp < 4; ++dp) {
+      __nv_bfloat16 loc_bf[8], peer_bf[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) loc_bf[i] = __float2bfloat16_rn(o_acc[dp][i] * inv_l);
+      std::uint32_t loc_u32[4], peer_u32[4];
+      *reinterpret_cast<uint4*>(loc_u32) = *reinterpret_cast<const uint4*>(loc_bf);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) peer_u32[j] = __shfl_xor(loc_u32[j], 16);
+      *reinterpret_cast<uint4*>(peer_bf) = *reinterpret_cast<const uint4*>(peer_u32);
+      __nv_bfloat16 out8[8];
+      const int base = k_hi * 4;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out8[2 * i] = k_hi ? peer_bf[base + i] : loc_bf[base + i];
+        out8[2 * i + 1] = k_hi ? loc_bf[base + i] : peer_bf[base + i];
+      }
+      *reinterpret_cast<uint4*>(dst + dp * 16 + k_hi * 8) = *reinterpret_cast<const uint4*>(out8);
+    }
+#endif
+  }
+#else
+  (void)bufs; (void)S; (void)bf16_out;
+#endif
+}
+
+bool vae_is_gfx12_device() {
+  static int cached = -1;
+  if (cached >= 0) return cached == 1;
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  hipDeviceProp_t prop{};
+  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
+  return cached == 1;
+}
+#endif
+
 template <bool IsFp8, bool OutputBf16>
 void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
                        std::uint8_t* q_out, __half* s_out, int s_out_stride, __nv_bfloat16* bf16_out,
@@ -546,6 +796,15 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
   const dim3 agrid(unsigned(div_up(S, kAttendBr)), unsigned(B * k_dec_heads));
   prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
+#if defined(TELA_ROCM)
+  if constexpr (!IsFp8 && OutputBf16) {
+    if (vae_is_gfx12_device()) {
+      attend_dec_quant_bf16_rocm_gfx12<<<agrid, 256, 0, stream>>>(bufs, S, bf16_out);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
+#endif
   attend_dec_quant_kernel<IsFp8, OutputBf16><<<agrid, kAttendThreads, 0, stream>>>(
       bufs, S, q_out, s_out, s_out_stride, bf16_out);
   CUDA_CHECK(cudaGetLastError());

@@ -276,6 +276,24 @@ __global__ void __launch_bounds__(kThreads, 2)
                              a.fc2_s_stride, bm, bn_grp);
 }
 
+#if defined(TELA_ROCM)
+constexpr int kBM_SQ256 = 64;
+constexpr int kThreadsSQ256 = 256;
+constexpr int kRank32 = 32;
+
+struct MainSmemSQ256 {
+  alignas(128) std::uint8_t A[1][kBM_SQ256 * 128];
+  alignas(128) std::uint8_t B[1][128 * 128];
+  alignas(128) __half sA[1][kBM_SQ256];
+  alignas(128) __half sB[1][128];
+};
+
+// 保留至少 32,768 B 给 sX1(16KB)+sL0(8KB)+sL1(8KB) 与单缓冲 SVD(20KB)，总计 49,280 B (<= 64 KB LDS)
+constexpr std::size_t kMainSQ256Bytes = sizeof(MainSmemSQ256) < 32768 ? 32768 : sizeof(MainSmemSQ256);
+constexpr std::size_t kSwiGLUQuant256Smem =
+    kMainSQ256Bytes + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
+static_assert(kSwiGLUQuant256Smem == k_swiglu_quant256_smem_bytes && kSwiGLUQuant256Smem <= 65536);
+#else
 constexpr int kBM_SQ256 = 128;
 constexpr int kThreadsSQ256 = 256;
 constexpr int kRank32 = 32;
@@ -287,10 +305,12 @@ struct MainSmemSQ256 {
   alignas(128) __half sB[2][128];
 };
 
+constexpr std::size_t kMainSQ256Bytes = sizeof(MainSmemSQ256);
 constexpr std::size_t kSwiGLUQuant256Smem =
-    sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
+    kMainSQ256Bytes + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
 static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == k_swiglu_quant256_smem_bytes &&
               kSwiGLUQuant256Smem <= 101376);
+#endif
 
 template <bool HasBranch, bool EmitAct>
 __global__ void __launch_bounds__(kThreadsSQ256, 1)
@@ -316,14 +336,15 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
 
     auto issue_a = [&](int kt, int st_a) {
       const std::size_t col_off = std::size_t(kt) * 128 + std::size_t(c_ld * 16);
+      constexpr int kAIters = kBM_SQ256 / 32;
 #pragma unroll
-      for (int it = 0; it < 4; ++it) {
+      for (int it = 0; it < kAIters; ++it) {
         const int r = r0_ld + it * 32;
         const int ga = bm + r;
         cp_async_cg_16(main.A[st_a] + swizzle128_offset(r, c_ld),
                        a.q_x + wide_off(min(ga, a.M - 1), k_bytes, col_off), ga < a.M);
       }
-      if (tid < 16) {
+      if (tid < (kBM_SQ256 / 8)) {
         const int r = tid * 8, m_row = bm + r;
         const bool pred = (m_row < a.M);
         cp_async_cg_16(&main.sA[st_a][r], a.s_x + wide_off(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
@@ -344,13 +365,84 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
       }
     };
 
-    __half2 acc_h2[4][8][2];
+    constexpr int kMI = kBM_SQ256 / 32;
+    __half2 acc_h2[kMI][8][2];
     const __half2 h2_zero = __floats2half2_rn(0.f, 0.f);
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi)
+    for (int mi = 0; mi < kMI; ++mi)
 #pragma unroll
       for (int ni = 0; ni < 8; ++ni) acc_h2[mi][ni][0] = acc_h2[mi][ni][1] = h2_zero;
 
+#if defined(TELA_ROCM)
+    const __half2 h2_inv64 = __float2half2_rn(1.f / 64.f);
+#pragma unroll 1
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
+      issue_a(kt, 0);
+      issue_b(kt, 0, 0);
+      __syncthreads();
+
+      std::uint32_t fa[kMI][4][4];
+#pragma unroll
+      for (int mi = 0; mi < kMI; ++mi) {
+        const int ra = wm * (kMI * 16) + mi * 16 + (lane & 15);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+          ldmatrix_x4(fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3],
+                      main.A[0] + swizzle128_offset(ra, ks * 2 + (lane >> 4)));
+      }
+
+      auto run_b_half_rocm = [&](int ni2_start) {
+#pragma unroll
+        for (int ni2 = ni2_start; ni2 < ni2_start + 2; ++ni2) {
+          const int b_base = wn * 32 + (ni2 - ni2_start) * 16;
+          const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+          const int bc0 = (lane >> 3) & 1;
+          const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+          std::uint32_t fb[4][4];
+#pragma unroll
+          for (int ks = 0; ks < 4; ++ks)
+            ldmatrix_x4(fb[ks][0], fb[ks][1], fb[ks][2], fb[ks][3], main.B[0] + swizzle128_offset(br, ks * 2 + bc0));
+
+          const __half2 sw0 = *reinterpret_cast<const __half2*>(&main.sB[0][b_base + t4 * 2]);
+#pragma unroll
+          for (int mi = 0; mi < kMI; ++mi) {
+            std::int32_t d0, d1, d2, d3;
+            mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][0], fb[0][1]);
+#pragma unroll
+            for (int ks = 1; ks < 4; ++ks)
+              mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
+            const int r0 = wm * (kMI * 16) + mi * 16 + gid;
+            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2(d0, d1), h2_inv64), sw0);
+            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2(d2, d3), h2_inv64), sw0);
+            acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[0][r0]), acc_h2[mi][n0][0]);
+            acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[0][r0 + 8]), acc_h2[mi][n0][1]);
+          }
+
+          const __half2 sw1 = *reinterpret_cast<const __half2*>(&main.sB[0][b_base + 8 + t4 * 2]);
+#pragma unroll
+          for (int mi = 0; mi < kMI; ++mi) {
+            std::int32_t e0, e1, e2, e3;
+            mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][2], fb[0][3]);
+#pragma unroll
+            for (int ks = 1; ks < 4; ++ks)
+              mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
+            const int r0 = wm * (kMI * 16) + mi * 16 + gid;
+            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2(e0, e1), h2_inv64), sw1);
+            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2(e2, e3), h2_inv64), sw1);
+            acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[0][r0]), acc_h2[mi][n1][0]);
+            acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[0][r0 + 8]), acc_h2[mi][n1][1]);
+          }
+        }
+      };
+
+      run_b_half_rocm(0);
+      __syncthreads();
+      issue_b(kt, 1, 0);
+      __syncthreads();
+      run_b_half_rocm(2);
+      __syncthreads();
+    }
+#else
     if (num_k_tiles > 0) {
       issue_a(0, 0);
       issue_b(0, 0, 0);
@@ -362,8 +454,7 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
     __syncthreads();
 
 #pragma unroll 1
-  #pragma unroll 1
-  for (int kt = 0; kt < num_k_tiles; ++kt) {
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
       const int st_a = kt & 1;
 
       std::uint32_t fa[4][4][4];
@@ -446,10 +537,11 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
         __syncthreads();
       }
     }
+#endif
 
-    float acc[4][8][4];
+    float acc[kMI][8][4];
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
+    for (int mi = 0; mi < kMI; ++mi) {
 #pragma unroll
       for (int ni = 0; ni < 8; ++ni) {
         const float2 f01 = __half22float2(acc_h2[mi][ni][0]);
@@ -462,18 +554,18 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
     }
 
     if (a.fc1_rank == kRank32 && a.lora_t != nullptr && a.lora_up != nullptr)
-      w4a8::detail::add_svd_r32<true>(smem_raw, a.lora_t, a.lora_up, a.M, N, bm, bn, acc);
+      w4a8::detail::add_svd_r32<true, kBM_SQ256, kMI>(smem_raw, a.lora_t, a.lora_up, a.M, N, bm, bn, acc);
     if constexpr (HasBranch)
-      w4a8::detail::add_branches_bf16<true>(smem_raw, a.branches, a.branch_count, a.M, N, bm, bn, acc);
+      w4a8::detail::add_branches_bf16<true, true, kBM_SQ256, kMI>(smem_raw, a.branches, a.branch_count, a.M, N, bm, bn, acc);
 
-    auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(MainSmemSQ256) : 0));
-    store_swiglu_smem<128, true>(acc, sX_dst, wm, wn, gid, t4);
+    auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? kMainSQ256Bytes : 0));
+    store_swiglu_smem<128, true, kBM_SQ256, kMI>(acc, sX_dst, wm, wn, gid, t4);
     __syncthreads();
   }
 
-  quantize_and_lora_down_256<true, EmitAct>(smem_raw, sizeof(MainSmemSQ256), a.fc2_smooth, a.fc2_lora_down,
-                                            a.fc2_codes, a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half,
-                                            a.fc2_s_stride, bm, bn_grp, tg);
+  quantize_and_lora_down_256<true, EmitAct, kBM_SQ256>(smem_raw, kMainSQ256Bytes, a.fc2_smooth, a.fc2_lora_down,
+                                                       a.fc2_codes, a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half,
+                                                       a.fc2_s_stride, bm, bn_grp, tg);
 }
 
 __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,

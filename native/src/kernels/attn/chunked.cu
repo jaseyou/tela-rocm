@@ -65,12 +65,23 @@ __device__ __forceinline__ uint32_t quantize_spark_row(const float (&x)[4], floa
 
 template <bool is_fp8_v>
 __device__ __forceinline__ uint32_t pack_spark_v_word(const float (&v)[4], float inv0, float inv1, float inv2, float inv3) {
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  const float x0 = fminf(fmaxf(v[0] * inv0, -448.f), 448.f);
+  const float x1 = fminf(fmaxf(v[1] * inv1, -448.f), 448.f);
+  const float x2 = fminf(fmaxf(v[2] * inv2, -448.f), 448.f);
+  const float x3 = fminf(fmaxf(v[3] * inv3, -448.f), 448.f);
+  uint32_t w = 0u;
+  w = __builtin_amdgcn_cvt_pk_fp8_f32(x0, x1, w, false);
+  w = __builtin_amdgcn_cvt_pk_fp8_f32(x2, x3, w, true);
+  return w;
+#else
   uint32_t w = static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[0], inv0))) |
                (static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[1], inv1))) << 8) |
                (static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[2], inv2))) << 16) |
                (static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[3], inv3))) << 24);
   if constexpr (is_fp8_v) w = spark::s8x4_to_e4m3x4(w);
   return w;
+#endif
 }
 
 __device__ __forceinline__ void load_chunk_qk(const __nv_bfloat16* base, std::size_t row_stride, int local_r, int e,
@@ -617,7 +628,11 @@ __global__ void __launch_bounds__(threads)
         const int i = g * 4 + j;
         const std::int8_t vb = i < len ? static_cast<std::int8_t>(smem.v_in[i * head_dim + tid]) : std::int8_t(0);
         if (i < len) {
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+          const float vf_u = __builtin_amdgcn_cvt_f32_fp8(static_cast<uint32_t>(static_cast<std::uint8_t>(vb)), 0);
+#else
           const float vf_u = is_fp8_v ? e4m3_to_s8_unit(vb) : float(vb);
+#endif
           sv_unit = fmaf(sc.scores[i], vf_u, sv_unit);
         }
         word |= static_cast<uint32_t>(static_cast<std::uint8_t>(vb)) << (j * 8);
@@ -625,8 +640,13 @@ __global__ void __launch_bounds__(threads)
       vq[g] = word;
     }
     sv_unit /= sc.sden;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+    const float sv_clamped = fminf(fmaxf(sv_unit, -448.f), 448.f);
+    const std::int8_t sv_q = static_cast<std::int8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(sv_clamped, 0.f, 0u, false) & 0xFFu);
+#else
     std::int8_t sv_q = spark::to_int8(sv_unit, 1.f);
     if constexpr (is_fp8_v) sv_q = spark::s8_to_e4m3(sv_q);
+#endif
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (dims.padded / tile) + (kb / tile)) * head_dim + tid) * tile;
     sv_row[kb % tile] = sv_q;
     if (kb == dims.tiles - 1) {

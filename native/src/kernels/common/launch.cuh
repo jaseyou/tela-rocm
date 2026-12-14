@@ -104,13 +104,32 @@ inline int device_cc(int dev = -1) {
   return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) * 10 + device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
 }
 
-inline bool device_has_fp8(int dev = -1) { return device_cc(dev) >= 89; }
-
-inline bool device_has_fp4(int dev = -1) {
-  const int cc = device_cc(dev);
-  return cc == 120 || cc == 121;
+inline bool device_has_fp8(int dev = -1) {
+#if defined(TELA_ROCM)
+  (void)dev;
+  return false;
+#else
+  return device_cc(dev) >= 89;
+#endif
 }
 
-inline bool device_supports_pdl(int dev = -1) { return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) >= 9; }
+inline bool device_has_fp4(int dev = -1) {
+#if defined(TELA_ROCM)
+  (void)dev;
+  return false;
+#else
+  const int cc = device_cc(dev);
+  return cc == 120 || cc == 121;
+#endif
+}
+
+inline bool device_supports_pdl(int dev = -1) {
+#if defined(TELA_ROCM)
+  (void)dev;
+  return false;
+#else
+  return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) >= 9;
+#endif
+}
 
 }
