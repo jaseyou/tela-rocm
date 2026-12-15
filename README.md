@@ -9,16 +9,16 @@
 <h2 align="center">tela-rocm</h2>
 
 <p align="center">
-  <b>Community AMD ROCm / HIP port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a> (based on upstream <code>v0.5.20</code>)</b><br/>
-  Bare-metal C++20 / HIP inference engine for MiniMax-H3 video, audio, 16 MP stills, RelayVSR, SelfLift 3D, and OpenAI-compatible serving on AMD RDNA 3 &amp; RDNA 4 GPUs.
+  <b>Community AMD ROCm / HIP port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a> (based on upstream <code>v0.5.21</code>)</b><br/>
+  Bare-metal C++20 / HIP inference engine for MiniMax-H3 video/audio/stills, Qwen-Image 2.1, Krea 2, Ideogram 4.6-dev, RelayVSR, SeedVR2, SelfLift 3D, and OpenAI-compatible serving on AMD RDNA 3 &amp; RDNA 4 GPUs.
 </p>
 
 <p align="center">
   <a href="#english"><b>English</b></a> ·
   <a href="#简体中文"><b>简体中文</b></a> ·
-  <a href="#verified-dual-gpu-test-results-v0520"><b>Benchmarks &amp; Visuals (EN)</b></a> ·
-  <a href="#双代-amd-显卡完整实测结果v0520"><b>完整实测与实拍对比 (中文)</b></a> ·
-  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.5.20)</b></a> ·
+  <a href="#verified-dual-gpu-test-results-v0521"><b>Benchmarks &amp; Visuals (EN)</b></a> ·
+  <a href="#双代-amd-显卡完整实测结果v0521"><b>完整实测与实拍对比 (中文)</b></a> ·
+  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.5.21)</b></a> ·
   <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> ·
   <a href="LICENSE"><b>License (BUSL-1.1)</b></a>
 </p>
@@ -30,9 +30,16 @@
 ## English
 
 > [!NOTE]
-> **Unofficial Community Port & Licensing:** `tela-rocm` is an independent community AMD ROCm / HIP port tracking upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.20`**. All upstream source code and this fork remain licensed under **[BUSL-1.1](LICENSE)** (free for personal, academic, evaluation, and commercial use under `$1M` revenue/funding; see [ENTERPRISE.md](ENTERPRISE.md) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)).
+> **Unofficial Community Port & Licensing:** `tela-rocm` is an independent community AMD ROCm / HIP port tracking upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.21`**, extended with native `Qwen-Image 2.1` and `Krea 2` image engines. All upstream source code and this fork remain licensed under **[BUSL-1.1](LICENSE)** (free for personal, academic, evaluation, and commercial use under `$1M` revenue/funding; see [ENTERPRISE.md](ENTERPRISE.md) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)).
 
-### Highlights of the ROCm `v0.5.20` Port
+### Highlights of the ROCm `v0.5.21` Port
+
+- **4 Native Image Engine Families on AMD RDNA 3 & RDNA 4 (`HIP Graph ON`, `PF_DELTA = 0`):**
+  - **`Qwen-Image 2.1` (`tela_qwen_image21`, community extension):** 60-layer MMDiT (`INT8 ConvRot` / `BF16`), Base (40-step CFG / 4-step Lightning LoRA) and Turbo (8-step `ManualSigmas`) auto-detection, multi-image `--ref` vision editing (`Qwen3-VL 8B` + `WanVAE2_2` 64-ch 16× RGBA, `50.77 dB` roundtrip PSNR), and automatic 512/64 feathered tiled VAE decoding for 2K (`2048×2048` in `11.49 GiB` VRAM on 7900 XTX).
+  - **`Krea 2` (`tela_krea2`, community extension):** 8-step Flow-Matching DiT (`INT8 ConvRot`), `Qwen3-VL 4B` (`BF16`/`INT8`) encoder, `WanVAE 2.1` 16-ch 8× RGB (`51.37 dB` roundtrip PSNR, `0.72 s` tiled 2K VAE), and online LoRA merging (`RetroAnime`, `SoftWatercolor`, etc.).
+  - **`Ideogram 4.6-dev` (`v0.5.21` upstream port):** 12-step Flow-Matching DiT + `Qwen3-VL 8B` + `Flux.2` VAE + dynamic resolution `Ideogram4Scheduler` (`12.68 GiB` VRAM on 7900 XTX).
+  - **`MiniMax-H3-Image`:** Full `INT8` & `W4A8` T2I, 0–3 reference editing, masked inpainting, and `RelayVSR ×2` upscaling (`9.22 s` on R9700).
+  - **Shared Image Infrastructure (`tela_image_common`):** Unified `d=128` tiled Flash Attention (`attn_d128.cu`, MHA/GQA/batch/block-causal/dual-segment KV) + dual-mode `WanImageVae` (`qwen21_wan22` & `wan21_16ch`) + automatic engine auto-detection in `registry.cpp` and ready-to-use presets in `native/presets/`.
 
 - **Native Dual-Generation RDNA 3 / RDNA 4 Hardware WMMA Kernels (`gfx1100` & `gfx1201`):**
   - Zero-Python C++20 / HIP single binary with a self-contained ROCm compatibility layer (`native/compat/rocm/`).
@@ -54,8 +61,8 @@
 
 | GPU Architecture | Verified Hardware | Status | Verified Scope |
 |---|---|---|---|
-| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **Fully Verified** | 10/10 L0 tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2/×4`, `SeedVR2 7B/7B-sharp`, `SelfLift 3D`, `--dial`, `--controlnet`, `--audio` lock, `tela serve` |
-| **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **Fully Verified** | 9/9 core L0 tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `tela serve` |
+| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **Fully Verified** | All L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2/×4`, `SeedVR2 7B/7B-sharp`, `SelfLift 3D`, `--dial`, `--controlnet`, `--audio` lock, `tela serve` |
+| **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **Fully Verified** | All core L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `tela serve` |
 | **RDNA 4 / 3 siblings** (`gfx1200`, `gfx1101`, `gfx1102`) | — | Expected to work | Same ISA code paths; pass `-DTELA_ROCM_ARCHS=...` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **Not verified** | Currently unsupported / untested |
 
@@ -100,6 +107,49 @@ export HIP_VISIBLE_DEVICES=0
 ./build-rocm/test_kernels_linear_w4a8
 ```
 
+Quick CLI examples for the new `v0.5.21` image engines (checkpoints auto-detected by `COMFYUI_MODELS` or full path):
+
+```bash
+export COMFYUI_MODELS=/path/to/ComfyUI/models
+
+# 1. Qwen-Image 2.1 Turbo (8 steps, 1024x1024, ~19s / 12.25 GiB on 7900 XTX)
+./build-rocm/tela render \
+  --checkpoint qwen_image_2.1_turbo_int8_convrot.safetensors \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --vae qwen_image_2.1_vae_bf16.safetensors \
+  --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 \
+  --prompt 'Macro studio photo of an antique brass pocket watch engraved "QWEN 2.1 TURBO"' \
+  -o qwen21_turbo.png
+
+# 2. Qwen-Image 2.1 Reference Editing (--ref) or 4-step Lightning LoRA (--lora)
+./build-rocm/tela render \
+  --checkpoint qwen_image_2.1_turbo_int8_convrot.safetensors \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --vae qwen_image_2.1_vae_bf16.safetensors \
+  --ref qwen21_turbo.png --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 \
+  --prompt "Place the pocket watch on dark volcanic stone beside a porcelain espresso cup" \
+  -o qwen21_edit.png
+
+# 3. Krea 2 Turbo (+ optional RetroAnime / SoftWatercolor LoRA)
+./build-rocm/tela render \
+  --checkpoint krea2_turbo_int8_convrot.safetensors \
+  --text-encoder qwen3vl_4b_int8_convrot.safetensors \
+  --vae qwen_image_vae.safetensors \
+  --lora krea2_retroanime.safetensors:0.8 \
+  --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 \
+  --prompt "1990s cel-shaded anime twilight overlook, girl standing beside red scooter" \
+  -o krea2_anime.png
+
+# 4. Ideogram 4.6-dev (12 steps, crisp typography, 12.68 GiB on 7900 XTX)
+./build-rocm/tela render \
+  --checkpoint ideogram46_dev_int8_convrot.safetensors \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --vae flux2-vae.safetensors \
+  --width 1024 --height 1024 --steps 12 --seed 42 \
+  --prompt 'Minimalist Bauhaus poster on cream textured paper with bold text "TELA 0.5.21"' \
+  -o ideogram46.png
+```
+
 > [!TIP]
 > When running with **ROCm 10.2 / TheRock** SDK wheels, prepend `_rocm_sdk_core/lib` to `LD_LIBRARY_PATH` at runtime so HIP virtual memory (`hipMemRelease`) releases pages cleanly back to `hipMemGetInfo`.
 
@@ -112,9 +162,39 @@ export HIP_VISIBLE_DEVICES=0
 
 ---
 
-### Verified Dual-GPU Test Results (`v0.5.20`)
+### Verified Dual-GPU Test Results (`v0.5.21`)
 
-All tests below were executed on Linux `x86_64` with **ROCm 10.2 (Clang 24)** on **AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB)** and **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)**. Every test run recorded **`PF_DELTA = 0`** (zero kernel/GPU page faults in `dmesg`).
+All tests below were executed on Linux `x86_64` on **AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB, ROCm 10.2 / Clang 24)** and **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB, ROCm 7.2.4 / Clang 22 & ROCm 10.2)**. Every test run recorded **`PF_DELTA = 0`** (zero kernel/GPU page faults in `dmesg`).
+
+#### 0. `v0.5.21` Multi-Family Native Image Engines — Dual-GPU Verification (`HIP Graph ON`, `PF_DELTA = 0`)
+
+- **Unit & Parity Tests (100% PASS on both `R9700` & `7900 XTX`):** `engine_registry`, `ideogram4_cpu`, `qwen_image21_cpu`, `krea2_cpu`, `test_ideogram4_dit_and_graph`, `test_qwen_image21_gpu`, `test_krea2_gpu` (real-weight `WanVAE2_2` 64-ch roundtrip **`PSNR = 50.77 dB`** on R9700 / **`50.78 dB`** on XTX; `WanVAE 2.1` 16-ch roundtrip **`PSNR = 51.37 dB`** on R9700 / **`51.36 dB`** on XTX).
+
+| Engine Family | Workload &amp; Configuration | GPU (Arch) | Total Time | Breakdown / Peak VRAM | Verification Notes (`PF_DELTA = 0`) |
+|---|---|---|---:|---:|---|
+| **`Qwen-Image 2.1`** | Base `1024×1024`, 40 steps, `CFG=4.0` (`INT8`) | R9700 (`gfx1201`) | `130.44 s` | `DiT 117.7 s` / `VAE 0.45 s` | Sharp bilingual typography (`"拉面 TELA 2.1"`) |
+| **`Qwen-Image 2.1`** | Base `--ref` Edit `1024×1024`, 28 steps, `CFG=4.0` | R9700 (`gfx1201`) | `160.95 s` | `TE 5.2 s` / `DiT 147.0 s` | Faithful snowy night relight preserving storefront &amp; sign |
+| **`Qwen-Image 2.1`** | Turbo `1024×1024`, 8 steps, `CFG=1.0` (`INT8`) | 7900 XTX (`gfx1100`) | **`19.03 s`** | `DiT 10.76 s` / **`12.25 GiB`** | Clean `"QWEN 2.1 TURBO"` dial engraving |
+| **`Qwen-Image 2.1`** | Base + `Lightning 4-step` LoRA `1024×1024` | 7900 XTX (`gfx1100`) | **`14.54 s`** | `DiT 5.91 s` / **`12.25 GiB`** | Online LoRA merge + crisp ink-wash crane |
+| **`Qwen-Image 2.1`** | Turbo `--ref` Edit `1024×1024`, 8 steps, `CFG=1.0` | 7900 XTX (`gfx1100`) | **`29.92 s`** | `DiT 21.1 s` / **`14.29 GiB`** | Preserved watch gears &amp; engraving on stone surface |
+| **`Qwen-Image 2.1`** | Turbo `2048×2048` (`4.2 MP`), 8 steps, **Tiled VAE** | 7900 XTX (`gfx1100`) | `145.99 s` | `VAE 1.07 s` / **`11.49 GiB`** | Seamless 512/64 feathered tiling, zero seams |
+| **`Krea 2`** | Turbo `1024×1024`, 8 steps (`Qwen3-VL 4B BF16`) | R9700 (`gfx1201`) | **`24.50 s`** | `DiT 17.5 s` / `VAE 0.25 s` | 35mm film grain &amp; coastal portrait lighting |
+| **`Krea 2`** | Turbo `1024×1024`, 8 steps (`Qwen3-VL 4B INT8`) | 7900 XTX (`gfx1100`) | **`23.18 s`** | `DiT 18.2 s` / **`15.77 GiB`** | Consistent cross-GPU portrait &amp; lantern detail |
+| **`Krea 2`** | Turbo + `RetroAnime` LoRA (`:0.8`), `1024×1024` | R9700 (`gfx1201`) | `33.63 s` | `LoRA + DiT 24.4 s` | Authentic 1990s cel-shaded anime keyframe |
+| **`Krea 2`** | Turbo + `SoftWatercolor` LoRA (`:0.8`), `1024×1024` | 7900 XTX (`gfx1100`) | `30.57 s` | `LoRA + DiT 25.4 s` / `15.77 GiB` | Clean wet-on-wet botanical watercolor |
+| **`Krea 2`** | Turbo `2048×1152` (`2.4 MP`), 8 steps, **Tiled VAE** | R9700 (`gfx1201`) | `80.39 s` | **`VAE 0.72 s`** | Zero-seam 2K Kyoto autumn pavilion |
+| **`Ideogram 4.6-dev`** | `1024×1024`, 12 steps (`INT8` + `Flux.2` VAE) | 7900 XTX (`gfx1100`) | `50.24 s` | `DiT 41.2 s` / **`12.68 GiB`** | Exact Bauhaus poster typography (`"TELA 0.5.21"`) |
+| **`MiniMax-H3-Image`** | `1024×1024`, 6 steps (`INT8`, regression check) | R9700 (`gfx1201`) | **`9.22 s`** | `DiT 2.7 s` / `20.48 GiB` | Zero regression on existing H3-Image path |
+
+<p align="center">
+  <img src="docs/assets/rocm/v0521_qwen21_dual_gpu.jpg" alt="tela-rocm v0.5.21 Qwen-Image 2.1 Dual-GPU Showcase: Base, Turbo, Lightning LoRA, --ref Edit, and 2K Tiled VAE" width="100%"><br/>
+  <sub><b>`Qwen-Image 2.1` on AMD R9700 &amp; 7900 XTX (`v0.5.21`, `PF_DELTA = 0`):</b> Base 40-step (`"拉面 TELA 2.1"`), Turbo 8-step (`"QWEN 2.1 TURBO"`), 4-step Lightning LoRA, Base/Turbo `--ref` edits, and 2048×2048 tiled VAE (`11.49 GiB`).</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0521_krea2_ideogram4_dual_gpu.jpg" alt="tela-rocm v0.5.21 Krea 2, Ideogram 4.6-dev, and MiniMax-H3-Image Dual-GPU Showcase" width="100%"><br/>
+  <sub><b>`Krea 2`, `Ideogram 4.6-dev` &amp; `MiniMax-H3-Image` (`v0.5.21`, `PF_DELTA = 0`):</b> Cross-GPU Krea 2 Turbo, RetroAnime &amp; SoftWatercolor LoRAs, 2048×1152 tiled VAE, Ideogram 4.6-dev (`"TELA 0.5.21"`), and H3-Image regression check.</sub>
+</p>
 
 #### 1. Kernel ELF Audit (`v_wmma` Instructions, LDS & Register Spills)
 
@@ -266,7 +346,7 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 
 - **No Blackwell `NVFP4` / `NVFP4A8` / `attn=fp4`:** AMD RDNA 3/4 lack NVIDIA `sm_120` native micro-scaled FP4 Tensor Cores; use `INT8` or `W4A8` (`MiniMax-H3-INT4`) instead.
 - **No CUDA `attn=fp8` dispatch flag:** On ROCm, `gfx1201` automatically uses hardware FP8 `v_wmma` inside its native Spark `PV` kernel, while `gfx1100` uses per-tile full-range `INT8` `v_wmma`.
-- **HIP Graph capture:** `--cuda-graph` defaults to `off` on ROCm builds.
+- **HIP Graph capture:** `--cuda-graph` defaults to `off` for MiniMax-H3 video pipelines on ROCm builds, while all 4 native image families (`Qwen-Image 2.1`, `Krea 2`, `Ideogram 4.6-dev`, `MiniMax-H3-Image`) run cleanly with HIP Graph capture enabled on both RDNA 3 and RDNA 4.
 - **`codec_gazer` optional static lib:** Disabled by default (`codec_gazer=off`); for single-video Ref2VA token reduction, use training-free `--ref-tokens pcrg:0.70:0.40` (verified `−26.1%` DiT time on R9700).
 
 ---
@@ -276,9 +356,16 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 ## 简体中文
 
 > [!NOTE]
-> **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.20`** 的独立社区 AMD ROCm / HIP 移植版本，完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。本仓库仅面向 Linux + AMD ROCm 源码构建，已移除上游 Windows / NVIDIA CUDA 安装脚本与 CI/Release 工作流。
+> **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.21`** 的独立社区 AMD ROCm / HIP 移植版本，并在此基础上原生扩展了 `Qwen-Image 2.1` 与 `Krea 2` 两套图像推理引擎。本仓库完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。本仓库仅面向 Linux + AMD ROCm 源码构建，已移除上游 Windows / NVIDIA CUDA 安装脚本与 CI/Release 工作流。
 
-### 本次 ROCm `v0.5.20` 移植核心特性
+### 本次 ROCm `v0.5.21` 移植核心特性
+
+- **双代 AMD RDNA 3 / RDNA 4 原生支持四大图像引擎家族（全程开启 HIP Graph、`PF_DELTA = 0`）：**
+  - **`Qwen-Image 2.1`（`tela_qwen_image21`，社区扩展）：** 原生 60 层 MMDiT（`INT8 ConvRot` / `BF16`），自动识别标准基座（40 步 CFG 或挂载 4 步 `Lightning` LoRA）与官方 `Turbo`（8 步固定 `ManualSigmas`），完整支持多图 `--ref` 参考编辑（`Qwen3-VL 8B` + `WanVAE2_2` 64 通道 16× RGBA，真实权重编解码回环 **`PSNR = 50.77 dB`**），超过 `2.5 MP` 自动启用 512/64 羽化分块 VAE（7900 XTX 跑 `2048×2048` 峰值仅 `11.49 GiB`）。
+  - **`Krea 2`（`tela_krea2`，社区扩展）：** 原生 8 步 Flow-Matching DiT（`INT8 ConvRot`）+ `Qwen3-VL 4B`（`BF16`/`INT8`）+ `WanVAE 2.1` 16 通道 8× RGB（回环 **`PSNR = 51.37 dB`**，`2048×1152` 分块 VAE 仅 `0.72 s`），支持运行时在线合并 `RetroAnime`、`SoftWatercolor` 等多路 LoRA。
+  - **`Ideogram 4.6-dev`（同步上游 `v0.5.21`）：** 12 步 Flow-Matching DiT + `Qwen3-VL 8B` + `Flux.2` VAE + 动态分辨率 `Ideogram4Scheduler`（7900 XTX 峰值 `12.68 GiB`）。
+  - **`MiniMax-H3-Image`：** 完整 `INT8` / `W4A8` 文生图、0–3 图参考融合、蒙版局部重绘与 `RelayVSR ×2` 静图超分（R9700 回归实测 `9.22 s`）。
+  - **共享图像基础层（`tela_image_common`）：** 统一 `d=128` 分块 Flash Attention（`attn_d128.cu`，支持 MHA/GQA/批处理/块因果/双段 KV）与双模式 `WanImageVae`（`qwen21_wan22` / `wan21_16ch`），并在 `registry.cpp` 完成自动权重识别及 `native/presets/` 开箱预设。
 
 - **双代 AMD RDNA 3 / RDNA 4 原生硬件 `v_wmma` 算子（`gfx1100` & `gfx1201`）：**
   - 零 Python 依赖的 C++20 / HIP 单二进制引擎，兼容层位于 `native/compat/rocm/`。
@@ -300,8 +387,8 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 
 | GPU 架构 | 已实机验证型号 | 状态 | 验证范围 |
 |---|---|---|---|
-| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **全栈验证通过** | 10/10 核心 L0 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2/×4`、`SeedVR2 7B/7B-sharp`、`SelfLift 3D`、`--dial`、`--controlnet`、`--audio` 局部锁、`tela serve` |
-| **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **全栈验证通过** | 9/9 核心 L0 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2`、`tela serve` |
+| **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **全栈验证通过** | 全部 L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2/×4`、`SeedVR2 7B/7B-sharp`、`SelfLift 3D`、`--dial`、`--controlnet`、`--audio` 局部锁、`tela serve` |
+| **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **全栈验证通过** | 全部核心 L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2`、`tela serve` |
 | **RDNA 4 / 3 同族** (`gfx1200`, `gfx1101`, `gfx1102`) | — | 理论支持（未实机验证） | 同代指令路径，构建时调整 `-DTELA_ROCM_ARCHS` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **未验证 / 不在当前范围** | 暂未实测 |
 
@@ -347,6 +434,34 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   --checkpoint /path/to/minimax-h3-image-int4.safetensors --quant dit=w4a8 \
   --text-encoder /path/to/qwen3vl_32b_minimax_h3_int4.safetensors --quant text=w4a8 \
   --lora none --image-vae auto
+
+# 3. Qwen-Image 2.1 Turbo 8 步直出（支持 --ref 多图参考编辑与 4 步 Lightning LoRA）
+./build-rocm/tela render \
+  --checkpoint qwen_image_2.1_turbo_int8_convrot.safetensors \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --vae qwen_image_2.1_vae_bf16.safetensors \
+  --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 \
+  --prompt 'Macro studio photo of an antique brass pocket watch engraved "QWEN 2.1 TURBO"' \
+  -o qwen21_turbo.png
+
+# 4. Krea 2 Turbo 8 步（可选挂载 RetroAnime / SoftWatercolor LoRA）
+./build-rocm/tela render \
+  --checkpoint krea2_turbo_int8_convrot.safetensors \
+  --text-encoder qwen3vl_4b_int8_convrot.safetensors \
+  --vae qwen_image_vae.safetensors \
+  --lora krea2_retroanime.safetensors:0.8 \
+  --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 \
+  --prompt "1990s cel-shaded anime twilight overlook, girl standing beside red scooter" \
+  -o krea2_anime.png
+
+# 5. Ideogram 4.6-dev 12 步直出（英文与数字排版）
+./build-rocm/tela render \
+  --checkpoint ideogram46_dev_int8_convrot.safetensors \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --vae flux2-vae.safetensors \
+  --width 1024 --height 1024 --steps 12 --seed 42 \
+  --prompt 'Minimalist Bauhaus poster on cream textured paper with bold text "TELA 0.5.21"' \
+  -o ideogram46.png
 ```
 
 > [!WARNING]
@@ -356,9 +471,39 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 
 ---
 
-### 双代 AMD 显卡完整实测结果（`v0.5.20`）
+### 双代 AMD 显卡完整实测结果（`v0.5.21`）
 
-以下全部数据均在 Linux `x86_64` + **ROCm 10.2（Clang 24）** 环境下于 **AMD Radeon AI PRO R9700（`gfx1201`，32 GB）** 与 **AMD Radeon RX 7900 XTX（`gfx1100`，24 GB）** 实机测得，所有轮次 `dmesg` GPU 页错增量均为 **`PF_DELTA = 0`**。
+以下全部数据均在 Linux `x86_64` 环境下于 **AMD Radeon AI PRO R9700（`gfx1201`，32 GB，ROCm 10.2 / Clang 24）** 与 **AMD Radeon RX 7900 XTX（`gfx1100`，24 GB，ROCm 7.2.4 / Clang 22 及 ROCm 10.2）** 实机测得，所有轮次 `dmesg` GPU 页错增量均为 **`PF_DELTA = 0`**。
+
+#### 0. `v0.5.21` 四大原生图像引擎双卡实测（全程 HIP Graph 开启，`PF_DELTA = 0`）
+
+- **单元与真实权重回环测试（双卡 100% PASS）：** `engine_registry`、`ideogram4_cpu`、`qwen_image21_cpu`、`krea2_cpu`、`test_ideogram4_dit_and_graph`、`test_qwen_image21_gpu`、`test_krea2_gpu` 全绿；真实权重编解码回环：`WanVAE2_2` 64 通道 **`PSNR = 50.77 dB`**（R9700）/ **`50.78 dB`**（7900 XTX），`WanVAE 2.1` 16 通道 **`PSNR = 51.37 dB`**（R9700）/ **`51.36 dB`**（7900 XTX）。
+
+| 图像引擎家族 | 测试配置与场景 | 测试显卡（架构） | 总耗时 | 阶段拆分 / 峰值显存 | 实拍核验结论（`PF_DELTA = 0`） |
+|---|---|---|---:|---:|---|
+| **`Qwen-Image 2.1`** | Base `1024×1024`, 40 步, `CFG=4.0`（`INT8`） | R9700 (`gfx1201`) | `130.44 s` | DiT `117.7 s` / VAE `0.45 s` | 中英双语灯箱文字锐利（`"拉面 TELA 2.1"`） |
+| **`Qwen-Image 2.1`** | Base `--ref` 参考编辑 `1024×1024`, 28 步, `CFG=4.0` | R9700 (`gfx1201`) | `160.95 s` | TE `5.2 s` / DiT `147.0 s` | 精准重打雪夜光影，原招牌与建筑结构完整保留 |
+| **`Qwen-Image 2.1`** | Turbo `1024×1024`, 8 步, `CFG=1.0`（`INT8`） | 7900 XTX (`gfx1100`) | **`19.03 s`** | DiT `10.76 s` / **`12.25 GiB`** | 怀表表盘 `"QWEN 2.1 TURBO"` 铭文清晰无错字 |
+| **`Qwen-Image 2.1`** | Base + `Lightning 4 步` LoRA `1024×1024` | 7900 XTX (`gfx1100`) | **`14.54 s`** | DiT `5.91 s` / **`12.25 GiB`** | 在线 LoRA 融合 + 水墨丹顶鹤构图完整 |
+| **`Qwen-Image 2.1`** | Turbo `--ref` 参考编辑 `1024×1024`, 8 步, `CFG=1.0` | 7900 XTX (`gfx1100`) | **`29.92 s`** | DiT `21.1 s` / **`14.29 GiB`** | 完整保留怀表齿轮与刻字并自然置入火山岩场景 |
+| **`Qwen-Image 2.1`** | Turbo `2048×2048`（`4.2 MP`）, 8 步, **分块 VAE** | 7900 XTX (`gfx1100`) | `145.99 s` | VAE `1.07 s` / **`11.49 GiB`** | 512/64 羽化分块解码，400 万像素零拼接缝 |
+| **`Krea 2`** | Turbo `1024×1024`, 8 步（`Qwen3-VL 4B BF16`） | R9700 (`gfx1201`) | **`24.50 s`** | DiT `17.5 s` / VAE `0.25 s` | 35mm 胶片人像质感与自然海岸光影 |
+| **`Krea 2`** | Turbo `1024×1024`, 8 步（`Qwen3-VL 4B INT8`） | 7900 XTX (`gfx1100`) | **`23.18 s`** | DiT `18.2 s` / **`15.77 GiB`** | 跨卡同种子人像与提灯细节高度一致 |
+| **`Krea 2`** | Turbo + `RetroAnime` LoRA（`:0.8`）, `1024×1024` | R9700 (`gfx1201`) | `33.63 s` | LoRA + DiT `24.4 s` | 90 年代手绘赛璐璐动漫风完整呈现 |
+| **`Krea 2`** | Turbo + `SoftWatercolor` LoRA（`:0.8`）, `1024×1024` | 7900 XTX (`gfx1100`) | `30.57 s` | LoRA + DiT `25.4 s` / `15.77 GiB` | 柔和湿画法水彩绘本笔触干净自然 |
+| **`Krea 2`** | Turbo `2048×1152`（`2.4 MP`）, 8 步, **分块 VAE** | R9700 (`gfx1201`) | `80.39 s` | **`VAE 0.72 s`** | 2K 京都红叶亭台，分块零接缝 |
+| **`Ideogram 4.6-dev`** | `1024×1024`, 12 步（`INT8` + `Flux.2` VAE） | 7900 XTX (`gfx1100`) | `50.24 s` | DiT `41.2 s` / **`12.68 GiB`** | 包豪斯海报 `"TELA 0.5.21"` 排版准确无畸变 |
+| **`MiniMax-H3-Image`** | `1024×1024`, 6 步（`INT8`, 回归复核） | R9700 (`gfx1201`) | **`9.22 s`** | DiT `2.7 s` / `20.48 GiB` | 既有 H3-Image 管线零退化 |
+
+<p align="center">
+  <img src="docs/assets/rocm/v0521_qwen21_dual_gpu.jpg" alt="tela-rocm v0.5.21 Qwen-Image 2.1 双卡实拍合集" width="100%"><br/>
+  <sub><b>`Qwen-Image 2.1` 双卡实拍合集（`v0.5.21`，`PF_DELTA = 0`）：</b>标准 40 步（`"拉面 TELA 2.1"`）、Turbo 8 步（`"QWEN 2.1 TURBO"`）、4 步 Lightning LoRA、Base/Turbo `--ref` 参考编辑与 `2048×2048` 分块 VAE（`11.49 GiB`）。</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/rocm/v0521_krea2_ideogram4_dual_gpu.jpg" alt="tela-rocm v0.5.21 Krea 2、Ideogram 4.6-dev 与 H3-Image 双卡实拍合集" width="100%"><br/>
+  <sub><b>`Krea 2`、`Ideogram 4.6-dev` 与 `MiniMax-H3-Image` 双卡实拍（`v0.5.21`，`PF_DELTA = 0`）：</b>跨卡 Krea 2 Turbo、RetroAnime / SoftWatercolor LoRA、`2048×1152` 分块 VAE、Ideogram 4.6-dev 海报（`"TELA 0.5.21"`）与 H3-Image 回归。</sub>
+</p>
 
 #### 1. 内核 ELF 寄存器与 LDS 静态审计
 
@@ -508,7 +653,7 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 
 - **不支持 NVIDIA Blackwell 专属 `NVFP4` / `NVFP4A8` / `attn=fp4`：** AMD RDNA 3/4 无原生微缩放 FP4 矩阵指令，请使用 `INT8` 或 `W4A8`（`MiniMax-H3-INT4`）。
 - **不支持 CUDA `attn=fp8` 开关：** ROCm 下 `gfx1201` 在 `Spark` `PV` 内核内部自动启用原生硬件 FP8 `v_wmma`，`gfx1100` 使用每块满量程 `INT8` `v_wmma`。
-- **HIP Graph：** ROCm 路径下 `--cuda-graph` 默认关闭。
+- **HIP Graph：** ROCm 路径下 MiniMax-H3 视频管线默认关闭 `--cuda-graph`，四大原生图像引擎（`Qwen-Image 2.1`、`Krea 2`、`Ideogram 4.6-dev`、`MiniMax-H3-Image`）在 RDNA 3 与 RDNA 4 上均已默认开启 HIP Graph 并稳定通过验证。
 - **可选静态库 `codec_gazer`：** 默认未内置（`codec_gazer=off`）；单视频参考省算力可使用免训练的 `--ref-tokens pcrg:0.70:0.40`（R9700 实测 `DiT` 提速 `26.1%`）。
 - **未测试平台：** CDNA（MI250/MI300）、RDNA 2 及 Windows ROCm 暂未实机验证。
 
@@ -516,5 +661,5 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 
 ### Acknowledgments & License / 致谢与许可
 
-- Upstream project / 上游项目：[sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.20`)
+- Upstream project / 上游项目：[sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.21`)
 - License / 协议：[BUSL-1.1](LICENSE) · [Enterprise Licensing](ENTERPRISE.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.txt)
