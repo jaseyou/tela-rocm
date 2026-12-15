@@ -450,6 +450,41 @@ target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
 
+add_library(tela_image_common STATIC
+  src/models/common/attn_d128.cu
+  src/models/common/wan_image_vae.cpp
+  src/models/common/wan_image_vae_ops.cu
+)
+target_link_libraries(tela_image_common PUBLIC tela_wan_vae tela_common)
+target_include_directories(tela_image_common SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_image_common)
+
+add_library(tela_qwen_image21 STATIC
+  src/models/qwen_image21/options.cpp
+  src/models/qwen_image21/lora_policy.cpp
+  src/models/qwen_image21/dit_weights.cpp
+  src/models/qwen_image21/dit.cpp
+  src/models/qwen_image21/pipeline.cpp
+  src/models/qwen_image21/kernels/ops.cu
+)
+target_link_libraries(tela_qwen_image21 PUBLIC tela_image_common tela_qwen3vl tela_engine_util)
+target_include_directories(tela_qwen_image21 SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_qwen_image21 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+tela_apply_warnings(tela_qwen_image21)
+
+add_library(tela_krea2 STATIC
+  src/models/krea2/options.cpp
+  src/models/krea2/lora_policy.cpp
+  src/models/krea2/dit_weights.cpp
+  src/models/krea2/dit.cpp
+  src/models/krea2/pipeline.cpp
+  src/models/krea2/kernels/ops.cu
+)
+target_link_libraries(tela_krea2 PUBLIC tela_image_common tela_qwen3vl tela_engine_util)
+target_include_directories(tela_krea2 SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_krea2 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+tela_apply_warnings(tela_krea2)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_ext "")
 foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -512,7 +547,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_qwen_image21 tela_krea2 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -759,6 +794,8 @@ if(TELA_TESTS)
   tela_add_test(cpu health_residency tests/cpu/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
+  tela_add_test(cpu qwen_image21_cpu tests/cpu/qwen_image21_cpu.cpp tela_qwen_image21)
+  tela_add_test(cpu krea2_cpu tests/cpu/krea2_cpu.cpp tela_krea2)
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)
@@ -771,6 +808,8 @@ if(TELA_TESTS)
   tela_add_test(l0 ideogram4_attn_d256 tests/l0/ideogram4_attn_d256.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_ops_and_vae tests/l0/ideogram4_ops_and_vae.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_dit_and_graph tests/l0/ideogram4_dit_and_graph.cpp tela_ideogram4)
+  tela_add_test(l0 qwen_image21_gpu tests/l0/qwen_image21_gpu.cpp tela_qwen_image21)
+  tela_add_test(l0 krea2_gpu tests/l0/krea2_gpu.cpp tela_krea2)
   tela_add_test(l0 core_heap tests/l0/core_heap.cu tela_core)
   tela_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp tela_core)
   tela_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp tela_engine)

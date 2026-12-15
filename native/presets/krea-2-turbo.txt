@@ -1,0 +1,8 @@
+--steps 8
+--cfg 1.0
+--sampler euler
+--width 1024
+--height 1024
+--quant dit=int8
+--quant text=int8
+--option shift=1.15
