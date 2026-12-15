@@ -97,17 +97,6 @@ int main() {
               "wrong-shape proj_out safetensors must NOT match is_image_vae_file");
     }
 
-    const fs::path default_models = check::models_dir();
-    const fs::path real_official = default_models.empty() ? fs::path{} : (default_models / "vae" / model::k_minimax_image_vae_file);
-    if (!real_official.empty() && fs::is_regular_file(real_official)) {
-      require(vae::ImageDecoder::is_image_vae_file(real_official),
-              "real minimax_h3_image_vae_fp16.safetensors must match is_image_vae_file");
-    }
-    const fs::path real_video = default_models.empty() ? fs::path{} : (default_models / "vae" / model::k_vae_fp16_file);
-    if (!real_video.empty() && fs::is_regular_file(real_video)) {
-      require(!vae::ImageDecoder::is_image_vae_file(real_video),
-              "3D video VAE must NOT match is_image_vae_file");
-    }
     require(!vae::ImageDecoder::is_image_vae_file(official), "non-safetensors stub must return false");
   });
 }

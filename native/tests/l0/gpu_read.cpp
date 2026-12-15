@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/os.h"
 #include "gpu/profile.h"
+#include "kernels/common/l2.h"
 #include "test_gpu_utils.h"
 
 #include <cstdio>
@@ -47,5 +48,21 @@ int main() {
     check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
     check::require(!check::error_of([] { (void)gpu::read(-1); }).empty(), "gpu::read(-1) must throw");
     check::require(!check::error_of([] { (void)gpu::read(999); }).empty(), "gpu::read(999) must throw");
+    (void)cudaGetLastError();
+
+    CUDA_CHECK(cudaSetDevice(0));
+    const l2::KernelProbe kp0 = l2::probe_kernel_image(0);
+    check::require(kp0.ok && kp0.error_code == 0 && !kp0.missing_image && !l2::compiled_cuda_architectures().empty(),
+                   "l2::probe_kernel_image(0) succeeds and compiled_cuda_architectures is non-empty");
+    check::require(cudaGetLastError() == cudaSuccess, "l2::probe_kernel_image(0) leaves no sticky CUDA error");
+    for (int bad_dev : {-1, 999}) {
+      const l2::KernelProbe kp_bad = l2::probe_kernel_image(bad_dev);
+      check::require(!kp_bad.ok && kp_bad.error_code != 0 && kp_bad.error_name != nullptr && !kp_bad.missing_image,
+                     "l2::probe_kernel_image(" + std::to_string(bad_dev) + ") fails cleanly without missing_image");
+      int cur_dev = -1;
+      CUDA_CHECK(cudaGetDevice(&cur_dev));
+      check::require(cur_dev == 0, "l2::probe_kernel_image preserves caller device");
+      check::require(cudaGetLastError() == cudaSuccess, "l2::probe_kernel_image clears sticky CUDA error");
+    }
   });
 }

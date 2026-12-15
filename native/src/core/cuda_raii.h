@@ -119,6 +119,12 @@ class Event {
   cudaEvent_t event_ = nullptr;
 };
 
+inline void sync_download(const Event& ev) { ev.sync(); }
+inline void sync_stage(const Event& ev) { ev.sync(); }
+inline void sync_setup(const Event& ev) { ev.sync(); }
+inline void sync_diagnostic(const Event& ev) { ev.sync(); }
+inline void drain_teardown(const Event& ev) noexcept { ev.sync_nothrow(); }
+
 class StreamSyncGuard {
  public:
   explicit StreamSyncGuard(cudaStream_t s) noexcept : stream_(s) {}

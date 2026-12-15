@@ -190,7 +190,7 @@ __global__ void curve_kernel(const float* table, const float* t, int n, float* o
 }
 
 __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
-                                     float audio_scale, float* out) {
+                                     float audio_scale, float* out, const float* vel_mask) {
   const std::size_t total = std::size_t(audio_in) * 2 * audio_t;
   const std::size_t i = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   if (i >= total) return;
@@ -199,13 +199,14 @@ __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float
   const int c = int(i / (std::size_t(audio_t) * 2));
   const std::size_t row = std::size_t(pair) * audio_t + step;
   const float raw_out = -round_bf16(rows[row * audio_in + c]);
+  const float masked_raw = vel_mask != nullptr ? __fmul_rn(raw_out, fmaxf(vel_mask[i], 0.f)) : raw_out;
   const float x_src = x_audio[i];
-  float vel = raw_out;
+  float vel = masked_raw;
   if (audio_scale != 1.f) {
     const float carry = sigma_a / fmaxf(sigma_v, 1e-6f);
     const float x_real = round_bf16(round_bf16(x_src) * round_bf16(carry));
     const float vel_scale = round_bf16(1.f + (audio_scale - 1.f) * sigma_a);
-    vel = __fadd_rn(__fmul_rn(1.f - audio_scale, x_real), __fmul_rn(vel_scale, raw_out));
+    vel = __fadd_rn(__fmul_rn(1.f - audio_scale, x_real), __fmul_rn(vel_scale, masked_raw));
   }
   out[i] = __fadd_rn(x_src, __fmul_rn(-sigma_v, vel));
 }
@@ -342,10 +343,10 @@ void denoise(const float* rows, int t, int h, int w, const float* x, float sigma
 }
 
 void denoise_audio(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
-                   float audio_scale, float* out, cudaStream_t stream) {
+                   float audio_scale, float* out, cudaStream_t stream, const float* vel_mask) {
   require(audio_t > 0, "denoise_audio needs a positive audio length");
   denoise_audio_kernel<<<blocks_for(std::size_t(audio_in) * 2 * audio_t, k_block), k_block, 0, stream>>>(
-      rows, audio_t, x_audio, sigma_v, sigma_a, audio_scale, out);
+      rows, audio_t, x_audio, sigma_v, sigma_a, audio_scale, out, vel_mask);
   CUDA_CHECK(cudaGetLastError());
 }
 

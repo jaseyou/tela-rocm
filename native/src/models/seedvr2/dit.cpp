@@ -88,7 +88,7 @@ void upload_window_plan(const WindowPlan& plan, WindowGpu& dst, cudaStream_t str
 
 SeedVr2Dit::~SeedVr2Dit() noexcept { release_vram(); }
 
-void SeedVr2Dit::free_vram(cudaStream_t stream) {
+bool SeedVr2Dit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
   scratch_.release();
@@ -96,7 +96,11 @@ void SeedVr2Dit::free_vram(cudaStream_t stream) {
   win_even_.buf.release();
   win_odd_.buf.release();
   cached_win_t_ = cached_win_h_ = cached_win_w_ = cached_win_txt_ = 0;
-  if (loaded_ && !heap_.is_parked()) heap_.park(stream, HostPin::unpinned);
+  if (loaded_ && !heap_.is_parked()) {
+    heap_.park(stream, HostPin::unpinned);
+    return true;
+  }
+  return false;
 }
 
 void SeedVr2Dit::release_vram() noexcept {
@@ -116,6 +120,8 @@ void SeedVr2Dit::release_vram() noexcept {
   ring_slots_ = 0;
   cached_win_t_ = cached_win_h_ = cached_win_w_ = cached_win_txt_ = 0;
   loaded_ = false;
+  host_pin_degraded_ = false;
+  single_ring_slot_ = false;
 }
 
 void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
@@ -370,7 +376,7 @@ void SeedVr2Dit::run_body(const float* x_cthw_dev, const float* cond_cthw_dev, f
 void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, float* v_out_cthw_dev, int t_lat,
                          int h_lat, int w_lat, float timestep, bool negative_cond, plan::CudaGraph graph_mode,
                          std::size_t vram_budget_bytes, cudaStream_t stream,
-                         void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
+                         void (*on_block)(void* ctx, int block, int total), void* on_block_ctx, int total_calls) {
   TELA_CHECK(loaded_, "seedvr2 dit: weights not loaded");
   TELA_CHECK(x_cthw_dev && cond_cthw_dev && v_out_cthw_dev && t_lat > 0 && h_lat > 0 && w_lat > 0 && (h_lat % 2) == 0 &&
                (w_lat % 2) == 0,
@@ -447,13 +453,19 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
   }
 
   const bool all_resident = (resident_blocks_ == arch_.depth);
+  if (!all_resident) {
+    if (single_ring_slot_)
+      perf::state().note("seedvr2_ring_slots", "SeedVR2 DiT using 1-slot streaming ring under tight VRAM budget");
+    if (host_pin_degraded_)
+      perf::state().note("seedvr2_host_pin_degraded", "SeedVR2 DiT streaming tail running pageable under host RAM cap");
+  }
   stage_all_resident_mods(stream);
 
-  const bool want_graph = all_resident && (graph_mode != plan::CudaGraph::off);
+  const bool want_graph = all_resident && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
   if (!want_graph) {
-    if (!all_resident && graph_mode == plan::CudaGraph::on) {
-      perf::state().note("cuda_graph", "OFF(streamed_blocks)");
-    }
+    if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
+    else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
+    else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
     run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, all_resident,
              stream, on_block, on_block_ctx);
     return;
@@ -467,6 +479,7 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
     run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, true, stream,
              nullptr, nullptr);
     graph_cache_.mark_warmed(shape_key);
+    if (total_calls < 2) perf::state().record_graph_off(perf::k_off_single_step);
     if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);
     return;
   }
@@ -501,8 +514,7 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
              nullptr, nullptr);
   });
   if (cap.status == model::GraphReplay::fallback) {
-    const std::string reason = std::string("OFF(") + (cap.error ? cap.error : "capture_failed") + ")";
-    perf::state().note("cuda_graph", reason.c_str());
+    if (cap.error) perf::state().note("cuda_graph_error", cap.error);
     run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, true, stream,
              on_block, on_block_ctx);
     return;

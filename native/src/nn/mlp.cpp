@@ -11,6 +11,17 @@
 namespace tela::nn {
 namespace {
 
+constexpr perf::OffReason swiglu_gate_off(linear::SwiGLUQuantGate gate) noexcept {
+  switch (gate) {
+    case linear::SwiGLUQuantGate::old_arch:           return k_off_cc_lt_80;
+    case linear::SwiGLUQuantGate::small_smem:         return k_off_small_smem;
+    case linear::SwiGLUQuantGate::unsupported_format: return k_off_format;
+    case linear::SwiGLUQuantGate::ready:
+    case linear::SwiGLUQuantGate::unknown:            return perf::k_off_fallback;
+  }
+  return perf::k_off_fallback;
+}
+
 int next_chunk_rows(int r0, int end_row, int base_chunk, int fused_step, const MlpHooks& hooks) noexcept {
   const int rem = end_row - r0;
   if (!hooks.post_fc1_pre_act || hooks.post_end <= hooks.post_begin || r0 >= hooks.post_end)
@@ -169,7 +180,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     linear::Coded fc2_in{};
     Tensor<const __nv_bfloat16> fc2_plain{};
     if (use_fused_sq) {
-      if (c.record_perf) perf::state().swiglu_quant.hit(true);
+      if (c.record_perf) perf::state().record_fusion("swiglu_quant", true);
       linear::SwiGLUBranch sq_branches[k_max_fused_branches]{};
       const int n_br = fc1.has_branch()
                            ? lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, sq_branches,
@@ -189,16 +200,14 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       if (sq_emit_act) fc2_plain = act_buf;
     } else if (use_fused_swiglu) {
       if (c.record_perf) {
-        const char* sq_reason = !mlp.swiglu_quant                      ? "user"
-                                : c.tap.active()                       ? "hessian_capture"
-                                : fc2.has_branch()                     ? "branch_lora"
-                                : chunk_post_fc2                       ? "ref_lora"
-                                : !sq_hw                               ? linear::swiglu_quant_gate_tag(sq_gate)
-                                : (fc1.format != linear::Format::int4) ? "mode"
-                                                                       : "group_rank";
-        perf::state().swiglu_quant.hit(false, sq_reason,
-                                       mlp.swiglu_quant && fc1.format == linear::Format::int4 && sq_hw &&
-                                           !c.tap.active() && (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
+        const perf::OffReason sq_reason = !mlp.swiglu_quant                      ? perf::k_off_user
+                                          : c.tap.active()                       ? k_off_hessian_capture
+                                          : fc2.has_branch()                     ? k_off_branch_lora
+                                          : chunk_post_fc2                       ? k_off_post_input
+                                          : !sq_hw                               ? swiglu_gate_off(sq_gate)
+                                          : (fc1.format != linear::Format::int4) ? k_off_mode
+                                                                                 : k_off_group_rank;
+        perf::state().record_fusion("swiglu_quant", false, sq_reason);
       }
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
         linear::SwiGLUBranch br[k_max_fused_branches]{};
@@ -214,11 +223,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       fc2_plain = act_buf;
     } else {
       if (mlp.act == Activation::swiglu && c.record_perf) {
-        const char* sq_reason = !linear::is_quantized(fc1.format) ? "bf16"
-                                : !swiglu_shape_ok                ? "shape"
-                                : fc1.has_branch()                ? "branch_lora"
-                                                                  : "ref_lora";
-        perf::state().swiglu_quant.hit(false, sq_reason, !fc1.has_branch() && !chunk_post_fc1);
+        const perf::OffReason sq_reason = !linear::is_quantized(fc1.format) ? k_off_bf16
+                                          : !swiglu_shape_ok                ? k_off_shape_unsupported
+                                          : fc1.has_branch()                ? k_off_branch_lora
+                                                                            : k_off_post_input;
+        perf::state().record_fusion("swiglu_quant", false, sq_reason);
       }
       linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
       const bool branch_act = need_sw_strip && !chunk_post_fc1 && fc1.has_branch() &&

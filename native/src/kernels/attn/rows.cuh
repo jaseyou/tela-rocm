@@ -134,4 +134,76 @@ __device__ __forceinline__ void rotate(float (&x)[4], int lane) {
   for (int i = 0; i < 4; ++i) x[i] *= 0.08838834764831845f;
 }
 
+inline constexpr int k_vt8_stride = tile / 4 + 1;  // 17 uint32 words/ch: bank-conflict-free 64x128 V^T transpose
+
+__device__ __forceinline__ void store_vt8_tile(const std::uint32_t* vt, void* dst, int tid) {
+  auto* out = static_cast<unsigned char*>(dst);
+  const int c_sub = tid >> 2, q4 = tid & 3;
+#pragma unroll
+  for (int rep = 0; rep < 2; ++rep) {
+    const int ch = rep * 64 + c_sub;
+    const std::uint32_t* p = vt + ch * k_vt8_stride + q4 * 4;
+    l2::st16<l2::Evict::none>(out + ch * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), 0ull);
+  }
+}
+
+__device__ __forceinline__ void transpose_store_u8_tile(const unsigned char* v_in, std::uint32_t* vt, void* dst,
+                                                        int tid) {
+  constexpr int half_g = tile / 8;
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  std::uint32_t vq[half_g];
+#pragma unroll
+  for (int g = 0; g < half_g; ++g) {
+    const int base_i = (half * half_g + g) * 4;
+    const std::uint32_t b0 = v_in[(base_i + 0) * head_dim + ch];
+    const std::uint32_t b1 = v_in[(base_i + 1) * head_dim + ch];
+    const std::uint32_t b2 = v_in[(base_i + 2) * head_dim + ch];
+    const std::uint32_t b3 = v_in[(base_i + 3) * head_dim + ch];
+    vq[g] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int g = 0; g < half_g; ++g) vt[ch * k_vt8_stride + half * half_g + g] = vq[g];
+  __syncthreads();
+  store_vt8_tile(vt, dst, tid);
+}
+
+__device__ __forceinline__ bool detect_same_tile(const std::int32_t* dense_inv, int h, int rows, int start_row,
+                                                 int blk_r0, int len, int tid, int& tile_id_s, int& same_tile_s) {
+  if (tid == 0) {
+    const int r_first = dense_inv[std::size_t(h) * rows + start_row + blk_r0];
+    const int t0 = r_first / tile;
+    const int tile_len = min(tile, rows - t0 * tile);
+    tile_id_s = t0;
+    same_tile_s = (len == tile_len) ? 1 : 0;
+  }
+  __syncthreads();
+  const int t0_ref = tile_id_s;
+  if (same_tile_s && tid < len) {
+    const int r_chk = dense_inv[std::size_t(h) * rows + start_row + blk_r0 + tid];
+    if ((r_chk / tile) != t0_ref) atomicAnd(&same_tile_s, 0);
+  }
+  __syncthreads();
+  return same_tile_s != 0;
+}
+
+__device__ __forceinline__ void reduce_vpeak_cta(float (&v_smem)[4][head_dim], const float (&top)[4], float* dst,
+                                                 int tid, int warp, int lane) {
+  if (warp < 4) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) v_smem[warp][4 * lane + c] = top[c];
+  }
+  __syncthreads();
+  if (warp >= 4) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) v_smem[warp - 4][4 * lane + c] = fmaxf(v_smem[warp - 4][4 * lane + c], top[c]);
+  }
+  __syncthreads();
+  if (tid < head_dim) {
+    const float pk = fmaxf(fmaxf(v_smem[0][tid], v_smem[1][tid]), fmaxf(v_smem[2][tid], v_smem[3][tid]));
+    const unsigned int bits = __float_as_uint(pk);
+    if (bits > 0u) atomicMax(reinterpret_cast<unsigned int*>(dst + tid), bits);
+  }
+}
+
 }

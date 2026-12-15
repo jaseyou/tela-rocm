@@ -170,6 +170,11 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
 }
 
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s) {
+  if (std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(), [](const engine::GuideClipSpec& gc) {
+        return gc.mode == engine::AnchorMode::mask;
+      }))
+    throw engine::ValidationError("--extend cannot be combined with --latent-upscaler (use --extend <clip>:soft)",
+                                  "extend");
   s.two_stage = plan_two_stage_schedule(opts, model.weights.head);
   const auto [w2, h2] = resolve_upscale_target_size(opts.latent_upscaler, s.geometry.width, s.geometry.height);
   s.two_stage.target_width = w2;
@@ -210,7 +215,8 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
        .audio_window = pack2.audio_window,
        .sampler = pack2.sampler,
        .window_blend = opts.window_blend,
-       .steps = steps2});
+       .steps = steps2,
+       .guide_clips = opts.guide_clips});
 }
 
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
@@ -253,7 +259,8 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
                                               exec, stream);
   }
   s.upscale_ms = since_ms(up_t0);
-  s.dit_peak_bytes = std::max(s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity());
+  s.dit_peak_bytes = std::max({s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity(),
+                               engine::current_vram_used_bytes(opts.device)});
   log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
                                      s.upscale_ms));
 
@@ -309,17 +316,24 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const bool drop_kf = s.eff_pack.keyframe_until > 0.f && s.eff_pack.knots.front() < s.eff_pack.keyframe_until;
   if (drop_kf) {
     enc2.keyframes.clear();
+    s.guide_clip_keyframes.clear();
     s.keyframes = {};
     s.eff_pack.pins.clear();
     s.eff_pack.keyframe_until = 0.f;
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
-  if (!drop_kf && !s.keyframes.empty()) {
-    const std::size_t kf_need = codecs.encode_scratch_bytes(s.geometry, false, false, false, false, true);
-    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, kf_need, std::size_t(256) << 20,
-                "stage2_keyframes");
+  {
     ScopeGuard fin_enc{[&] { codecs.finish_encode(); }};
-    enc2.keyframes = codecs.encode_keyframes(s.keyframes, s.geometry, model.arena, stream);
+    if (!drop_kf && !s.keyframes.empty()) {
+      const std::size_t kf_need = codecs.encode_scratch_bytes(s.geometry, false, false, false, false, true);
+      ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, kf_need, std::size_t(256) << 20,
+                  "stage2_keyframes");
+      const auto kf_t0 = Clock::now();
+      enc2.keyframes = codecs.encode_keyframes(s.keyframes, s.geometry, model.arena, stream);
+      out.encode_ms += since_ms(kf_t0);
+    }
+    if (!drop_kf && !opts.guide_clips.empty())
+      encode_guide_clips(opts, model, codecs, s, stream, out);
   }
 
   const int steps2 = std::max(1, int(s.eff_pack.knots.size()) - 1);

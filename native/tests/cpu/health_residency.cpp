@@ -90,9 +90,9 @@ void test_health_lifecycle_and_families() {
     require(r.at("degraded_reason").get<std::string>().empty(), "healthy H3 has empty degraded_reason");
   }
 
-  tela::perf::state().text_evictions.store(1, std::memory_order_relaxed);
+  tela::perf::state().record_text_eviction();
   tela::perf::state().reset();
-  require(tela::perf::state().text_evictions.load() == 0, "perf::state().reset() clears global per-render counter");
+  require(tela::perf::state().snapshot().text_evictions == 0, "perf::state().reset() clears global per-render counter");
   {
     std::lock_guard<std::mutex> lk(st_mu);
     live.aux_resident = false;

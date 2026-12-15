@@ -1,4 +1,5 @@
 #include "check.h"
+#include "models/common/vram.h"
 #include "models/h3/video_vae.h"
 
 #include <cstddef>
@@ -74,6 +75,7 @@ void check_fit_cover() {
 
 void check_decode_scratch_budgets() {
   using namespace tela;
+  constexpr std::size_t exhausted_cap = vram::k_ctx_overhead_bytes + vram::k_min_safety_bytes;
   for (const auto& [prec, tag] :
        std::vector<std::pair<vae::DecodePrecision, const char*>>{{vae::DecodePrecision::int8, "int8"},
                                                                  {vae::DecodePrecision::int8_bf16, "int8:bf16"},
@@ -83,13 +85,16 @@ void check_decode_scratch_budgets() {
     const std::size_t low_3s = vae::Decoder::scratch_bytes(22, 82, 46, prec, std::size_t(1024) << 20);
     const std::size_t low_60s = vae::Decoder::scratch_bytes(360, 82, 46, prec, std::size_t(1024) << 20);
     const std::size_t tight_3s = vae::Decoder::scratch_bytes(22, 82, 46, prec, std::size_t(600) << 20);
-    std::printf("scratch [%s] c092: default=%.1f MiB (60s=%.1f) 1GiB=%.1f MiB 600MiB=%.1f MiB\n",
+    const std::size_t exhausted = vae::Decoder::scratch_bytes(22, 82, 46, prec, exhausted_cap);
+    std::printf("scratch [%s] c092: default=%.1f MiB (60s=%.1f) 1GiB=%.1f MiB 600MiB=%.1f MiB exhausted=%.1f MiB\n",
                 tag, double(def_3s) / 1048576.0, double(def_60s) / 1048576.0,
-                double(low_3s) / 1048576.0, double(tight_3s) / 1048576.0);
+                double(low_3s) / 1048576.0, double(tight_3s) / 1048576.0, double(exhausted) / 1048576.0);
     check::require(def_60s == def_3s, std::string(tag) + ": default decode scratch grew with video length");
     check::require(low_60s == low_3s, std::string(tag) + ": 1 GiB decode scratch grew with video length");
     check::require(low_3s <= (std::size_t(800) << 20), std::string(tag) + ": 1 GiB budget exceeded 800 MiB");
     check::require(tight_3s <= (std::size_t(600) << 20), std::string(tag) + ": 600 MiB budget exceeded 600 MiB");
+    check::require(exhausted > 0 && exhausted <= tight_3s && exhausted < def_3s,
+                   std::string(tag) + ": exhausted VRAM budget must keep the reduced decode plan");
   }
 }
 

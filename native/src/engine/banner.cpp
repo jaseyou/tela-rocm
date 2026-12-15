@@ -28,7 +28,17 @@ std::string join(const std::vector<Item>& items, std::string_view sep, auto&& te
   return joined;
 }
 
-std::string gb(std::size_t bytes) { return std::format("{:.1f} GB", double(bytes) / 1e9); }
+std::string gib(std::size_t bytes) { return std::format("{:.1f} GiB", double(bytes) / double(std::size_t(1) << 30)); }
+
+std::string_view support_note(const Banner& b) noexcept {
+  if (!b.kernel_image_ok) return " unsupported: no kernel image in this build";
+  switch (b.profile.support) {
+    case gpu::Support::unsupported: return " unsupported";
+    case gpu::Support::untested:    return " untested (self-built, not verified)";
+    case gpu::Support::tested:      return "";
+  }
+  return "";
+}
 
 std::string bayer_row_colour(int row) {
   if ((row & 1) == 0) {
@@ -50,10 +60,9 @@ bool has_colour(int fd) { return os::is_tty(fd) && os::env_var("NO_COLOR").empty
 
 std::string banner(const Banner& b) {
   const std::string_view sep = b.is_colour ? " \xc2\xb7 " : " | ";
-  const bool is_untested = b.profile.support == gpu::Support::untested;
   const std::string gpu =
-      std::format("{} (sm_{}, {}){}{}{}{}", b.gpu, b.profile.facts.cc, gb(b.vram_bytes),
-                  is_untested ? " untested: built, expected to work" : "", sep, gpu::name(b.profile.precision),
+      std::format("{} (sm_{}, {}){}{}{}{}", b.gpu, b.profile.facts.cc, gib(b.vram_bytes),
+                  support_note(b), sep, gpu::name(b.profile.precision),
                   b.power_limit_w ? std::format("{}{} W", sep, *b.power_limit_w) : "");
 
   std::string residency_text = b.profile.residency == gpu::Residency::park ? "parked" : "resident";
@@ -64,7 +73,7 @@ std::string banner(const Banner& b) {
       residency_text = std::format("resident ({}/{})", b.resident_blocks, b.total_blocks);
     }
   }
-  const std::string weights = std::format("{}{}{} {}", b.model, sep, gb(b.weights_bytes), residency_text);
+  const std::string weights = std::format("{}{}{} {}", b.model, sep, gib(b.weights_bytes), residency_text);
   const std::string loras = b.loras.empty() ? "none" : join(b.loras, sep, [](const lora::File& l) {
     return std::format("{} {} {}", l.path.stem().string(), scale_text(l.strength),
                        l.apply == lora::Apply::fold ? "fold" : "branch");
@@ -78,7 +87,7 @@ std::string banner(const Banner& b) {
            ? std::format("{}ref-cache {}", sep, plan::ref_cache_mode_label(a))
            : (a.reuse_blocks > 0 ? std::format("{}reuse blocks 0-{}", sep, a.reuse_blocks - 1) : ""));
   const std::string memory =
-      std::format("{} of {} in use{}arena {}", gb(b.peak_bytes), gb(b.vram_bytes), sep, gb(b.arena_bytes));
+      std::format("{} of {} in use{}arena {}", gib(b.peak_bytes), gib(b.vram_bytes), sep, gib(b.arena_bytes));
   const std::string license = std::format("BUSL-1.1 (free < $1M){}enterprise@scrapegraphai.com", sep);
 
   std::vector<std::pair<std::string_view, std::string>> fields;

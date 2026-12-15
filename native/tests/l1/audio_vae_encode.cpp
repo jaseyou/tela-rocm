@@ -218,9 +218,9 @@ int main() {
     }
     CUDA_CHECK(cudaFree(long_scratch));
 
-    cudaStreamDestroy(stream);
-    cudaFree(host_scratch);
-    cudaFree(scratch);
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    CUDA_CHECK(cudaFree(host_scratch));
+    CUDA_CHECK(cudaFree(scratch));
     if (!failures.empty()) {
       std::string list;
       for (const std::string& f : failures) list += " " + f;

@@ -205,10 +205,9 @@ struct EnvGuard {
 };
 
 bool has_perf_note(const char* key, const char* reason = nullptr) {
-  std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
-  const auto it = tela::perf::state().notes.find(key);
-  if (it == tela::perf::state().notes.end()) return false;
-  return !reason || it->second.second == reason;
+  const tela::perf::Snapshot snap = tela::perf::state().snapshot();
+  if (snap.note_count(key) == 0) return false;
+  return !reason || snap.note_reason(key) == reason;
 }
 
 void test_pageable_host_fallback(std::mt19937& random) {
@@ -397,16 +396,13 @@ void test_tail_pinning_pr25(std::mt19937& random) {
   }
 
   {
-    std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
-    require(tela::perf::state().notes.empty(), "happy-path tail pinning must emit zero perf:warn notes");
+    require(tela::perf::state().snapshot().notes.empty(), "happy-path tail pinning must emit zero perf:warn notes");
   }
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
 std::size_t perf_note_count(const char* key) {
-  std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
-  const auto it = tela::perf::state().notes.find(key);
-  return it == tela::perf::state().notes.end() ? 0 : it->second.first;
+  return tela::perf::state().snapshot().note_count(key);
 }
 
 void test_tail_pin_idempotency_granularity(std::mt19937& random) {

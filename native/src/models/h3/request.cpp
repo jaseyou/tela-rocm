@@ -4,6 +4,8 @@
 #include "core/safetensors.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <span>
@@ -61,6 +63,7 @@ void validate(const Request& r) {
   };
   check_layout(r.layout, "layout");
   if (r.cond_video_no_kf_rows < 0) fail("cond_video_no_kf_rows must be non-negative");
+  if (r.cond_audio_no_kf_rows < 0) fail("cond_audio_no_kf_rows must be non-negative");
   if (r.layout_no_kf.rows > 0) {
     check_layout(r.layout_no_kf, "layout_no_kf");
     if (r.layout_no_kf.rows > r.layout.rows) fail("layout_no_kf has more rows than layout");
@@ -70,6 +73,11 @@ void validate(const Request& r) {
     if (r.cond_video_no_kf_rows > total_cond || r.cond_video_no_kf_rows + no_kf_cond != total_cond)
       fail("cond_video_no_kf_rows " + std::to_string(r.cond_video_no_kf_rows) + " out of bounds for cond_video (" +
            std::to_string(total_cond) + " rows, layout_no_kf needs " + std::to_string(no_kf_cond) + ")");
+    const int total_cond_a = int(r.cond_audio.size() / model::audio_in);
+    const int no_kf_cond_a = rows_of(r.layout_no_kf, Kind::cond_audio, Kind::ref_audio);
+    if (r.cond_audio_no_kf_rows > total_cond_a || r.cond_audio_no_kf_rows + no_kf_cond_a != total_cond_a)
+      fail("cond_audio_no_kf_rows " + std::to_string(r.cond_audio_no_kf_rows) + " out of bounds for cond_audio (" +
+           std::to_string(total_cond_a) + " rows, layout_no_kf needs " + std::to_string(no_kf_cond_a) + ")");
   }
   if (r.layout_uncond_no_kf.rows > 0) {
     check_layout(r.layout_uncond_no_kf, "layout_uncond_no_kf");
@@ -77,6 +85,8 @@ void validate(const Request& r) {
       fail("layout_uncond_no_kf has more rows than layout_uncond");
   }
   if (r.sigmas.size() < 2) fail("sigmas has " + std::to_string(r.sigmas.size()) + " values, a render needs at least 2");
+  if (r.guidance.slg_block_mask >> model::block_count)
+    fail("guidance.slg_block_mask sets a block past " + std::to_string(model::block_count - 1));
   const int steps = int(r.sigmas.size()) - 1;
   const int count = model::noise_count(r.sampler, r.sigmas);
   const auto check_noise = [&](const char* name, const std::vector<std::vector<float>>& noises, const Shape& latent) {
@@ -169,6 +179,57 @@ std::vector<float> stack(const std::vector<std::vector<float>>& noises) {
 
 namespace request {
 
+inline constexpr std::size_t k_guidance_fields = 12;
+
+std::array<float, k_guidance_fields> guidance_fields(const model::GuidanceConfig& g) {
+  return {float(int(g.mode)),
+          g.zero_star_init_zero ? 1.f : 0.f,
+          g.apg_eta,
+          g.apg_norm_threshold,
+          g.apg_momentum,
+          g.tcfg ? 1.f : 0.f,
+          g.cfg_norm_strength,
+          g.cfg_norm_pre ? 1.f : 0.f,
+          g.slg_scale,
+          g.slg_start,
+          g.slg_end,
+          g.slg_rescale};
+}
+
+model::GuidanceConfig guidance_from_fields(std::span<const float> f, std::uint64_t slg_block_mask) {
+  const auto fail = [](const std::string& what) { throw std::runtime_error("request: 'guidance' " + what); };
+  if (f.size() < k_guidance_fields)
+    fail("must hold " + std::to_string(k_guidance_fields) + " floats");
+  for (const float v : f)
+    if (!std::isfinite(v)) fail("carries a non-finite field");
+  model::GuidanceConfig g;
+  if (!(f[0] >= float(int(model::CfgMode::linear)) && f[0] <= float(int(model::CfgMode::apg))) ||
+      std::trunc(f[0]) != f[0])
+    fail("carries an unknown CfgMode");
+  g.mode = model::CfgMode(int(f[0]));
+  g.zero_star_init_zero = f[1] != 0.f;
+  g.apg_eta = f[2];
+  g.apg_norm_threshold = f[3];
+  g.apg_momentum = f[4];
+  g.tcfg = f[5] != 0.f;
+  g.cfg_norm_strength = f[6];
+  g.cfg_norm_pre = f[7] != 0.f;
+  g.slg_scale = f[8];
+  g.slg_start = f[9];
+  g.slg_end = f[10];
+  g.slg_rescale = f[11];
+  if (!(g.apg_norm_threshold >= 0.f)) fail("apg_norm_threshold must be >= 0");
+  if (!(g.cfg_norm_strength >= 0.f)) fail("cfg_norm_strength must be >= 0");
+  if (!(g.slg_scale >= 0.f)) fail("slg_scale must be >= 0");
+  if (!(g.slg_start >= 0.f && g.slg_end <= 1.f && g.slg_start <= g.slg_end))
+    fail("slg range must satisfy 0 <= start <= end <= 1");
+  if (!(g.slg_rescale >= 0.f && g.slg_rescale <= 1.f)) fail("slg_rescale must be in [0, 1]");
+  if (slg_block_mask >> model::block_count)
+    fail("guidance_slg_mask sets a block past " + std::to_string(model::block_count - 1));
+  g.slg_block_mask = slg_block_mask;
+  return g;
+}
+
 model::Request read(const std::filesystem::path& file) {
   const Reader in(file);
   Request r;
@@ -210,8 +271,17 @@ model::Request read(const std::filesystem::path& file) {
   if (in.has("keyframe_until") && in.has("segments_no_kf") && in.has("positions_no_kf")) {
     r.keyframe_until = in.scalar<float>("keyframe_until", Dtype::f32);
     r.cond_video_no_kf_rows = in.scalar<std::int32_t>("cond_video_no_kf_rows", Dtype::i32);
+    if (in.has("cond_audio_no_kf_rows"))
+      r.cond_audio_no_kf_rows = in.scalar<std::int32_t>("cond_audio_no_kf_rows", Dtype::i32);
     r.layout_no_kf = layout::regroup(read_segments(in, "segments_no_kf"),
                                      in.take<double>("positions_no_kf", Dtype::f64, {k_any, 3}), tags);
+  }
+  if (in.has("guidance")) {
+    const auto fields = in.take<float>("guidance", Dtype::f32, {std::int64_t(k_guidance_fields)});
+    const auto mask = in.has("guidance_slg_mask")
+                          ? std::uint64_t(in.scalar<std::int64_t>("guidance_slg_mask", Dtype::i64))
+                          : std::uint64_t(0);
+    r.guidance = guidance_from_fields(fields, mask);
   }
   if (in.has("control_latent")) {
     r.control_latent = in.take<float>("control_latent", Dtype::f32, video);
@@ -281,9 +351,14 @@ void write(const model::Request& r, const std::filesystem::path& file) {
   if (r.layout_no_kf.rows > 0) {
     tensors.emplace_back("keyframe_until", scalar_view(Dtype::f32, r.keyframe_until));
     tensors.emplace_back("cond_video_no_kf_rows", scalar_view(Dtype::i32, r.cond_video_no_kf_rows));
+    tensors.emplace_back("cond_audio_no_kf_rows", scalar_view(Dtype::i32, r.cond_audio_no_kf_rows));
     emit_layout(r.layout_no_kf, "_no_kf", false, no_kf_lay);
   }
   if (r.layout_uncond_no_kf.rows > 0) emit_layout(r.layout_uncond_no_kf, "_uncond_no_kf", true, uncond_no_kf_lay);
+  const std::array<float, k_guidance_fields> guidance = guidance_fields(r.guidance);
+  tensors.emplace_back("guidance", view<float>(Dtype::f32, {std::int64_t(guidance.size())}, guidance));
+  const std::int64_t slg_mask = std::int64_t(r.guidance.slg_block_mask);
+  tensors.emplace_back("guidance_slg_mask", scalar_view(Dtype::i64, slg_mask));
   const float schedule[3] = {r.control.strength, r.control.start, r.control.end};
   if (!r.control_latent.empty()) {
     tensors.emplace_back("control_latent", view<float>(Dtype::f32, video, r.control_latent));

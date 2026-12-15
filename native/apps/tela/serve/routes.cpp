@@ -1,5 +1,6 @@
 #include "serve/internal.h"
 
+#include "core/fetch.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
 
@@ -12,6 +13,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -295,23 +297,24 @@ void apply_multipart_options(RenderSpec& spec, std::string_view raw, const engin
   push_pair(trimmed);
 }
 
-void wire_edit_canvas_and_mask(serve_detail::ServerCore& s, RenderSpec& spec, std::string mask_path, ScopedTempFiles& temps,
-                               const engine::Family* family) {
+void wire_mask(serve_detail::ServerCore& s, RenderSpec& spec, std::string mask_path, ScopedTempFiles& temps,
+               const engine::Family* family, std::string_view mask_suffix = {}, bool promote_first_ref = false) {
   if (mask_path.empty()) return;
   const fs::path converted = s.work_dir / ("mask_alpha_" + std::to_string(s.seq.fetch_add(1, std::memory_order_relaxed) + 1) +
                                            "_" + std::to_string(random_seed()) + ".png");
   if (engine::convert_openai_rgba_mask(mask_path, converted)) {
     temps.paths.push_back(converted);
-    mask_path = converted.string();
+    mask_path = parse::utf8_from_path(converted);
   }
   const engine::OptionDef* canvas_def = find_known_role(engine::OptionRole::edit_canvas, family);
   const engine::OptionDef* mask_def = find_known_role(engine::OptionRole::edit_mask, family);
-  if (!canvas_def || !mask_def) throw BadRequest("edit mask unsupported by active model family", "mask");
-  if (!has_option_key(spec.options, canvas_def->key) && !spec.refs.empty()) {
-    spec.options.push_back(std::string(canvas_def->key) + "=" + parse_ref_spec(spec.refs.front()).path.string());
+  if (!mask_def || (promote_first_ref && !canvas_def))
+    throw BadRequest("edit mask unsupported by active model family", "mask");
+  if (promote_first_ref && !has_option_key(spec.options, canvas_def->key) && !spec.refs.empty()) {
+    spec.options.push_back(std::string(canvas_def->key) + "=" + parse::utf8_from_path(parse_ref_spec(spec.refs.front()).path));
     spec.refs.erase(spec.refs.begin());
   }
-  spec.options.push_back(std::string(mask_def->key) + "=" + mask_path);
+  spec.options.push_back(std::string(mask_def->key) + "=" + mask_path + std::string(mask_suffix));
 }
 
 MediaResolver make_resolver(serve_detail::ServerCore& s, ScopedTempFiles& temps, bool force_local = false) {
@@ -380,12 +383,151 @@ void handle_models(const serve_detail::ServerCore& s, httplib::Response& res, st
   send_json(res, 404, openai_error(404, "model not found: " + std::string(id_suffix), "model", "model_not_found"));
 }
 
+void handle_refmods(const serve_detail::ServerCore& s, httplib::Response& res) {
+  struct RefmodEntry {
+    std::string id;
+    std::uint64_t bytes = 0;
+  };
+  std::vector<RefmodEntry> entries;
+  std::set<std::string> seen;
+  for (const parse::ModelRoot& root : active_roots(s)) {
+    if (root.dir.empty()) continue;
+    const fs::path dir = root.dir / "refmods";
+    std::error_code dir_ec;
+    if (!fs::is_directory(dir, dir_ec) || dir_ec) continue;
+    for (const auto& entry : fs::directory_iterator(dir, dir_ec)) {
+      if (dir_ec) break;
+      std::error_code f_ec;
+      if (entry.is_symlink(f_ec) || f_ec) continue;
+      if (!entry.is_regular_file(f_ec) || f_ec) continue;
+      if (ascii_lower(parse::utf8_from_path(entry.path().extension())) != ".safetensors") continue;
+      const std::string id = parse::utf8_from_path(entry.path().stem());
+      if (id.empty() || id.find_first_of("/\\:") != std::string::npos || id == "." || id == "..") continue;
+      if (!seen.insert(id).second) continue;
+      std::error_code sz_ec;
+      const std::uint64_t bytes = entry.file_size(sz_ec);
+      entries.push_back({id, sz_ec ? 0 : bytes});
+    }
+  }
+  std::sort(entries.begin(), entries.end(), [](const RefmodEntry& a, const RefmodEntry& b) { return a.id < b.id; });
+  nlohmann::json data = nlohmann::json::array();
+  for (const RefmodEntry& e : entries) data.push_back({{"id", e.id}, {"object", "refmod"}, {"bytes", e.bytes}});
+  send_json(res, 200, {{"object", "list"}, {"data", std::move(data)}});
+}
+
+bool has_forbidden_modifier_char(std::string_view text) noexcept {
+  for (unsigned char ch : text)
+    if (ch < 0x20 || ch == 0x7F || ch == ':' || ch == '/' || ch == '\\') return true;
+  return false;
+}
+
+std::string resolve_ref_json_item(const nlohmann::json& item, const char* field, const MediaResolver& resolver,
+                                  const char* default_ext) {
+  if (item.is_string()) return resolver.resolve_media(field, item.get<std::string>(), default_ext);
+  if (!item.is_object()) throw BadRequest("'" + std::string(field) + "' entries must be strings or objects", field);
+  if (!item.contains("data") || !item["data"].is_string())
+    throw BadRequest("'" + std::string(field) + "' object requires string 'data'", field);
+  std::string out = resolver.resolve_media(field, item["data"].get<std::string>(), default_ext);
+  if (item.contains("size") && !item["size"].is_null()) {
+    if (!item["size"].is_string()) throw BadRequest("'size' in ref object must be a string", field);
+    const std::string sz = std::string(parse::trim(item["size"].get<std::string>()));
+    if (!sz.empty()) {
+      if (has_forbidden_modifier_char(sz)) throw BadRequest("invalid 'size' modifier in ref object", field);
+      const std::string low = ascii_lower(sz);
+      if (low != "match" && low != "max" && !parse_size(sz))
+        throw BadRequest("invalid 'size' modifier '" + sz + "' in ref object", field);
+      out += ":" + sz;
+    }
+  }
+  if (item.contains("window") && !item["window"].is_null()) {
+    if (!item["window"].is_string()) throw BadRequest("'window' in ref object must be a string", field);
+    std::string w = std::string(parse::trim(item["window"].get<std::string>()));
+    if (!w.empty()) {
+      if (has_forbidden_modifier_char(w)) throw BadRequest("invalid 'window' modifier in ref object", field);
+      if (w.front() == 'w' || w.front() == 'W') w.erase(0, 1);
+      for (std::size_t pos = 0; (pos = w.find("..", pos)) != std::string::npos;) w.replace(pos, 2, "-");
+      if (w.empty() || w.find_first_not_of("0123456789,-") != std::string::npos)
+        throw BadRequest("invalid 'window' modifier in ref object", field);
+      out += ":w" + w;
+    }
+  }
+  if (item.contains("prompt_only") && !item["prompt_only"].is_null()) {
+    if (!item["prompt_only"].is_boolean()) throw BadRequest("'prompt_only' in ref object must be boolean", field);
+    if (item["prompt_only"].get<bool>()) out += ":prompt";
+  }
+  return out;
+}
+
+void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, const MediaResolver& resolver,
+                                         std::string& mask_path_out, std::string& mask_suffix_out) {
+  const std::pair<const char*, const char*> ref_fields[] = {
+      {"refs", ".png"}, {"images", ".png"}, {"videos", ".mp4"}, {"audios", ".wav"}};
+  for (const auto& [field, ext] : ref_fields) {
+    if (!j.contains(field) || j[field].is_null()) continue;
+    const auto& v = j[field];
+    if (v.is_array()) {
+      for (const auto& item : v) spec.refs.push_back(resolve_ref_json_item(item, field, resolver, ext));
+    } else if (v.is_string() || v.is_object()) {
+      spec.refs.push_back(resolve_ref_json_item(v, field, resolver, ext));
+    } else {
+      throw BadRequest("'" + std::string(field) + "' must be a string, object, or array", field);
+    }
+    j.erase(field);
+  }
+  if (j.contains("mask") && !j["mask"].is_null()) {
+    if (!j["mask"].is_string()) throw BadRequest("'mask' must be a string", "mask");
+    mask_path_out = resolver.resolve_media("mask", j["mask"].get<std::string>(), ".png");
+    j.erase("mask");
+  }
+  bool mask_invert = false;
+  std::int64_t mask_grow = 0, mask_feather = 0;
+  constexpr std::int64_t k_max_mask_px = 256;
+  const auto parse_mask_px = [&](const char* key) -> std::int64_t {
+    if (!j.contains(key) || j[key].is_null()) return 0;
+    const auto& v = j[key];
+    if (!v.is_number_integer() || v.is_boolean())
+      throw BadRequest("'" + std::string(key) + "' must be an integer in [0, 256]", key);
+    if (v.is_number_unsigned() && v.get<std::uint64_t>() > std::uint64_t(k_max_mask_px))
+      throw BadRequest("'" + std::string(key) + "' must be in [0, 256]", key);
+    const std::int64_t px = v.get<std::int64_t>();
+    if (px < 0 || px > k_max_mask_px)
+      throw BadRequest("'" + std::string(key) + "' must be in [0, 256]", key);
+    j.erase(key);
+    return px;
+  };
+  if (j.contains("mask_invert") && !j["mask_invert"].is_null()) {
+    if (!j["mask_invert"].is_boolean()) throw BadRequest("'mask_invert' must be boolean", "mask_invert");
+    mask_invert = j["mask_invert"].get<bool>();
+    j.erase("mask_invert");
+  }
+  mask_grow = parse_mask_px("mask_grow");
+  mask_feather = parse_mask_px("mask_feather");
+  std::string mask_suffix;
+  if (mask_invert) mask_suffix += ":invert";
+  if (mask_grow > 0) mask_suffix += ":grow=" + std::to_string(mask_grow);
+  if (mask_feather > 0) mask_suffix += ":feather=" + std::to_string(mask_feather);
+
+  const bool has_inpaint_mask = j.contains("inpaint_mask") && !j["inpaint_mask"].is_null();
+  const bool has_existing_mask = !mask_path_out.empty();
+  if (has_inpaint_mask && has_existing_mask)
+    throw BadRequest("cannot pass both 'mask' and 'inpaint_mask'", "inpaint_mask");
+  if (!mask_suffix.empty() && !has_inpaint_mask && !has_existing_mask)
+    throw BadRequest("mask_invert/mask_grow/mask_feather require 'mask' or 'inpaint_mask'", "inpaint_mask");
+
+  if (has_inpaint_mask) {
+    if (!j["inpaint_mask"].is_string()) throw BadRequest("'inpaint_mask' must be a string", "inpaint_mask");
+    mask_path_out = resolver.resolve_media("inpaint_mask", j["inpaint_mask"].get<std::string>(), ".png");
+    j.erase("inpaint_mask");
+  }
+  if (!mask_suffix.empty()) mask_suffix_out = std::move(mask_suffix);
+}
+
 void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, bool is_edit) {
   check_serving_ready(s);
   ScopedTempFiles temps;
   const MediaResolver resolver = make_resolver(s, temps);
   RenderSpec spec;
-  std::string response_format = "b64_json", output_format = "png", mask_path;
+  std::string response_format = "b64_json", output_format = "png", mask_path, mask_suffix;
   const engine::Family* family = nullptr;
   std::optional<engine::ModelSpec> mspec;
 
@@ -456,26 +598,22 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       for (const char* field : {"image", "images"}) {
         if (!j.contains(field) || j[field].is_null()) continue;
         const auto& v = j[field];
-        if (v.is_string()) spec.refs.push_back(resolver.resolve_media(field, v.get<std::string>(), ".png"));
+        if (v.is_string() || v.is_object()) spec.refs.push_back(resolve_ref_json_item(v, field, resolver, ".png"));
         else if (v.is_array()) {
-          for (const auto& item : v) {
-            if (!item.is_string()) throw BadRequest("'" + std::string(field) + "' entries must be strings", field);
-            spec.refs.push_back(resolver.resolve_media(field, item.get<std::string>(), ".png"));
-          }
-        } else throw BadRequest("'" + std::string(field) + "' must be a string or array", field);
+          for (const auto& item : v) spec.refs.push_back(resolve_ref_json_item(item, field, resolver, ".png"));
+        } else throw BadRequest("'" + std::string(field) + "' must be a string, object, or array", field);
         j.erase(field);
       }
-      if (j.contains("mask") && !j["mask"].is_null()) {
-        if (!j["mask"].is_string()) throw BadRequest("'mask' must be a string", "mask");
-        mask_path = resolver.resolve_media("mask", j["mask"].get<std::string>(), ".png");
-        j.erase("mask");
-      }
     }
+    extract_typed_refs_and_inpaint_mask(j, spec, resolver, mask_path, mask_suffix);
     extract_json_geometry(j, size_val, width_val, height_val);
     parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, false);
     (void)validate_http_upscaler_and_prompt(s, spec, mspec, family, !spec.prompt.empty(), false, true);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
-    if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
+    const engine::OptionDef* edit_canvas_def = find_known_role(engine::OptionRole::edit_canvas, family);
+    const bool has_edit_canvas = edit_canvas_def && has_option_key(spec.options, edit_canvas_def->key);
+    if (is_edit && spec.refs.empty() && !has_edit_canvas)
+      throw BadRequest("missing required 'image' input", "image");
   }
 
   if (response_format != "b64_json" && response_format != "url")
@@ -484,7 +622,9 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   if (output_format != "png" && output_format != "jpeg" && output_format != "webp")
     throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
 
-  if (is_edit) wire_edit_canvas_and_mask(s, spec, mask_path, temps, family);
+  if (!dub_source_video(spec.options).empty())
+    throw BadRequest("--dub requires a video endpoint", "dub");
+  wire_mask(s, spec, mask_path, temps, family, mask_suffix, is_edit);
   spec.frames = 1;
   validate_spec_geometry(spec);
   if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs()) {
@@ -526,6 +666,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
+  std::string video_mask_path, video_mask_suffix;
   bool standalone_up_vid = false;
   if (req.is_multipart_form_data()) {
     if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
@@ -562,10 +703,12 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       rec->spec.refs.push_back(resolver.resolve_media("input_reference", j["input_reference"].get<std::string>(), ".png"));
       j.erase("input_reference");
     }
+    extract_typed_refs_and_inpaint_mask(j, rec->spec, resolver, video_mask_path, video_mask_suffix);
     extract_json_geometry(j, size_val, width_val, height_val);
     parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, false);
     standalone_up_vid = validate_http_upscaler_and_prompt(s, rec->spec, mspec, family, !rec->spec.prompt.empty(), true, true);
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
+    wire_mask(s, rec->spec, video_mask_path, rec->temp_inputs, family, video_mask_suffix, false);
   }
 
   const std::string def_model = s.current_default_model();
@@ -625,9 +768,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     return;
   }
   check_serving_ready(s);
-  static constexpr std::string_view k_msg = "POST /render is deprecated; use /v1/videos or /v1/images/generations";
-  if (s.backend.warn_sink) s.backend.warn_sink(k_msg);
-  else { std::fprintf(stderr, "%.*s\n", int(k_msg.size()), k_msg.data()); std::fflush(stderr); }
+  warn("serve", "POST /render is deprecated; use /v1/videos or /v1/images/generations");
   res.set_header("Deprecation", "true");
   try {
     RenderSpec spec;
@@ -651,7 +792,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
 
 std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s, std::string_view p) {
   if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/metrics" || p == "/v1/models" ||
-      p.starts_with("/v1/models/") || (p.starts_with("/v1/images/") && p.ends_with("/content")) ||
+      p == "/v1/refmods" || p.starts_with("/v1/models/") || (p.starts_with("/v1/images/") && p.ends_with("/content")) ||
       (p.starts_with("/v1/videos/") && (p.ends_with("/content") || p.ends_with("/events"))))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
@@ -663,6 +804,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
 
 template <class Fn>
 void dispatch_guarded(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, Fn&& fn) {
+  const fetch::ScopedOffline no_fetch;
   const auto t0 = Clock::now();
   s.requests_total.fetch_add(1, std::memory_order_relaxed);
   apply_cors(s, res);
@@ -677,9 +819,10 @@ void dispatch_guarded(serve_detail::ServerCore& s, const httplib::Request& req, 
   if (s.backend.log_format == "json") {
     const std::string line = nlohmann::json{{"ts", unix_now()}, {"req_id", req_id}, {"method", req.method},
                                             {"path", req.path}, {"status", res.status},
-                                            {"wall_ms", std::round(since_ms(t0) * 100.0) / 100.0}}.dump() + "\n";
-    std::fwrite(line.data(), 1, line.size(), stderr);
-    std::fflush(stderr);
+                                            {"wall_ms", std::round(since_ms(t0) * 100.0) / 100.0}}
+                                 .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+                             "\n";
+    write_stderr_locked(line);
   }
 }
 
@@ -713,6 +856,7 @@ void serve_detail::ServerCore::register_routes() {
       if (p == "/metrics") { handle_metrics(*this, res); return; }
       if (p == "/v1/models") { handle_models(*this, res, {}); return; }
       if (p.starts_with("/v1/models/")) { handle_models(*this, res, std::string_view(p).substr(11)); return; }
+      if (p == "/v1/refmods") { handle_refmods(*this, res); return; }
       if (p.size() > 19 && p.starts_with("/v1/images/") && p.ends_with("/content")) {
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
         const auto art = find_image_artifact(id);

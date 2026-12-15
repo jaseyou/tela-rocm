@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -154,11 +155,7 @@ int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
 bool is_dense_step(const Settings& settings, const Position& at) {
   if (settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows)
     return true;
-  if (!spark_rows_in_range(*at.layout)) {
-    if (at.block == 0 && at.step == warmup_steps(settings, at.steps)) log_spark_fallback(*at.layout);
-    return true;
-  }
-  return false;
+  return !spark_rows_in_range(*at.layout);
 }
 
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads) {
@@ -197,7 +194,7 @@ void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout,
   if (!ref_cache_active(settings, layout) || !resources.cache || resources.cache->host_bytes() == 0) return;
   const int reusable = layout.rows - reusable_begin(layout);
   const int ref_pct = int(std::lround(100.0 * double(reusable) / std::max(1, layout.rows)));
-  perf::state().set_ref_cache({.active = true, .steps = ref_cache_steps_label(settings, steps), .ref_pct = ref_pct});
+  perf::state().set_field("ref_cache", std::format("ON(steps={},ref={}%)", ref_cache_steps_label(settings, steps), ref_pct));
 }
 
 int reuse_max_blocks(const Settings& settings, int blocks) {
@@ -324,6 +321,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
       used += spark::state_bytes(layout, dims.heads);
     } else {
       log_spark_fallback(layout);
+      perf::state().note("spark_fallback", "dense");
     }
   }
   const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);

@@ -893,19 +893,22 @@ PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_lay
   return out;
 }
 
-void try_pin_table(LayerTable& store, bool allow_pin) {
+void try_pin_table(Host& host, bool allow_pin) {
+  LayerTable& store = host.store;
   if (store.spilled() || !allow_pin) return;
   if (should_pin_host(0, store.total_bytes())) {
     if (!store.pin(0, "text_weights_unpinned")) {
+      host.unpinned_reason = "pinned_alloc_failed_pageable";
       log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
     }
   } else {
-    perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
+    host.unpinned_reason = "host_ram_budget_pageable";
     log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
   }
   if (!store.is_pinned()) {
-    log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
-                                    double(store.total_bytes()) / 1e9, double(store.slot_bytes()) / 1048576.0));
+    log("text_weights", std::format("host=pageable gib={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
+                                    double(store.total_bytes()) / double(std::size_t(1) << 30),
+                                    double(store.slot_bytes()) / 1048576.0));
   }
 }
 
@@ -928,17 +931,14 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
   if (!allow_pin) return out;
   const std::size_t pin_headroom = os::host_pin_headroom_bytes();
   if (should_pin_host(vram::sat_add(out.total, peer_host_need_bytes), out.total)) {
-    try {
-      out.host.region = try_pin(out.total, pin_headroom);
-      if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
-    } catch (const std::exception& ex) {
-      perf::state().note("text_weights_unpinned", "pinned_alloc_failed_mmap");
-      log("[tela:perf]",
-          std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream err={}",
-                      ex.what()));
+    out.host.region = try_pin(out.total, pin_headroom);
+    if (out.host.region && !out.host.region->is_pinned()) {
+      out.host.region.reset();
+      out.host.unpinned_reason = "pinned_alloc_failed_mmap";
+      log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream");
     }
   } else {
-    perf::state().note("text_weights_unpinned", "host_ram_budget_mmap");
+    out.host.unpinned_reason = "host_ram_budget_mmap";
     log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=mmap_stream");
   }
 
@@ -963,19 +963,28 @@ std::vector<HostCopy> to_host_copies(const Safetensors& ckpt, const std::vector<
 void write_embed_i8(const Safetensors& src, const Config& cfg, const detail::EmbedMeta& embed_meta,
                     SafetensorsStreamWriter& writer, bool release_pages) {
   const TensorView& ev = src.at(std::string(cfg.lm_root()) + "embed_tokens.weight");
-  if (embed_meta.dtype == Dtype::i8) {
+  if (embed_meta.dtype == Dtype::i8 && !embed_meta.convrot_256) {
     writer.write_host(ev.data, ev.bytes);
     writer.write_host(embed_meta.scales.data(), embed_meta.scales.size() * sizeof(float));
   } else {
     constexpr std::size_t k_embed_chunk = 4096;
     const auto* src_bf16 = reinterpret_cast<const __nv_bfloat16*>(ev.data);
+    const auto* src_i8 = reinterpret_cast<const std::int8_t*>(ev.data);
     std::vector<float> scales(embed_meta.vocab_rows);
     std::vector<std::int8_t> chunk(std::min(k_embed_chunk, embed_meta.vocab_rows) * std::size_t(cfg.hidden));
     for (std::size_t row0 = 0; row0 < embed_meta.vocab_rows; row0 += k_embed_chunk) {
       const std::size_t count = std::min(k_embed_chunk, embed_meta.vocab_rows - row0);
       run_parallel(k_pack_threads, count, [&](std::size_t i) {
-        scales[row0 + i] = detail::quant_embed_int8(src_bf16 + (row0 + i) * std::size_t(cfg.hidden),
-                                                    chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
+        const std::size_t row = row0 + i;
+        if (embed_meta.dtype == Dtype::i8) {
+          std::vector<__nv_bfloat16> unrot(static_cast<std::size_t>(cfg.hidden));
+          detail::dequant_embed_int8(src_i8 + row * std::size_t(cfg.hidden), embed_meta.scales[row], unrot.data(),
+                                     cfg.hidden, true);
+          scales[row] = detail::quant_embed_int8(unrot.data(), chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
+        } else {
+          scales[row] = detail::quant_embed_int8(src_bf16 + row * std::size_t(cfg.hidden),
+                                                 chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
+        }
       });
       writer.write_host(chunk.data(), count * std::size_t(cfg.hidden));
     }
@@ -1209,7 +1218,7 @@ bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_
     release_checkpoint_pages(checkpoint);
     if (!host.store.spilled()) PackedLayerCache::save_ram(spec, host.store.ram()->data(), lay.total);
   }
-  try_pin_table(host.store, allow_pin);
+  try_pin_table(host, allow_pin);
   host.pieces = host.store.pieces();
   return hit;
 }
@@ -1354,9 +1363,10 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
   const char* host_kind = !host.store ? "mmap"
                                       : (host.store.spilled() ? "spill" : (host.is_pinned() ? "pinned" : "pageable"));
   log("text_nvfp4",
-      std::format("layout=comfy_awq mode={} host={} gb={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f} cache={}",
-                  hit ? "cache_hit" : "packed", host_kind, double(lay.total) / 1e9, double(lay.slot) / 1048576.0,
-                  has_pre_scale ? "yes" : "no", sec, spec.path.empty() ? "off" : spec.path.filename().string()));
+      std::format("layout=comfy_awq mode={} host={} gib={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f} cache={}",
+                  hit ? "cache_hit" : "packed", host_kind, double(lay.total) / double(std::size_t(1) << 30),
+                  double(lay.slot) / 1048576.0, has_pre_scale ? "yes" : "no", sec,
+                  spec.path.empty() ? "off" : spec.path.filename().string()));
   return host;
 }
 
@@ -1637,12 +1647,22 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
     const std::string cq_key = base + ".comfy_quant";
     if (checkpoint.has(cq_key)) {
       const TensorView& cq = checkpoint.at(cq_key);
+      if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > 4096) {
+        throw std::runtime_error("text_encoder: " + cq_key + " must be 1D U8 with 1..4096 bytes");
+      }
       const auto* p = reinterpret_cast<const char*>(cq.data);
       const auto cq_json = nlohmann::json::parse(p, p + cq.bytes, nullptr, false);
-      if (cq_json.is_object() && cq_json.value("convrot", false)) {
-        throw std::runtime_error(
-            "text_encoder: embed_tokens uses unsupported ComfyUI convrot-256 int8 rotation; "
-            "use official BF16 or a canonical tela W4A8/NVFP4 checkpoint (see issue #99)");
+      if (cq_json.is_discarded() || !cq_json.is_object()) {
+        throw std::runtime_error("text_encoder: " + cq_key + " is not a valid JSON object");
+      }
+      if (cq_json.contains("convrot")) {
+        if (!cq_json["convrot"].is_boolean()) {
+          throw std::runtime_error("text_encoder: " + cq_key + " 'convrot' must be boolean");
+        }
+        if (cq_json["convrot"].get<bool>()) {
+          quant::verify_convrot_256(checkpoint, base, out.hidden);
+          out.convrot_256 = true;
+        }
       }
     }
     const TensorView& sv = checkpoint.at(base + ".weight_scale");
@@ -1684,8 +1704,18 @@ float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
   return scale;
 }
 
-void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols) {
-  for (int c = 0; c < cols; ++c) dst[c] = f32_to_bf16(static_cast<float>(src[c]) * scale);
+void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols, bool convrot_256) {
+  if (!convrot_256) {
+    for (int c = 0; c < cols; ++c) dst[c] = f32_to_bf16(static_cast<float>(src[c]) * scale);
+    return;
+  }
+  TELA_CHECK(cols >= 0 && (cols % 256) == 0, "dequant_embed_int8: convrot_256 requires cols divisible by 256");
+  alignas(64) float group_buf[256];
+  for (int base = 0; base < cols; base += 256) {
+    for (int i = 0; i < 256; ++i) group_buf[i] = static_cast<float>(src[base + i]) * scale;
+    quant::convrot_256_inplace(group_buf, 256);
+    for (int i = 0; i < 256; ++i) dst[base + i] = f32_to_bf16(group_buf[i]);
+  }
 }
 
 bool is_comfy_nvfp4_checkpoint(const Safetensors& checkpoint) {
@@ -1842,7 +1872,8 @@ Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bo
       [&](Placer& p, int slot, const std::string& pref, bool) { walk_dense_layer<Dtype::i8>(p, slot, pref, cfg); },
       [] {}, false, peer_host_need_bytes);
   if (!alloc.host.is_pinned()) {
-    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}", double(alloc.total) / 1e9,
+    log("text_weights", std::format("host=mmap gib={:.2f} slot_mb={:.1f} pieces={}",
+                                    double(alloc.total) / double(std::size_t(1) << 30),
                                     double(alloc.host.pieces.slot_bytes) / 1048576.0,
                                     alloc.host.pieces.copies.size()));
   }
@@ -1858,8 +1889,9 @@ Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_visio
       [&](Placer& p, int slot, const std::string& pref, bool) { walk_dense_layer<Dtype::bf16>(p, slot, pref, cfg); },
       [] {}, false, peer_host_need_bytes);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_bf16", std::format("host={} gb={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
-                               alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
+  log("text_bf16", std::format("host={} gib={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
+                               alloc.host.is_pinned() ? "pinned" : "mmap",
+                               double(alloc.total) / double(std::size_t(1) << 30),
                                double(alloc.host.pieces.slot_bytes) / 1048576.0, alloc.host.pieces.copies.size(), sec));
   return std::move(alloc.host);
 }
@@ -1892,8 +1924,8 @@ Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& c
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const char* host_kind = !host.store ? "mmap"
                                       : (host.store.spilled() ? "spill" : (host.is_pinned() ? "pinned" : "pageable"));
-  log("text_w4", std::format("mode={} fmt=w4g32 host={} gb={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
-                             hit ? "cache_hit" : "packed", host_kind, double(lay.total) / 1e9,
+  log("text_w4", std::format("mode={} fmt=w4g32 host={} gib={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
+                             hit ? "cache_hit" : "packed", host_kind, double(lay.total) / double(std::size_t(1) << 30),
                              double(lay.slot) / 1048576.0, sec, spec.path.empty() ? "off" : spec.path.filename().string()));
   return host;
 }
@@ -1918,9 +1950,9 @@ Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_visio
   alloc.host.w4a8_has_smooth = info.has_smooth;
   alloc.host.w4a8_weights_prepared = alloc.host.is_pinned();
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_w4a8", std::format("host={} g={} r={} smooth={} gb={:.2f} slot_mb={:.1f} load_s={:.2f}",
+  log("text_w4a8", std::format("host={} g={} r={} smooth={} gib={:.2f} slot_mb={:.1f} load_s={:.2f}",
                                alloc.host.is_pinned() ? "pinned" : "mmap", info.group_size, info.rank,
-                               info.has_smooth ? "on" : "off", double(alloc.total) / 1e9,
+                               info.has_smooth ? "on" : "off", double(alloc.total) / double(std::size_t(1) << 30),
                                double(alloc.host.pieces.slot_bytes) / 1048576.0, sec));
   return std::move(alloc.host);
 }
@@ -2109,8 +2141,8 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
   writer.finish();
   release_checkpoint_pages(file);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_w4a8", std::format("exported ({:.2f} GB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})",
-                               double(fs::file_size(out_path)) / 1e9, opts.group_size, opts.rank,
+  log("text_w4a8", std::format("exported ({:.2f} GiB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})",
+                               double(fs::file_size(out_path)) / double(std::size_t(1) << 30), opts.group_size, opts.rank,
                                has_smooth ? "on" : "off", use_hess ? "on" : "off", sec, out_path.string()));
 }
 
@@ -2140,8 +2172,9 @@ Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecisio
   alloc.host.nvfp4_hadamard = hadamard;
   alloc.host.nvfp4_scales_packed = alloc.host.is_pinned();
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_nvfp4", std::format("host={} gb={:.2f} slot_mb={:.1f} hadamard={} pieces={} load_s={:.2f}",
-                                alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
+  log("text_nvfp4", std::format("host={} gib={:.2f} slot_mb={:.1f} hadamard={} pieces={} load_s={:.2f}",
+                                alloc.host.is_pinned() ? "pinned" : "mmap",
+                                double(alloc.total) / double(std::size_t(1) << 30),
                                 double(alloc.host.pieces.slot_bytes) / 1048576.0,
                                 hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
                                 alloc.host.pieces.copies.size(), sec));
@@ -2227,8 +2260,8 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
   writer.finish();
   release_checkpoint_pages(src);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_nvfp4", std::format("exported self-contained ({:.2f} GB · hadamard={} · search={} · {:.2f} s · {})",
-                                double(fs::file_size(out_path)) / 1e9,
+  log("text_nvfp4", std::format("exported self-contained ({:.2f} GiB · hadamard={} · search={} · {:.2f} s · {})",
+                                double(fs::file_size(out_path)) / double(std::size_t(1) << 30),
                                 hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
                                 search_4over6 ? "4over6" : "absmax", sec, out_path.string()));
 }

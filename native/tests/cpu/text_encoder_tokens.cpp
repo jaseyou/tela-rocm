@@ -207,15 +207,20 @@ void check_config_load_and_mrope() {
       };
       write_safetensors(dst, ts);
     };
+    const fs::path bad_convrot_emb = tmp.dir / "bad_convrot_embed.safetensors";
+    write_i8_embed(bad_convrot_emb, R"({"format":"int8","convrot":true})");
+    const std::string cr_err = check::error_of([&] { (void)detail::read_embed_meta(Safetensors(bad_convrot_emb)); });
+    check::require(!cr_err.empty(), "invalid convrot embed_tokens metadata must fail fast");
     const fs::path convrot_emb = tmp.dir / "convrot_embed.safetensors";
-    write_i8_embed(convrot_emb, R"({"format":"int8","convrot":true})");
-    const std::string cr_err = check::error_of([&] { (void)detail::read_embed_meta(Safetensors(convrot_emb)); });
-    check::require(cr_err.find("convrot-256") != std::string::npos && cr_err.find("issue #99") != std::string::npos,
-                   "convrot embed_tokens must fail fast with issue #99 hint, got: " + cr_err);
+    write_i8_embed(convrot_emb, R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})");
+    const detail::EmbedMeta cr_meta = detail::read_embed_meta(Safetensors(convrot_emb));
+    check::require(cr_meta.dtype == Dtype::i8 && cr_meta.convrot_256,
+                   "valid convrot-256 int8 embed_tokens must load with convrot_256=true");
     const fs::path plain_emb = tmp.dir / "plain_i8_embed.safetensors";
     write_i8_embed(plain_emb, R"({"format":"int8","convrot":false})");
-    check::require(detail::read_embed_meta(Safetensors(plain_emb)).dtype == Dtype::i8,
-                   "non-convrot int8 embed_tokens must load");
+    const detail::EmbedMeta pl_meta = detail::read_embed_meta(Safetensors(plain_emb));
+    check::require(pl_meta.dtype == Dtype::i8 && !pl_meta.convrot_256,
+                   "non-convrot int8 embed_tokens must load with convrot_256=false");
   }
 
   {

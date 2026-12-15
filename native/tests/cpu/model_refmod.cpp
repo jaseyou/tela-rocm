@@ -321,6 +321,10 @@ void test_resolve_options_and_pack(const fs::path& dir) {
 
   const auto sp = refmod::parse_spec("r25_hero:0.6:3");
   require(sp.path == "r25_hero" && std::abs(sp.strength - 0.6f) < 1e-6f && sp.copies == 3, "parse_spec");
+  const auto sp_url = refmod::parse_spec("https://civitai.com/models/2890588/:0.7:2");
+  require(tela::parse::utf8_from_path(sp_url.path) == "https://civitai.com/models/2890588/" &&
+              std::abs(sp_url.strength - 0.7f) < 1e-6f && sp_url.copies == 2,
+          "parse_spec trailing-slash URL");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:1.5"); }).empty(), "strength > 1 rejected");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:0.5:11"); }).empty(), "copies > 10 rejected");
 

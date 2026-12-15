@@ -210,11 +210,8 @@ __device__ __forceinline__ void store_row_64(std::uint8_t* dst, std::uint16_t q4
   }
 }
 
-__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
-                                                  std::uint32_t v_base, std::uint32_t v_off0,
-                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
-                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
-                                                  float (&o)[16][4]) {
+__device__ __forceinline__ std::uint32_t pack_sfa_p(std::uint8_t sf0_lo, std::uint8_t sf0_hi, std::uint8_t sf1_lo,
+                                                    std::uint8_t sf1_hi, int lane) {
   const int t4 = lane & 3;
   const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
   const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
@@ -224,7 +221,15 @@ __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], s
   const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
   const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
   const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
-  const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
+                                                  std::uint32_t v_base, std::uint32_t v_off0,
+                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
+                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
+                                                  float (&o)[16][4]) {
+  const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
 
   const int sfb_l = sf_b_row(lane);
 #pragma unroll

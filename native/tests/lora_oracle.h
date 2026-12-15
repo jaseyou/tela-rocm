@@ -2,6 +2,7 @@
 
 #include "core/cast.cuh"
 #include "core/safetensors.h"
+#include "synth_safetensors.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -103,45 +104,7 @@ inline std::vector<double> e4m3_to_f64(std::span<const std::uint8_t> src) {
   return out;
 }
 
-struct StBuilder {
-  std::deque<std::vector<std::byte>> storage;
-  std::vector<std::pair<std::string, tela::TensorView>> tensors;
-  std::vector<std::pair<std::string, std::string>> metadata;
-
-  template <class T>
-  void add_raw(const std::string& name, tela::Dtype dt, std::vector<std::int64_t> shape, std::span<const T> vals) {
-    auto& buf = storage.emplace_back(vals.size() * sizeof(T));
-    if (!buf.empty()) std::memcpy(buf.data(), vals.data(), buf.size());
-    tensors.push_back({name, {dt, std::move(shape), buf.data(), buf.size()}});
-  }
-
-  void add_bf16(const std::string& name, std::vector<std::int64_t> shape, std::span<const float> vals) {
-    const auto b = to_bf16(vals);
-    add_raw<__nv_bfloat16>(name, tela::Dtype::bf16, std::move(shape), b);
-  }
-  void add_bf16_raw(const std::string& name, std::vector<std::int64_t> shape, std::span<const __nv_bfloat16> vals) {
-    add_raw<__nv_bfloat16>(name, tela::Dtype::bf16, std::move(shape), vals);
-  }
-  void add_f16(const std::string& name, std::vector<std::int64_t> shape, std::span<const float> vals) {
-    const auto h = to_f16(vals);
-    add_raw<__half>(name, tela::Dtype::f16, std::move(shape), h);
-  }
-  void add_f32(const std::string& name, std::vector<std::int64_t> shape, std::span<const float> vals) {
-    add_raw<float>(name, tela::Dtype::f32, std::move(shape), vals);
-  }
-  void add_f8(const std::string& name, std::vector<std::int64_t> shape, std::span<const std::uint8_t> vals) {
-    add_raw<std::uint8_t>(name, tela::Dtype::f8_e4m3, std::move(shape), vals);
-  }
-  template <class T>
-  void add_scalar(const std::string& name, tela::Dtype dt, T value, bool as_1d = false) {
-    std::vector<std::int64_t> sh;
-    if (as_1d) sh.push_back(1);
-    add_raw<T>(name, dt, std::move(sh), std::span<const T>(&value, 1));
-  }
-  void add_meta(std::string k, std::string v) { metadata.emplace_back(std::move(k), std::move(v)); }
-
-  void write(const std::filesystem::path& path) const { tela::write_safetensors(path, tensors, metadata); }
-};
+using test_synth::StBuilder;
 
 inline std::vector<double> matmul(std::span<const double> a, int m, int k, std::span<const double> b, int n) {
   std::vector<double> out(std::size_t(m) * std::size_t(n), 0.0);

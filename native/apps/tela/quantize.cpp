@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "core/fetch.h"
 #include "tela/engine.h"
 #include "preview.h"
 
@@ -25,6 +26,7 @@ QuantizeCli parse_args(const std::vector<std::string>& args) {
       q.options.push_back("checkpoint=" + q.input.string());
     } else if (key == "output") q.output = cur.need(key, eq);
     else if (key == "format") q.options.push_back("format=" + cur.need(key, eq));
+    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else push_engine_opt(q.options, key, cur.opt(eq));
   }
   if (q.input.empty()) usage("quantize: --in <checkpoint> is missing");

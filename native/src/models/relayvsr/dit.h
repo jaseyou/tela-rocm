@@ -136,7 +136,7 @@ class RelayDit {
   void load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& arch, linear::Format target_format,
             std::size_t vram_budget_bytes, const std::filesystem::path& spill_dir, cudaStream_t stream);
   void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream);
-  void free_vram(cudaStream_t stream);
+  bool free_vram(cudaStream_t stream);
   void release_vram() noexcept;
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -198,6 +198,8 @@ class RelayDit {
   float* head_scale_dev_ = nullptr;
   norm::Range* range_dev_ = nullptr;
   bool context_ready_ = false;
+  bool host_pin_degraded_ = false;
+  bool single_ring_slot_ = false;
 
   int rope_k_ = 0, rope_hp_ = 0, rope_wp_ = 0;
   Arena rope_arena_;

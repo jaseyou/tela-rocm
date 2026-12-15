@@ -252,21 +252,13 @@ fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot>
 
 fs::path resolve_vae_path(const engine::Options& base, const Options& opts, bool emit_log) {
   const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
-  if (!opts.vae.empty()) {
-    if (!parse::is_bare_filename(opts.vae)) return opts.vae;
-    return parse::resolve_model(opts.vae, "vae", roots, "seedvr2 vae", true, emit_log);
-  }
-
-  const std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
-  static constexpr std::string_view k_folders[] = {"vae", "."};
   static constexpr std::string_view k_pref[] = {
       "seedvr2_ema_vae_fp16.safetensors",
       "ema_vae_fp16.safetensors",
       "seedvr2_ema_vae_bf16.safetensors",
   };
-  const fs::path found = quant::find_matching_safetensors(search, k_folders, k_pref, "seedvr2", "vae");
-  if (!found.empty()) return found;
-  return quant::find_matching_safetensors(search, k_folders, k_pref, "ema_vae", "");
+  return quant::resolve_vae_asset(opts.vae, base.checkpoint, roots, "seedvr2 vae", k_pref, "seedvr2", "vae", "ema_vae",
+                                  emit_log);
 }
 
 void validate(const engine::Options& base) {

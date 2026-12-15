@@ -213,6 +213,7 @@ void clear_branches(Model& model, bool release_va) noexcept {
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
   gpu::DeviceGuard dev_guard(model.heap.device());
   Weights& w = model.weights;
+  if (w.adaln_unpruned) reject_adaln_loras(stack, {});
   const H3Linears h3_lin = linears_for(w);
 
   StepHead next_head = w.head;

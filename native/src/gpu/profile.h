@@ -16,6 +16,7 @@ struct Facts {
   int cc = 0;
   int sms = 0;
   std::size_t l2 = 0;
+  std::size_t persisting_l2_max = 0;
   std::size_t smem_per_sm = 0;
   std::size_t smem = 0;
   std::size_t vram = 0;
@@ -27,6 +28,7 @@ struct Facts {
 enum class Support : std::uint8_t {
   tested,
   untested,
+  unsupported,
 };
 
 enum class Residency : std::uint8_t {

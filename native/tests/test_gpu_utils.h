@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -123,6 +124,8 @@ struct DeviceBuf {
     else CUDA_CHECK(cudaMemsetAsync(ptr, value, bytes(), stream));
   }
   void zero(cudaStream_t stream = 0) { fill_byte(0, stream); }
+  void poison(std::uint8_t byte = 0xFF, cudaStream_t stream = 0) { fill_byte(static_cast<int>(byte), stream); }
+  void poison_nan(cudaStream_t stream = 0) { poison(0xFF, stream); }
   void upload(const T* src, std::size_t n, cudaStream_t stream = 0) { upload_vec(ptr, src, n, stream); }
   void upload(const std::vector<T>& host, cudaStream_t stream = 0) { upload_vec(ptr, host, stream); }
   std::vector<T> download(std::size_t n, cudaStream_t stream = 0) const { return download_vec<T>(ptr, n, stream); }
@@ -241,22 +244,60 @@ using check::scalar_f64;
 
 template <class Got, class Ref>
 inline Parity compare_parity(const Got* got, const Ref* ref, std::size_t n, bool check_finite = false) {
-  double err2 = 0.0, got2 = 0.0, ref2 = 0.0, dot = 0.0, max_abs = 0.0;
+  double err2 = 0.0, got2 = 0.0, ref2 = 0.0, dot = 0.0, worst_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double g = check::scalar_f64(got[i]), r = check::scalar_f64(ref[i]);
     if (check_finite) check::require(std::isfinite(g), "non-finite output at index " + std::to_string(i));
+    if (!std::isfinite(g) || !std::isfinite(r)) {
+      worst_abs = std::numeric_limits<double>::infinity();
+    } else {
+      worst_abs = std::max(worst_abs, std::fabs(g - r));
+    }
     const double d = g - r;
     err2 += d * d;
     got2 += g * g;
     ref2 += r * r;
     dot += g * r;
-    max_abs = std::max(max_abs, std::fabs(d));
   }
   const double ratio =
       ref2 > 1e-24 ? std::sqrt(got2 / ref2) : (got2 <= 1e-24 ? 1.0 : std::numeric_limits<double>::infinity());
   const double denom = std::sqrt(got2 * ref2);
   const double cosine = (denom > 1e-30) ? (dot / denom) : ((err2 == 0.0) ? 1.0 : 0.0);
-  return {max_abs, std::sqrt(err2 / std::max(ref2, 1e-24)), ratio, cosine};
+  return {worst_abs, std::sqrt(err2 / std::max(ref2, 1e-24)), ratio, cosine};
+}
+
+template <class Got, class Ref>
+inline double max_abs(const Got* got, const Ref* ref, std::size_t n) {
+  double worst = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double g = check::scalar_f64(got[i]), r = check::scalar_f64(ref[i]);
+    if (!std::isfinite(g) || !std::isfinite(r)) return std::numeric_limits<double>::infinity();
+    worst = std::max(worst, std::fabs(g - r));
+  }
+  return worst;
+}
+
+template <class Got, class Ref>
+inline double max_abs(const std::vector<Got>& got, const std::vector<Ref>& ref) {
+  check::require(got.size() == ref.size(), "max_abs: size mismatch");
+  return max_abs(got.data(), ref.data(), ref.size());
+}
+
+template <class T>
+inline double rms(const T* values, std::size_t n) {
+  if (n == 0) return 0.0;
+  double sum_sq = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double v = check::scalar_f64(values[i]);
+    if (!std::isfinite(v)) return std::numeric_limits<double>::infinity();
+    sum_sq += v * v;
+  }
+  return std::sqrt(sum_sq / static_cast<double>(n));
+}
+
+template <class T>
+inline double rms(const std::vector<T>& values) {
+  return rms(values.data(), values.size());
 }
 
 template <class Got, class Ref>
@@ -668,6 +709,95 @@ inline SwiGluQuantParity check_int4_swiglu_quantize(Rng& rng, tela::linear::Path
           count_diffs(download_vec<std::uint16_t>(c_ref.group_scale, s_elems), download_vec<std::uint16_t>(c_fus.group_scale, s_elems)),
           rel_l2(download_vec<__nv_bfloat16>(c_fus.lora_t, t_elems), download_vec<__nv_bfloat16>(c_ref.lora_t, t_elems), true),
           rel_l2(y_fus.download(), y_ref.download(), true)};
+}
+
+namespace detail {
+
+struct GraphCaptureGuard {
+  cudaStream_t stream = nullptr;
+  bool active = false;
+  explicit GraphCaptureGuard(cudaStream_t s) noexcept : stream(s), active(true) {}
+  ~GraphCaptureGuard() noexcept {
+    if (!active) return;
+    cudaGraph_t discarded = nullptr;
+    (void)cudaStreamEndCapture(stream, &discarded);
+    if (discarded) cudaGraphDestroy(discarded);
+    (void)cudaGetLastError();
+  }
+  GraphCaptureGuard(const GraphCaptureGuard&) = delete;
+  GraphCaptureGuard& operator=(const GraphCaptureGuard&) = delete;
+  void disarm() noexcept { active = false; }
+};
+
+struct GraphHandle {
+  cudaGraph_t graph = nullptr;
+  GraphHandle() = default;
+  ~GraphHandle() noexcept {
+    if (graph) cudaGraphDestroy(graph);
+  }
+  GraphHandle(const GraphHandle&) = delete;
+  GraphHandle& operator=(const GraphHandle&) = delete;
+};
+
+struct GraphExecHandle {
+  cudaGraphExec_t exec = nullptr;
+  GraphExecHandle() = default;
+  ~GraphExecHandle() noexcept {
+    if (exec) cudaGraphExecDestroy(exec);
+  }
+  GraphExecHandle(const GraphExecHandle&) = delete;
+  GraphExecHandle& operator=(const GraphExecHandle&) = delete;
+};
+
+}  // namespace detail
+
+template <class T, class CaptureFn, class PoisonFn>
+inline void verify_graph_capture_parity(cudaStream_t stream, CaptureFn&& fn, DeviceBuf<T>& out,
+                                        PoisonFn&& poison_scratch) {
+  check::require(stream != nullptr, "verify_graph_capture_parity: non-default capture stream required");
+
+  out.poison_nan(stream);
+  poison_scratch();
+  fn();
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const std::vector<T> eager_ref = out.download(stream);
+
+  if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+    for (std::size_t i = 0; i < eager_ref.size(); ++i) {
+      check::require(std::isfinite(check::scalar_f64(eager_ref[i])),
+                     "verify_graph_capture_parity: non-finite eager output at index " + std::to_string(i));
+    }
+  }
+  if (!eager_ref.empty()) {
+    const auto bytes = std::as_bytes(std::span<const T>(eager_ref));
+    check::require(std::any_of(bytes.begin(), bytes.end(), [](std::byte b) { return b != std::byte{0xFF}; }),
+                   "verify_graph_capture_parity: eager output remained all-0xFF poison");
+  }
+
+  detail::GraphHandle graph;
+  CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  {
+    detail::GraphCaptureGuard cap_guard(stream);
+    fn();
+    cap_guard.disarm();
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph.graph));
+  }
+  check::require(graph.graph != nullptr, "verify_graph_capture_parity: captured graph is null");
+
+  detail::GraphExecHandle exec;
+  CUDA_CHECK(cudaGraphInstantiate(&exec.exec, graph.graph, 0));
+
+  for (int replay = 0; replay < 2; ++replay) {
+    out.poison_nan(stream);
+    poison_scratch();
+    CUDA_CHECK(cudaGraphLaunch(exec.exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::vector<T> graph_out = out.download(stream);
+    check::require(graph_out.size() == eager_ref.size(), "verify_graph_capture_parity: output size mismatch");
+    check::require(graph_out.empty() ||
+                       std::memcmp(graph_out.data(), eager_ref.data(), graph_out.size() * sizeof(T)) == 0,
+                   "verify_graph_capture_parity: graph replay " + std::to_string(replay) + " differed from eager");
+  }
 }
 
 }

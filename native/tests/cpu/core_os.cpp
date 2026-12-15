@@ -210,13 +210,11 @@ void test_perf_notes_uaf() {
   std::vector<std::string> churn(32, std::string(72, 'Z'));
   tela::perf::state().note(nullptr, nullptr);
   {
-    std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
-    const auto it = tela::perf::state().notes.find(expected_tag);
-    require(it != tela::perf::state().notes.end(), "perf::State::notes preserved owned key after tag freed");
-    require(it->second.first == 2, "perf::State::notes counted repeated note");
-    require(it->second.second == expected_reason, "perf::State::notes preserved owned reason after reason freed");
-    const auto unk = tela::perf::state().notes.find("unknown");
-    require(unk != tela::perf::state().notes.end() && unk->second.first == 1 && unk->second.second.empty(),
+    const tela::perf::Snapshot snap = tela::perf::state().snapshot();
+    require(snap.note_count(expected_tag) == 2, "perf::State::notes preserved owned key and counted repeated note");
+    require(snap.note_reason(expected_tag) == expected_reason,
+            "perf::State::notes preserved owned reason after reason freed");
+    require(snap.note_count("unknown") == 1 && snap.note_reason("unknown").empty(),
             "perf::State::note(nullptr, nullptr) recorded under unknown with empty reason");
   }
   (void)churn;
@@ -282,15 +280,15 @@ void test_host_memory() {
 
   check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
   os::set_env("H3_HOST_RAM_MB", "4096");
-  constexpr std::size_t kOverride = std::size_t(4096) << 20;
-  require(os::host_mem_total_bytes() == kOverride, "H3_HOST_RAM_MB overrides total");
-  require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= kOverride,
+  constexpr std::size_t k_override = std::size_t(4096) << 20;
+  require(os::host_mem_total_bytes() == k_override, "H3_HOST_RAM_MB overrides total");
+  require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= k_override,
           "H3_HOST_RAM_MB caps available");
   const std::size_t capped_commit = os::host_mem_info().commit_available_bytes;
-  require(capped_commit > 0 && capped_commit <= kOverride, "H3_HOST_RAM_MB caps commit_available");
-  require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= kOverride,
+  require(capped_commit > 0 && capped_commit <= k_override, "H3_HOST_RAM_MB caps commit_available");
+  require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= k_override,
           "host_pin_limit_bytes bounded by total");
-  require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < kOverride,
+  require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < k_override,
           "host_pin_headroom_bytes positive and below total");
 
   os::set_env("H3_HOST_RAM_MB", "10");
@@ -610,6 +608,68 @@ void test_synthetic_cgroup_v2_parser() {
   fs::remove_all(root, ec);
 }
 
+void test_synthetic_cgroup_v1_parser() {
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  const check::ScratchDir tmp("cgroup_mem_v1");
+
+  {
+    const fs::path root = tmp.dir / "cg1_combined";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_combined";
+    check::write_text(proc_cg,
+                      "11:blkio:/kubepods/pod1\n"
+                      "4:cpu,memory:/kubepods/pod1\n"
+                      "2:cpuset:/kubepods/pod1\n");
+    check::write_text(root / "memory" / "kubepods" / "memory.limit_in_bytes", std::to_string(48 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "memory.usage_in_bytes", std::to_string(8 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "pod1" / "memory.limit_in_bytes", std::to_string(24 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "pod1" / "memory.usage_in_bytes", std::to_string(6 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "pod1" / "memory.stat",
+                      "inactive_file " + std::to_string(1 * k_gib) + "\ntotal_inactive_file " + std::to_string(2 * k_gib) + "\n");
+
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == 24 * k_gib, "cgroup v1 comma-separated cpu,memory parses 24 GiB limit");
+    require(cap.available == 20 * k_gib, "cgroup v1 prefers total_inactive_file -> 20 GiB available");
+  }
+
+  {
+    const fs::path root = tmp.dir / "cg1_fallback_root";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_fallback";
+    check::write_text(proc_cg, "5:memory:/app\n");
+    check::write_text(root / "app" / "memory.limit_in_bytes", std::to_string(16 * k_gib) + "\n");
+    check::write_text(root / "app" / "memory.usage_in_bytes", std::to_string(5 * k_gib) + "\n");
+    check::write_text(root / "app" / "memory.stat", "inactive_file " + std::to_string(1 * k_gib) + "\n");
+
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == 16 * k_gib && cap.available == 12 * k_gib,
+            "cgroup v1 falls back to <cgroup_root>/<rel> and inactive_file");
+  }
+
+  {
+    const fs::path root = tmp.dir / "cg1_sentinels";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_sentinels";
+    check::write_text(proc_cg, "6:memory:/unlimited\n");
+    check::write_text(root / "memory" / "unlimited" / "memory.limit_in_bytes", "9223372036854771712\n");
+    check::write_text(root / "memory" / "unlimited" / "memory.usage_in_bytes", std::to_string(4 * k_gib) + "\n");
+
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == k_max && cap.available == k_max, "cgroup v1 9223372036854771712 sentinel ignored");
+
+    check::write_text(root / "memory" / "unlimited" / "memory.limit_in_bytes", std::to_string(64 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap_ge_host = os::detail::read_cgroup_v1_mem_at(proc_cg, root, 64 * k_gib);
+    require(cap_ge_host.limit == k_max, "cgroup v1 limit >= host_total ignored");
+  }
+
+  {
+    const fs::path root = tmp.dir / "cg1_substring_nomatch";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_nomatch";
+    check::write_text(proc_cg, "7:memory_extra,cpu:/fake\n");
+    check::write_text(root / "memory" / "fake" / "memory.limit_in_bytes", std::to_string(8 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == k_max, "cgroup v1 requires exact memory controller token");
+  }
+}
+
 void test_cgroup_mem_info() {
   const os::HostMemInfo info = os::host_mem_info();
   require(info.total_bytes > 0, "total_bytes > 0");
@@ -692,6 +752,7 @@ int main(int argc, char** argv) {
   const bool cgroup_only = argc > 1 && std::string_view(argv[1]) == "--cgroup-only";
   return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only, argc, argv] {
     test_synthetic_cgroup_v2_parser();
+    test_synthetic_cgroup_v1_parser();
     test_cgroup_mem_info();
     if (cgroup_only) return;
     test_ring_pin_budget();

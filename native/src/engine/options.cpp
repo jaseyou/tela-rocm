@@ -40,8 +40,7 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     has_loras = true;
     return;
   }
-  const std::size_t sep = value.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
   if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
   const std::string_view path_sv = value.substr(0, base_start + tail[0].size());
@@ -470,12 +469,12 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   };
 
   std::vector<std::uint8_t> keep(loras.size(), 1);
-  std::vector<std::uint8_t> warn(loras.size(), 0);
+  std::vector<std::uint8_t> warn_dup(loras.size(), 0);
   for (std::size_t i = 0; i < loras.size(); ++i) {
     for (std::size_t j = i + 1; j < loras.size(); ++j) {
       if (!same_file(loras[i].path, loras[j].path)) continue;
       keep[i] = 0;
-      if (i >= preset_n) warn[j] = 1;
+      if (i >= preset_n) warn_dup[j] = 1;
       break;
     }
   }
@@ -484,12 +483,12 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   std::size_t kept_preset = 0;
   for (std::size_t i = 0; i < loras.size(); ++i) {
     if (!keep[i]) continue;
-    if (emit_warnings && warn[i]) {
+    if (emit_warnings && warn_dup[i]) {
       const std::filesystem::path fn = loras[i].path.filename();
       const std::string name = parse::utf8_from_path(fn.empty() ? loras[i].path : fn);
-      log("warning:", std::format("duplicate LoRA '{}' skipped (already loaded); to increase strength use "
-                                  "--lora {}:<strength>, e.g. :2.0",
-                                  name, name));
+      tela::warn("", std::format("duplicate LoRA '{}' skipped (already loaded); to increase strength use "
+                                 "--lora {}:<strength>, e.g. :2.0",
+                                 name, name));
     }
     if (i < preset_n) ++kept_preset;
     if (write != i) loras[write] = std::move(loras[i]);
@@ -596,9 +595,7 @@ UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
 }
 
 ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
-  const std::size_t sep = value.find_last_of("/\\");
-  std::size_t base_begin = (sep == std::string_view::npos) ? 0 : sep + 1;
-  if (base_begin == 0 && parse::has_drive_prefix(value)) base_begin = 2;
+  const std::size_t base_begin = parse::path_modifier_start(value, true);
   const std::vector<std::string_view> tail = split(value.substr(base_begin), ':');
   if (tail.empty() || tail[0].empty() || tail.size() > 4) fail(key, value, "wanted file[:strength[:start[:end]]]");
   ControlSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size()))};

@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "core/fetch.h"
 #include "core/os.h"
 #include "doctor.h"
 #include "tela/engine.h"
@@ -14,8 +15,19 @@ int main(int argc, char** argv) {
   tela::cli::install_cli_signal_handlers();
   try {
     const std::vector<std::string> args = tela::os::command_line_args(argc, argv);
-    if (args.size() < 2) tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
-    const std::string& cmd = args[1];
+    std::size_t cmd_i = 1;
+    while (cmd_i < args.size()) {
+      const std::string_view a = args[cmd_i];
+      if (a == "--offline") { tela::fetch::set_offline(true); ++cmd_i; continue; }
+      if (a.starts_with("--offline=")) {
+        tela::fetch::set_offline(tela::parse::toggle("offline", a.substr(10)));
+        ++cmd_i;
+        continue;
+      }
+      break;
+    }
+    if (cmd_i >= args.size()) tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
+    const std::string& cmd = args[cmd_i];
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
       std::printf("sfumato tela %s (abi v%u)\n", TELA_VERSION, tela_abi_version());
       return 0;
@@ -24,7 +36,7 @@ int main(int argc, char** argv) {
       std::printf("sfumato tela %s (abi v%u)\n%s\n", TELA_VERSION, tela_abi_version(), tela::cli::usage_text().c_str());
       return 0;
     }
-    const std::vector<std::string> rest(args.begin() + 2, args.end());
+    const std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(cmd_i + 1), args.end());
     if (cmd == "render") return tela::cli::render::run(rest);
     if (cmd == "refmod") return tela::cli::refmod::run(rest);
     if (cmd == "serve") return tela::cli::http::run(rest);

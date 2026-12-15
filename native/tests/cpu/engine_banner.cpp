@@ -64,11 +64,11 @@ std::string strip_ansi(const std::string& text) {
 void check_fixed_text() {
   const std::string expected =
       "  . : = +###   sfumato - tela v" TELA_VERSION "  ready in 7.9 s\n"
-      "   : = +####   gpu        RTX 3090 (sm_86, 25.8 GB) | int8.base.mma_int8.mma_int8 | 300 W\n"
-      "  . : = +###   weights    Singularity v1.3 INT8 | 20.9 GB resident\n"
+      "   : = +####   gpu        RTX 3090 (sm_86, 24.0 GiB) | int8.base.mma_int8.mma_int8 | 300 W\n"
+      "  . : = +###   weights    Singularity v1.3 INT8 | 19.5 GiB resident\n"
       "   : = +####   LoRAs      pika_h3_flex 1.0 fold | realism slider 1.5 fold\n"
       "  . : = +###   attention  Spark fidelity | top-k 20 % | 2 dense steps\n"
-      "               memory     23.6 GB of 25.8 GB in use | arena 2.3 GB\n"
+      "               memory     22.0 GiB of 24.0 GiB in use | arena 2.1 GiB\n"
       "               license    BUSL-1.1 (free < $1M) | enterprise@scrapegraphai.com";
   const std::string got = banner(short_banner());
   require(got == expected, "plain ASCII banner text differs, got:\n" + got);
@@ -101,12 +101,24 @@ void check_alignment() {
     for (std::size_t i = 1; i < 7; ++i)
       require(rows[i].compare(text_column + 9, 2, "  ") == 0 && rows[i][text_column + 11] != ' ',
               "the labelled values start at the same column, row " + std::to_string(i));
-  require(b[1].ends_with("(sm_90, 137.4 GB) untested: built, expected to work | int8.base.mma_int8_f16.mma_fp8"),
-          "untested GPU, no power limit");
-  require(b[2].ends_with("Singularity v1.3 INT8 | 20.9 GB parked"), "parked weights");
+  require(b[1].ends_with("(sm_90, 128.0 GiB) untested (self-built, not verified) | int8.base.mma_int8_f16.mma_fp8"),
+          "untested GPU, no power limit: " + b[1]);
+  require(b[2].ends_with("Singularity v1.3 INT8 | 19.5 GiB parked"), "parked weights");
   require(b[3].ends_with("LoRAs      none"), "no LoRAs");
   require(b[4].ends_with("attention  dense | reuse blocks 0-29"), "dense attention with reuse");
-  require(b[5].ends_with("107.4 GB of 137.4 GB in use | arena 2.3 GB"), "long sizes");
+  require(b[5].ends_with("100.0 GiB of 128.0 GiB in use | arena 2.1 GiB"), "long sizes");
+
+  Banner no_img = short_banner();
+  no_img.kernel_image_ok = false;
+  require(banner(no_img).find(" unsupported: no kernel image in this build") != std::string::npos,
+          "missing kernel image banner status");
+
+  Banner unsup = short_banner();
+  unsup.gpu = "NVIDIA A100";
+  unsup.profile = tela::gpu::pick({.cc = 80, .sms = 108}, {});
+  const std::string unsup_txt = banner(unsup);
+  require(unsup_txt.find(" unsupported |") != std::string::npos && unsup_txt.find("untested") == std::string::npos,
+          "unsupported GPU banner status: " + unsup_txt);
 
   Banner streamed = short_banner();
   streamed.resident_blocks = 19;

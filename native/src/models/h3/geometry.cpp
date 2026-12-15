@@ -176,6 +176,9 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
       pack.audio_mode = AudioMode::locked_latent;
     return;
   }
+  if (pack.is_lock_video && !has_explicit_audio_mode && !pack.has_audio_window()) {
+    pack.audio_mode = AudioMode::generate;
+  }
   const bool usable_canvas_audio =
       canvas_frames > 1 && raw_guides.empty() && !has_external_audio && pack.audio_mode == AudioMode::forced &&
       canvas.audio_samples > 0 && canvas.audio_rate > 0 &&
@@ -304,6 +307,12 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
     if (in.width % k_canvas_multiple || in.height % k_canvas_multiple || std::min(in.width, in.height) <= 0)
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
     g.width = in.width, g.height = in.height;
+  } else if (extend_geometry_is_inherited(settings) && g.frames > 1 && guides.empty() && !has_first && !has_last) {
+    // --extend keeps clip WxH
+    // with or without a --ref sheet
+    g.width = std::max(k_canvas_multiple, round_to(settings.extend_width, k_canvas_multiple));
+    g.height = std::max(k_canvas_multiple, round_to(settings.extend_height, k_canvas_multiple));
+    g.extend_canvas_inherited = true;
   } else if (!guides.empty()) {
     std::tie(g.width, g.height) = fit_mp(guides[0].width, guides[0].height, settings.megapixels, k_canvas_multiple);
   } else if (has_first) {

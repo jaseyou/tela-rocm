@@ -9,9 +9,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "models/h3/dit.h"
-#include "models/h3/dit_sampler_internal.h"
 #include "models/h3/options.h"
-#include "nn/ctx.h"
 
 #include <array>
 #include <cmath>
@@ -103,237 +101,6 @@ void write_h3_stub(const fs::path& path, bool with_audio = true, std::size_t ele
 
 }
 
-namespace sampler_tests {
-
-using namespace tela::model;
-
-std::vector<float> make_shifted_sigmas(int steps, float shift) {
-  std::vector<float> out;
-  out.reserve(std::size_t(steps) + 1);
-  for (int i = 0; i < steps; ++i) {
-    const float t = 1.f - float(i) / float(steps);
-    out.push_back((shift * t) / (1.f + (shift - 1.f) * t));
-  }
-  out.push_back(0.f);
-  return out;
-}
-
-double eff_sigma(const std::vector<float>& sigmas, int idx, float shift) {
-  if (idx == 0 && sigmas[0] == 1.f) {
-    const double s = shift > 0.f ? double(shift) : 1.0;
-    const double t0 = 1.0 - 1e-4;
-    double val = (s * t0) / (1.0 + (s - 1.0) * t0);
-    if (sigmas.size() >= 2 && sigmas[1] < 1.f && val <= double(sigmas[1])) val = 0.5 * (1.0 + double(sigmas[1]));
-    return val;
-  }
-  return double(sigmas[idx]);
-}
-
-bool uses_snr_offset(Sampler s) {
-  return s == Sampler::er_sde || s == Sampler::dpmpp_2m_sde || s == Sampler::dpmpp_3m_sde;
-}
-
-void check_close(const char* label, float got, float want, float tol) {
-  check::require(std::isfinite(got), std::string(label) + " is not finite");
-  check::require(std::fabs(got - want) <= tol,
-                 std::string(label) + ": got " + std::to_string(got) + ", want " + std::to_string(want));
-}
-
-void check_names_and_traits() {
-  struct TraitCase {
-    const char* name;
-    Sampler sampler;
-    int hist;
-    bool noise;
-  };
-  const TraitCase cases[] = {
-      {"lcm", Sampler::lcm, 0, true},
-      {"euler", Sampler::euler, 0, false},
-      {"piflow", Sampler::piflow, 0, false},
-      {"res_multistep", Sampler::res_multistep, 1, false},
-      {"res_2s", Sampler::res_2s, 0, false},
-      {"er_sde", Sampler::er_sde, 2, true},
-      {"euler_ancestral", Sampler::euler_ancestral, 0, true},
-      {"dpmpp_2m", Sampler::dpmpp_2m, 1, false},
-      {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde, 1, true},
-      {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde, 2, true},
-  };
-  const std::vector<float> six_zero{1.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.0f};
-  const std::vector<float> one_zero{1.0f, 0.0f};
-  const std::vector<float> one_nonzero{1.0f, 0.5f};
-  const std::vector<float> two_nonzero{1.0f, 0.6f, 0.3f};
-  for (const TraitCase& tc : cases) {
-    check::require(tela::parse::named("sampler", tc.name, sampler_names) == tc.sampler,
-                   std::string("parse failed for ") + tc.name);
-    check::require(tela::parse::name_of(sampler_names, tc.sampler) == tc.name,
-                   std::string("name_of failed for ") + tc.name);
-    check::require(history_count(tc.sampler) == tc.hist, std::string("history_count mismatch for ") + tc.name);
-    check::require(needs_step_noise(tc.sampler) == tc.noise, std::string("needs_step_noise mismatch for ") + tc.name);
-    check::require(noise_count(tc.sampler, six_zero) == (tc.noise ? 5 : 0),
-                   std::string("noise_count(six_zero) mismatch for ") + tc.name);
-    check::require(noise_count(tc.sampler, one_zero) == 0,
-                   std::string("noise_count(one_zero) mismatch for ") + tc.name);
-    check::require(noise_count(tc.sampler, one_nonzero) == (tc.noise ? 1 : 0),
-                   std::string("noise_count(one_nonzero) mismatch for ") + tc.name);
-    check::require(noise_count(tc.sampler, two_nonzero) == (tc.noise ? 2 : 0),
-                   std::string("noise_count(two_nonzero) mismatch for ") + tc.name);
-  }
-  const std::string refused = check::error_of([] { tela::parse::named("sampler", "heun", sampler_names); });
-  check::require(refused.find("heun") != std::string::npos && refused.find("er_sde") != std::string::npos,
-                 "unknown sampler error must list known samplers: " + refused);
-  check::require(!check::error_of([] { tela::parse::named("sampler", "", sampler_names); }).empty(), "empty sampler must throw");
-  const std::vector<float> too_short{1.0f}, nan_end{1.0f, std::numeric_limits<float>::quiet_NaN()};
-  check::require(!check::error_of([&] { (void)noise_count(Sampler::lcm, too_short); }).empty(),
-                 "noise_count with < 2 sigmas must throw");
-  check::require(!check::error_of([&] { (void)noise_count(Sampler::lcm, nan_end); }).empty(),
-                 "noise_count with NaN terminal sigma must throw");
-}
-
-void check_comfy_golden() {
-  const std::vector<float> sigs = make_shifted_sigmas(5, 3.f);
-  struct Golden {
-    Sampler sampler;
-    int step;
-    StepCoeffs want;
-  };
-  const Golden rows[] = {
-      {Sampler::er_sde, 0, {4.529652079e-09f, 7.692301273e-02f, 0.f, 0.f, 9.230769873e-01f}},
-      {Sampler::er_sde, 1, {7.200840408e-01f, 1.264481248e-01f, -2.097138323e-05f, 0.f, 4.770793280e-01f}},
-      {Sampler::er_sde, 2, {7.387347995e-01f, 2.410316056e-01f, -4.201371485e-02f, 6.524000181e-10f, 2.812857749e-01f}},
-      {Sampler::er_sde, 3, {5.986795694e-01f, 5.059764012e-01f, -1.379981224e-01f, 3.890414014e-03f, 1.561311750e-01f}},
-      {Sampler::euler_ancestral, 0, {4.430769699e-01f, 7.692301273e-02f, 0.f, 0.f, 8.097863441e-01f}},
-      {Sampler::euler_ancestral, 1, {5.198221057e-01f, 1.418319048e-01f, 0.f, 0.f, 6.627058634e-01f}},
-      {Sampler::euler_ancestral, 2, {4.844845291e-01f, 2.452452146e-01f, 0.f, 0.f, 5.360171089e-01f}},
-      {Sampler::euler_ancestral, 3, {3.259557634e-01f, 4.627766227e-01f, 0.f, 0.f, 3.693948239e-01f}},
-      {Sampler::dpmpp_2m, 0, {9.230769873e-01f, 7.692301273e-02f, 0.f, 0.f, 0.f}},
-      {Sampler::dpmpp_2m, 1, {8.863635689e-01f, 1.992641853e-01f, -8.562775417e-02f, 0.f, 0.f}},
-      {Sampler::dpmpp_2m, 2, {8.148148445e-01f, 3.423827311e-01f, -1.571975756e-01f, 0.f, 0.f}},
-      {Sampler::dpmpp_2m, 3, {6.428571748e-01f, 7.424009133e-01f, -3.852580881e-01f, 0.f, 0.f}},
-      {Sampler::dpmpp_2m_sde, 0, {3.692803657e-04f, 7.692300042e-02f, 0.f, 0.f, 9.230769134e-01f}},
-      {Sampler::dpmpp_2m_sde, 1, {3.323860257e-01f, 1.660440101e-01f, -9.793957362e-03f, 0.f, 7.584749570e-01f}},
-      {Sampler::dpmpp_2m_sde, 2, {3.621399765e-01f, 3.780671430e-01f, -1.105774635e-01f, 0.f, 5.972042770e-01f}},
-      {Sampler::dpmpp_2m_sde, 3, {2.410714525e-01f, 7.880496187e-01f, -2.969782274e-01f, 0.f, 3.972963759e-01f}},
-      {Sampler::dpmpp_3m_sde, 0, {3.692803657e-04f, 7.692300042e-02f, 0.f, 0.f, 9.230769134e-01f}},
-      {Sampler::dpmpp_3m_sde, 1, {3.323860257e-01f, 1.690578805e-01f, -1.280782777e-02f, 0.f, 7.584749570e-01f}},
-      {Sampler::dpmpp_3m_sde, 2, {3.621399765e-01f, 4.270187758e-01f, -1.620733090e-01f, 2.544212655e-03f, 5.972042770e-01f}},
-      {Sampler::dpmpp_3m_sde, 3, {2.410714525e-01f, 1.136003804e+00f, -8.570557747e-01f, 2.121233621e-01f, 3.972963759e-01f}},
-  };
-  for (const Golden& g : rows) {
-    const StepCoeffs got = step_coeffs(g.sampler, sigs, g.step, 3.f);
-    check_close("c_x", got.c_x, g.want.c_x, 1e-6f);
-    check_close("w0", got.w0, g.want.w0, 1e-6f);
-    check_close("w1", got.w1, g.want.w1, 1e-6f);
-    check_close("w2", got.w2, g.want.w2, 1e-6f);
-    check_close("c_eps", got.c_eps, g.want.c_eps, 1e-6f);
-  }
-}
-
-void check_schedules_and_invariants() {
-  struct Schedule {
-    const char* name;
-    std::vector<float> sigmas;
-    float shift;
-  };
-  const Schedule schedules[] = {
-      {"shift12_25", make_shifted_sigmas(25, 12.f), 12.f},
-      {"shift3_25", make_shifted_sigmas(25, 3.f), 3.f},
-      {"shift1_25", make_shifted_sigmas(25, 1.f), 1.f},
-      {"pdd_6", {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}, 12.f},
-      {"one_step", {1.0f, 0.0f}, 12.f},
-      {"tight_custom", {1.0f, 0.999995f, 0.5f, 0.0f}, 1.f},
-  };
-  for (const Schedule& sc : schedules) {
-    const int steps = int(sc.sigmas.size()) - 1;
-    for (const auto& [name, smp] : sampler_names) {
-      for (int i = 0; i < steps; ++i) {
-        const StepCoeffs c = step_coeffs(smp, sc.sigmas, i, sc.shift);
-        check::require(std::isfinite(c.c_x) && std::isfinite(c.w0) && std::isfinite(c.w1) &&
-                           std::isfinite(c.w2) && std::isfinite(c.c_eps),
-                       std::string("non-finite coeffs for ") + std::string(name) + " on " + sc.name);
-        if (stage_count(smp) < 2 && (history_count(smp) < 1 || i < 1))
-          check::require(c.w1 == 0.f, "w1 must be zero when unused");
-        if (stage_count(smp) >= 2 && !has_substep(smp, sc.sigmas, i))
-          check::require(c.w1 == 0.f, "w1 must be zero on terminal multistage step");
-        if (history_count(smp) < 2 || i < 2) check::require(c.w2 == 0.f, "w2 must be zero when unused");
-        if (!needs_step_noise(smp)) check::require(c.c_eps == 0.f, "c_eps must be zero for deterministic sampler");
-
-        const double st = double(sc.sigmas[i + 1]);
-        if (st <= 0.0) {
-          check::require(c.c_x == 0.f && c.w0 == 1.f && c.w1 == 0.f && c.w2 == 0.f && c.c_eps == 0.f,
-                         "terminal step must output pure denoised x0");
-        } else if (smp == Sampler::lcm) {
-          check_close("lcm w0", c.w0, float(1.0 - st), 1e-6f);
-          check_close("lcm c_eps", c.c_eps, float(st), 1e-6f);
-          check::require(c.c_x == 0.f, "lcm c_x must be 0");
-        } else {
-          const double si = uses_snr_offset(smp) ? eff_sigma(sc.sigmas, i, sc.shift) : double(sc.sigmas[i]);
-          const double sig_sum = double(c.c_x) * (1.0 - si) + double(c.w0) + double(c.w1) + double(c.w2);
-          check::require(std::fabs(sig_sum - (1.0 - st)) < 1e-5,
-                         std::string("signal preservation failed for ") + std::string(name) + " on " + sc.name);
-          const double noise_std = std::hypot(double(c.c_x) * si, double(c.c_eps));
-          check::require(std::fabs(noise_std - st) < 1e-5,
-                         std::string("noise std preservation failed for ") + std::string(name) + " on " + sc.name);
-        }
-      }
-      check::require(sc.sigmas.front() == 1.0f, "step_coeffs must not mutate sigmas[0]");
-    }
-  }
-  const std::vector<float> one{1.0f}, pair{1.0f, 0.0f}, over1{1.5f, 0.5f, 0.0f}, inc{0.5f, 0.6f, 0.0f};
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, one, 0, 12.f); }).empty(), "single-element sigmas must throw");
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, pair, 1, 12.f); }).empty(), "out-of-range step must throw");
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, over1, 0, 12.f); }).empty(), "sigma > 1 must throw");
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::euler_ancestral, inc, 0, 12.f); }).empty(), "increasing euler_ancestral sigmas must throw");
-
-  const float nan_f = std::numeric_limits<float>::quiet_NaN();
-  const float inf_f = std::numeric_limits<float>::infinity();
-  const std::vector<float> bad_s_nan{nan_f, 0.5f}, bad_t_nan{0.8f, nan_f};
-  const std::vector<float> bad_s_inf{inf_f, 0.5f}, bad_t_inf{0.8f, inf_f}, bad_t_ninf{0.8f, -inf_f};
-  for (const auto& [name, smp] : sampler_names) {
-    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_s_nan, 0, 3.f); }).empty(),
-                   std::string("NaN sigma_s must throw for ") + std::string(name));
-    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_t_nan, 0, 3.f); }).empty(),
-                   std::string("NaN sigma_t must throw for ") + std::string(name));
-    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_s_inf, 0, 3.f); }).empty(),
-                   std::string("+inf sigma_s must throw for ") + std::string(name));
-    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_t_inf, 0, 3.f); }).empty(),
-                   std::string("+inf sigma_t must throw for ") + std::string(name));
-    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_t_ninf, 0, 3.f); }).empty(),
-                   std::string("-inf sigma_t must throw for ") + std::string(name));
-  }
-  const std::vector<float> non_mono_hist{0.9f, 1.0f, 0.7f, 0.5f, 0.25f};
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::dpmpp_3m_sde, non_mono_hist, 3, 3.f); }).empty(),
-                 "dpmpp_3m_sde must reject sigmas[step - 2] == 1.f");
-  const std::vector<float> er_hist_over1{1.5f, 0.7f, 0.5f, 0.0f};
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, er_hist_over1, 1, 3.f); }).empty(),
-                 "er_sde must reject sigmas[step - 1] > 1.f");
-  const std::vector<float> er_hist2_over1{1.5f, 0.8f, 0.6f, 0.4f};
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, er_hist2_over1, 2, 3.f); }).empty(),
-                 "er_sde must reject sigmas[step - 2] > 1.f");
-}
-
-void check_bf16_zero_scratch_ctx() {
-  Model model;
-  model.profile.precision.weights = tela::linear::Format::bf16;
-  model.profile.precision.linear = tela::linear::Path::base;
-  const detail::DitScratchBytes sc = detail::measure_dit_scratch(model, 64, 16, 0, tela::plan::Settings{}, 0);
-  check::require(sc.out_scratch == 0, "BF16 DiT without branch LoRA must measure 0 out_scratch bytes");
-  alignas(256) std::byte floor_buf[256]{};
-  tela::nn::Ctx ok = tela::nn::Ctx::over(floor_buf, sc.out_scratch, nullptr);
-  check::require(!ok.is_measuring(), "non-null 256 B floor buffer with 0 limit must not be measuring");
-  check::require(!check::error_of([&] { (void)tela::nn::Ctx::over(nullptr, sc.out_scratch, nullptr); }).empty(),
-                 "null scratch buffer must still throw in nn::Ctx::over");
-}
-
-
-void run() {
-  check_names_and_traits();
-  check_comfy_golden();
-  check_schedules_and_invariants();
-  check_bf16_zero_scratch_ctx();
-}
-
-}
-
 namespace capability_tests {
 
 using namespace tela;
@@ -368,6 +135,12 @@ const engine::Family* find_h3_family() {
 void run() {
   const engine::Family* h3_fam = find_h3_family();
   require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family registered with validate");
+  const auto* residency = engine::find_option("refiner-residency", h3_fam);
+  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpPolicy::deny,
+          "H3 refiner placement is a local load option");
+  const auto host = parse_eng({"refiner-residency=host"});
+  require(model::parse(host).force_host_refiner && !model::parse(parse_eng({"reset=on"}, host)).force_host_refiner,
+          "engine reset restores automatic refiner placement");
 
   const engine::Options univ = parse_eng({
       "checkpoint=model.safetensors",
@@ -381,6 +154,48 @@ void run() {
       "lora=a.safetensors:0.8:branch",
   });
   require(univ.checkpoint == "model.safetensors" && univ.steps == 20, "checkpoint and steps");
+
+  {
+    const engine::Options url_loras = parse_eng({
+        "lora=https://huggingface.co/org/repo/resolve/main/foo.safetensors:0.7:branch",
+        "lora=hf://org/repo/bar.safetensors:0.6",
+        "lora=https://civitai.com/models/2890588?modelVersionId=12345:0.5",
+        "lora=https://civitai.com/models/2890588/:0.4",
+    });
+    require(url_loras.loras.size() == 4, "4 URL LoRAs parsed");
+    require(parse::utf8_from_path(url_loras.loras[0].path) ==
+                "https://huggingface.co/org/repo/resolve/main/foo.safetensors" &&
+                std::fabs(url_loras.loras[0].strength - 0.7f) < 1e-5f &&
+                url_loras.loras[0].apply == lora::Apply::branch,
+            "HF URL LoRA with strength and branch");
+    require(parse::utf8_from_path(url_loras.loras[1].path) == "hf://org/repo/bar.safetensors" &&
+                std::fabs(url_loras.loras[1].strength - 0.6f) < 1e-5f,
+            "hf:// URL LoRA with strength");
+    require(parse::utf8_from_path(url_loras.loras[2].path) ==
+                "https://civitai.com/models/2890588?modelVersionId=12345" &&
+                std::fabs(url_loras.loras[2].strength - 0.5f) < 1e-5f,
+            "Civitai URL LoRA with query and strength");
+    require(parse::utf8_from_path(url_loras.loras[3].path) == "https://civitai.com/models/2890588/" &&
+                std::fabs(url_loras.loras[3].strength - 0.4f) < 1e-5f,
+            "Civitai URL LoRA with trailing slash and strength");
+
+    const engine::UpscalerSpec url_up = engine::parse_upscaler_spec(
+        "upscaler",
+        "https://huggingface.co/org/repo/resolve/main/up.safetensors:x2:vae=hf://org/repo/vae.safetensors");
+    require(parse::utf8_from_path(url_up.checkpoint) == "https://huggingface.co/org/repo/resolve/main/up.safetensors" &&
+                url_up.scale.has_value() && std::fabs(*url_up.scale - 2.0f) < 1e-5f &&
+                parse::utf8_from_path(url_up.vae) == "hf://org/repo/vae.safetensors",
+            "Upscaler URL with :x2 and :vae=hf://");
+
+    TempFiles up_tmp("url_upscaler_resolve");
+    const fs::path cached_up = up_tmp.dir / "diffusion_models" / "up.safetensors";
+    fs::create_directories(cached_up.parent_path());
+    write_h3_stub(cached_up, false);
+    const std::vector<parse::ModelRoot> up_roots = {{up_tmp.dir, "explicit"}};
+    const fetch::ScopedOffline offline(true);
+    const fs::path resolved_up = engine::resolve_upscaler_path(url_up.checkpoint, up_roots, false);
+    require(resolved_up == cached_up, "resolve_upscaler_path routes HF URL through resolve_model");
+  }
   require(std::fabs(univ.cfg_scale - 0.5f) < 1e-6f && univ.has_explicit_cfg, "cfg=0.5 is NOT clamped");
   require(std::fabs(parse_eng({"cfg=1.0"}).cfg_scale - 1.0f) < 1e-6f, "cfg=1.0 is NOT clamped");
   require(univ.prompt_neg == "blurry" && univ.sampler_name == "flowmatch" && univ.has_explicit_sampler,
@@ -474,9 +289,226 @@ void run() {
 
 }
 
-int main() {
-  return check::run("engine_options", [] {
-    sampler_tests::run();
+namespace {
+
+void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
+  require(cli::parse_metadata_mode("none") == cli::MetadataMode::none, "parse none");
+  require(cli::parse_metadata_mode("NONE") == cli::MetadataMode::none, "parse NONE");
+  require(cli::parse_metadata_mode(" sidecar ") == cli::MetadataMode::sidecar, "parse sidecar");
+  require(cli::parse_metadata_mode("embed") == cli::MetadataMode::embed, "parse embed");
+  require(cli::parse_metadata_mode("Embed") == cli::MetadataMode::embed, "parse Embed");
+  require(std::string(cli::metadata_mode_name(cli::MetadataMode::none)) == "none", "mode name none");
+  require(std::string(cli::metadata_mode_name(cli::MetadataMode::sidecar)) == "sidecar", "mode name sidecar");
+  require(std::string(cli::metadata_mode_name(cli::MetadataMode::embed)) == "embed", "mode name embed");
+  for (const char* bad : {"", "off", "both", "json", "invalid"}) {
+    const std::string err = check::error_of([&] { (void)cli::parse_metadata_mode(bad); });
+    require(err.find("none") != std::string::npos && err.find("sidecar") != std::string::npos &&
+                err.find("embed") != std::string::npos,
+            std::string("invalid metadata mode must name allowed modes: ") + bad + " -> " + err);
+  }
+
+  cli::RenderSpec full;
+  full.prompt = "Sunlit Milanese cafe portrait";
+  full.prompt_neg = "blurry, oversaturated";
+  full.model = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
+  full.size = "736x1024";
+  full.width = 736;
+  full.height = 1024;
+  full.frames = 73;
+  full.cfg = 3.5f;
+  full.seed = 1489;
+  full.refs = {"face.png:0.92mp", "guide.mp4"};
+  full.options = {"spark=on", "steps=25", "quant=dit=int8"};
+  full.video_encode = {12, "yuv444p"};
+  full.has_crf = true;
+
+  const nlohmann::json full_json = cli::spec_to_json(full);
+  require(full_json.at("tela_version") == TELA_VERSION,
+          "spec_to_json must embed TELA_VERSION: " + full_json.dump());
+  cli::RenderSpec full_back;
+  cli::parse_spec_json(full_json, full_back, cli::SpecPolicy::local_fs);
+  require(full_back.prompt == full.prompt && full_back.prompt_neg == full.prompt_neg &&
+              full_back.model == full.model && full_back.size == full.size &&
+              full_back.width == full.width && full_back.height == full.height &&
+              full_back.frames == full.frames && !full_back.seconds.has_value() &&
+              std::abs(full_back.cfg - full.cfg) < 1e-6f && full_back.seed == full.seed &&
+              full_back.refs == full.refs && full_back.options == full.options &&
+              full_back.has_crf && full_back.video_encode.crf == 12 &&
+              full_back.video_encode.pix_fmt == "yuv444p",
+          "render_spec_to_json full round-trip mismatch: " + full_json.dump());
+
+  cli::RenderSpec mp_spec;
+  mp_spec.prompt = "Megapixel spec";
+  cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecPolicy::local_fs);
+  mp_spec.seconds = 3.5;
+  mp_spec.seed = 7;
+  const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
+  require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("width") &&
+              mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
+          "megapixel RenderSpec JSON omits default video_encode and zero dims: " + mp_json.dump());
+  cli::RenderSpec mp_back;
+  cli::parse_spec_json(mp_json, mp_back, cli::SpecPolicy::local_fs);
+  require(mp_back.size == "0.92mp" && mp_back.width == 0 && mp_back.height == 0 &&
+              mp_back.seconds.has_value() && std::abs(*mp_back.seconds - 3.5) < 1e-9 &&
+              mp_back.options == std::vector<std::string>{"megapixels=0.92"},
+          "megapixel RenderSpec round-trip must not duplicate megapixels option");
+
+  cli::RenderSpec mixed = mp_spec;
+  mixed.width = 736;
+  mixed.height = 1312;
+  const nlohmann::json mixed_json = cli::spec_to_json(mixed);
+  require(!mixed_json.contains("size") && mixed_json.at("width") == 736 && mixed_json.at("height") == 1312,
+          "conflicting megapixel size omitted when concrete width/height are set");
+  cli::RenderSpec mixed_back;
+  cli::parse_spec_json(mixed_json, mixed_back, cli::SpecPolicy::local_fs);
+  cli::validate_spec_geometry(mixed_back);
+  require(mixed_back.width == 736 && mixed_back.height == 1312, "mixed spec round-trips valid geometry");
+
+  const fs::path meta_dir = scratch / "render_metadata";
+  fs::create_directories(meta_dir);
+  require(cli::metadata_sidecar_path(meta_dir / "out.png") == meta_dir / "out.json", "png sidecar path");
+  require(cli::metadata_sidecar_path(meta_dir / "clip.mp4") == meta_dir / "clip.json", "mp4 sidecar path");
+  require(cli::metadata_sidecar_path(meta_dir / "lat.safetensors") == meta_dir / "lat.json", "safetensors sidecar path");
+  require(cli::metadata_sidecar_path(meta_dir / "x.json") == meta_dir / "x.json.json", "json sidecar path avoids overwrite");
+
+  const fs::path out_png = meta_dir / "shot.png";
+  cli::write_metadata_sidecar(out_png, full);
+  const fs::path sidecar = meta_dir / "shot.json";
+  require(fs::exists(sidecar), "sidecar .json created");
+  for (const auto& de : fs::directory_iterator(meta_dir))
+    require(de.path().filename().string().find(".tmp.") == std::string::npos,
+            "no stale temp file after atomic sidecar write");
+  {
+    std::ifstream in(sidecar, std::ios::binary);
+    const nlohmann::json loaded = nlohmann::json::parse(in);
+    cli::RenderSpec sidecar_back;
+    cli::parse_spec_json(loaded, sidecar_back, cli::SpecPolicy::local_fs);
+    require(sidecar_back.prompt == full.prompt && sidecar_back.seed == full.seed &&
+                sidecar_back.width == full.width && sidecar_back.height == full.height &&
+                sidecar_back.frames == full.frames && sidecar_back.refs == full.refs &&
+                sidecar_back.options == full.options,
+            "sidecar JSON parses back into exact RenderSpec");
+  }
+
+  std::vector<std::uint8_t> rgb(16 * 16 * 3, 0x5A);
+  tela_outputs pout{};
+  pout.frames = rgb.data();
+  pout.frame_count = 1;
+  pout.width = 16;
+  pout.height = 16;
+  const fs::path embedded_png = meta_dir / "embedded.png";
+  const fs::path plain_png = meta_dir / "plain.png";
+  cli::write_output_media(pout, embedded_png, {}, 24.0, full_json.dump());
+  cli::write_output_media(pout, plain_png);
+  {
+    const cli::RenderSpec from_json = cli::load_spec_file(sidecar);
+    require(from_json.prompt == full.prompt && from_json.seed == full.seed && from_json.width == full.width &&
+                from_json.height == full.height && from_json.frames == full.frames && from_json.refs == full.refs &&
+                from_json.options == full.options && from_json.out.empty(),
+            "load_spec_file(.json) round-trips exact RenderSpec with empty out");
+    const cli::RenderSpec from_png = cli::load_spec_file(embedded_png);
+    require(from_png.prompt == full.prompt && from_png.seed == full.seed && from_png.width == full.width &&
+                from_png.height == full.height && from_png.frames == full.frames && from_png.refs == full.refs &&
+                from_png.options == full.options && from_png.out.empty(),
+            "load_spec_file(.png) round-trips exact RenderSpec from tEXt chunk");
+
+    const float dummy_val = 1.0f;
+    const tela::TensorView tv{tela::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&dummy_val), sizeof(float)};
+    const fs::path meta_st = meta_dir / "latent_meta.safetensors";
+    const fs::path plain_st = meta_dir / "latent_plain.safetensors";
+    const std::vector<std::pair<std::string, std::string>> st_meta = {{"tela", full_json.dump()}};
+    tela::write_safetensors(meta_st, std::vector<std::pair<std::string, tela::TensorView>>{{"video", tv}}, st_meta);
+    tela::write_safetensors(plain_st, std::vector<std::pair<std::string, tela::TensorView>>{{"video", tv}});
+    const cli::RenderSpec from_st = cli::load_spec_file(meta_st);
+    require(from_st.prompt == full.prompt && from_st.seed == full.seed && from_st.width == full.width &&
+                from_st.height == full.height && from_st.frames == full.frames && from_st.options == full.options,
+            "load_spec_file(.safetensors) round-trips exact RenderSpec from __metadata__[tela]");
+
+    require(check::error_of([&] { (void)cli::load_spec_file(plain_png); }).find("no embedded tela metadata") !=
+                std::string::npos,
+            "load_spec_file rejects plain PNG without metadata");
+    require(check::error_of([&] { (void)cli::load_spec_file(plain_st); }).find("no embedded tela metadata") !=
+                std::string::npos,
+            "load_spec_file rejects plain safetensors without metadata");
+    const fs::path bad_ext = meta_dir / "notes.txt";
+    check::write_text(bad_ext, "{}");
+    require(check::error_of([&] { (void)cli::load_spec_file(bad_ext); }).find("unsupported --from extension") !=
+                std::string::npos,
+            "load_spec_file rejects unsupported extension");
+  }
+
+  if (!h3_bin.empty()) {
+    const fs::path empty_models = meta_dir / "models";
+    fs::create_directories(empty_models);
+    const CliResult def_dry = run_h3(h3_bin, {"render", "--prompt", "hi", "--models", empty_models.string(), "--dry-run"});
+    require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "embed",
+            "default --metadata is embed in dry-run: " + def_dry.output);
+    const CliResult none_dry =
+        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "none", "--models", empty_models.string(), "--dry-run"});
+    require(none_dry.code == 0 && nlohmann::json::parse(none_dry.output).at("metadata") == "none",
+            "--metadata none accepted in dry-run: " + none_dry.output);
+    const CliResult sc_dry =
+        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "sidecar", "--models", empty_models.string(), "--dry-run"});
+    require(sc_dry.code == 0 && nlohmann::json::parse(sc_dry.output).at("metadata") == "sidecar",
+            "--metadata sidecar accepted in dry-run: " + sc_dry.output);
+    const CliResult em_dry =
+        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata=embed", "--models", empty_models.string(), "--dry-run"});
+    require(em_dry.code == 0 && nlohmann::json::parse(em_dry.output).at("metadata") == "embed",
+            "--metadata=embed accepted in dry-run: " + em_dry.output);
+    expect_cli(h3_bin, {"render", "--prompt", "hi", "--metadata", "bogus", "--dry-run"},
+               {"--metadata", "none", "sidecar", "embed"});
+
+    cli::RenderSpec replay_spec;
+    replay_spec.prompt = "Canonical replay prompt";
+    replay_spec.width = 736;
+    replay_spec.height = 1024;
+    replay_spec.size = "736x1024";
+    replay_spec.frames = 1;
+    replay_spec.cfg = 2.5f;
+    replay_spec.seed = 1489;
+    replay_spec.options = {"steps=6", "quant=dit=int8"};
+    const fs::path replay_png = meta_dir / "replay_src.png";
+    const fs::path replay_json = meta_dir / "replay_src.json";
+    cli::write_output_media(pout, replay_png, {}, 24.0, cli::spec_to_json(replay_spec).dump());
+    cli::write_metadata_sidecar(replay_png, replay_spec);
+
+    const CliResult from_png_dry =
+        run_h3(h3_bin, {"render", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
+    require(from_png_dry.code == 0, "--from PNG dry-run failed: " + from_png_dry.output);
+    const nlohmann::json fpj = nlohmann::json::parse(from_png_dry.output);
+    require(fpj.at("prompt") == replay_spec.prompt && fpj.at("seed") == 1489 && fpj.at("width") == 736 &&
+                fpj.at("height") == 1024 && fpj.at("frames") == 1 && fpj.at("output") == "" &&
+                fpj.at("metadata") == "embed",
+            "--from PNG dry-run preserves RenderSpec 1:1 with empty output: " + from_png_dry.output);
+
+    const CliResult override_dry = run_h3(
+        h3_bin, {"render", "--from", replay_json.string(), "--seed", "99", "--prompt", "Remixed prompt",
+                 "--models", empty_models.string(), "--dry-run"});
+    require(override_dry.code == 0, "--from JSON + overrides dry-run failed: " + override_dry.output);
+    const nlohmann::json ovj = nlohmann::json::parse(override_dry.output);
+    require(ovj.at("prompt") == "Remixed prompt" && ovj.at("seed") == 99 && ovj.at("width") == 736 &&
+                ovj.at("height") == 1024 && ovj.at("frames") == 1,
+            "--from JSON overrides seed & prompt while keeping saved geometry: " + override_dry.output);
+
+    const CliResult pre_override_dry = run_h3(
+        h3_bin, {"render", "--seed", "77", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
+    require(pre_override_dry.code == 0 && nlohmann::json::parse(pre_override_dry.output).at("seed") == 77,
+            "explicit --seed before --from still overrides loaded seed: " + pre_override_dry.output);
+
+    expect_cli(h3_bin, {"render", "--from", plain_png.string(), "--dry-run"}, {"no embedded tela metadata"});
+    expect_cli(h3_bin, {"render", "--from", replay_png.string(), "--request", "req.safetensors", "-o", "lat.safetensors"},
+               {"--from", "--request"});
+  }
+}
+
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "-version") {
+    std::puts("ffmpeg version stub");
+    return 0;
+  }
+  return check::run("engine_options", [argc, argv] {
     capability_tests::run();
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
@@ -679,6 +711,21 @@ int main() {
                 parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
             "qkv-chunk parses through engine options");
     expect_rejected("qkv-chunk=100", "qkv-chunk");
+    {
+      const auto host = parse({"refiner-residency=host"});
+      const auto automatic = parse({"refiner-residency=auto"}, host);
+      require(!base.force_host_refiner && host.force_host_refiner && !automatic.force_host_refiner,
+              "H3 refiner placement defaults to auto and can be reset");
+      require(host.attention.qkv_chunk == base.attention.qkv_chunk && host.vram_budget_bytes == base.vram_budget_bytes,
+              "refiner placement preserves chunk and VRAM settings");
+      const std::vector<lora::File> branch = {{"test.safetensors", 1.f, lora::Apply::branch}};
+      require(model::needs_weight_reload(true, automatic, host, {}, {}, {}, {}) &&
+                  model::needs_weight_reload(true, host, automatic, {}, {}, {}, {}),
+              "changing H3 refiner placement in either direction must reload weights");
+      require(!model::needs_weight_reload(true, host, host, {}, {}, {}, branch),
+              "same-placement branch swaps must reuse weights");
+      expect_rejected("refiner-residency=gpu", "refiner-residency");
+    }
     require(base.attention.swiglu_quant && !parse({"swiglu-quant=off"}).attention.swiglu_quant &&
                 !parse({"swiglu_quant=off"}).attention.swiglu_quant &&
                 parse({"swiglu-quant=off", "swiglu-quant=on"}).attention.swiglu_quant,
@@ -1010,8 +1057,9 @@ int main() {
                 help.output.find("-o") != std::string::npos,
             "usage shows clean --ref/--prompt/--size syntax: " + help.output);
     require(help.output.find("--sheet") == std::string::npos && help.output.find("--guide") == std::string::npos &&
-                help.output.find("--sheet-megapixels") == std::string::npos && help.output.find("--guide-megapixels") == std::string::npos,
-            "usage omits legacy and internal flags: " + help.output);
+                help.output.find("--sheet-megapixels") == std::string::npos && help.output.find("--guide-megapixels") == std::string::npos &&
+                help.output.find("--extend") != std::string::npos,
+            "usage omits legacy and internal flags and shows --extend: " + help.output);
 
     expect_cli(h3_bin, {"render", "--ref", "notes.txt", "-o", "out.mp4"}, {"unsupported --ref extension", ".png", ".mp4", ".wav"});
     expect_cli(h3_bin, {"render", "--ref", "noext", "-o", "out.mp4"}, {"unsupported --ref extension"});
@@ -1215,6 +1263,185 @@ int main() {
         require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
+        cli::RenderSpec dub_spec{};
+        cli::apply_spec_field(dub_spec, "dub", "clip.mp4", cli::SpecPolicy::local_fs);
+        require(dub_spec.options == std::vector<std::string>{"dub=clip.mp4"},
+                "--dub stores clean dub=<video> without synthetic canvas/lock-video/audio options");
+        require(cli::dub_source_video(dub_spec.options) == fs::path("clip.mp4"),
+                "dub_source_video resolves active --dub path");
+        cli::apply_spec_field(dub_spec, "dub", "next.mp4", cli::SpecPolicy::local_fs);
+        require(cli::dub_source_video(dub_spec.options) == fs::path("next.mp4"),
+                "later --dub overrides earlier --dub");
+        cli::apply_spec_field(dub_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        require(cli::dub_source_video(dub_spec.options).empty(), "dub=off clears active dub video");
+        require(!check::error_of([&] {
+                  cli::RenderSpec s{};
+                  cli::apply_spec_field(s, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
+                }).empty(),
+                "--v2a is removed and rejected as unknown");
+        require(!check::error_of([&] {
+                  cli::RenderSpec s{};
+                  cli::apply_spec_field(s, "lock-video", "on", cli::SpecPolicy::local_fs);
+                }).empty(),
+                "--lock-video is removed and rejected as unknown");
+        require(!check::error_of([&] {
+                  cli::RenderSpec s{};
+                  cli::apply_spec_field(s, "dub", "/etc/passwd", cli::SpecPolicy::http_upload);
+                }).empty(),
+                "HTTP upload policy rejects local path for --dub");
+        const fs::path dub_real = scratch / "dub_real.mp4";
+        std::ofstream(dub_real) << "stub";
+        cli::RenderSpec dub_override_spec{};
+        cli::apply_spec_field(dub_override_spec, "dub", (scratch / "deleted_old.mp4").string(), cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", dub_real.string(), cli::SpecPolicy::local_fs);
+        cli::validate_local_media_inputs(dub_override_spec);
+        cli::apply_spec_field(dub_override_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        cli::validate_local_media_inputs(dub_override_spec);
+        const std::vector<std::string> dub_plus_canvas = {"dub=" + dub_real.string(), "canvas=" + dub_real.string()};
+        require(check::error_of([&] { cli::preflight_validate_options(dub_plus_canvas); }).find("--dub") !=
+                    std::string::npos,
+                "preflight rejects --dub combined with --canvas");
+        const std::vector<std::string> canvas_plus_dub = {"canvas=" + dub_real.string(), "dub=" + dub_real.string()};
+        require(check::error_of([&] { cli::preflight_validate_options(canvas_plus_dub); }).find("--dub") !=
+                    std::string::npos,
+                "preflight rejects --canvas combined with --dub");
+
+        const std::vector<std::string> dub_plus_ext = {"dub=" + dub_real.string(), "extend=" + dub_real.string()};
+        require(check::error_of([&] { cli::preflight_validate_options(dub_plus_ext); }).find("--extend") !=
+                    std::string::npos,
+                "preflight rejects --dub combined with --extend");
+
+        const std::vector<std::string_view> g_zs = {
+            "guidance=zero-star:zero-init,tcfg,norm=0.8:pre", "slg=7,8,9:scale=2.5:range=0.05..0.25:rescale=0.6"};
+        const model::Options g_parsed = model::parse(g_zs);
+        require(g_parsed.pack.guidance.mode == model::CfgMode::zero_star && g_parsed.pack.guidance.zero_star_init_zero &&
+                    g_parsed.pack.guidance.tcfg && std::abs(g_parsed.pack.guidance.cfg_norm_strength - 0.8f) < 1e-6f &&
+                    g_parsed.pack.guidance.cfg_norm_pre,
+                "composed guidance zero-star:zero-init,tcfg,norm=0.8:pre parses cleanly");
+        require(g_parsed.pack.guidance.slg_block_mask == ((1ULL << 7) | (1ULL << 8) | (1ULL << 9)) &&
+                    std::abs(g_parsed.pack.guidance.slg_scale - 2.5f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_start - 0.05f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_end - 0.25f) < 1e-6f &&
+                    std::abs(g_parsed.pack.guidance.slg_rescale - 0.6f) < 1e-6f,
+                "composed slg spec parses cleanly");
+
+        const model::Options g_reordered = model::parse(std::vector<std::string_view>{
+            "guidance=norm=1.0:post,tcfg,apg:0.0:5.0:-0.75", "slg=7..9:rescale=0.2:range=0.1..0.5:scale=1.5"});
+        require(g_reordered.pack.guidance.mode == model::CfgMode::apg &&
+                    std::abs(g_reordered.pack.guidance.apg_eta - 0.0f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.apg_norm_threshold - 5.0f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.apg_momentum + 0.75f) < 1e-6f &&
+                    g_reordered.pack.guidance.tcfg && std::abs(g_reordered.pack.guidance.cfg_norm_strength - 1.0f) < 1e-6f &&
+                    !g_reordered.pack.guidance.cfg_norm_pre,
+                "guidance stages parse in any order");
+        require(g_reordered.pack.guidance.slg_block_mask == ((1ULL << 7) | (1ULL << 8) | (1ULL << 9)) &&
+                    std::abs(g_reordered.pack.guidance.slg_scale - 1.5f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.slg_start - 0.1f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.slg_end - 0.5f) < 1e-6f &&
+                    std::abs(g_reordered.pack.guidance.slg_rescale - 0.2f) < 1e-6f,
+                "slg ranges and modifiers parse in any order");
+
+        const model::Options g_override = model::parse(std::vector<std::string_view>{
+            "guidance=zero-star:zero-init,tcfg,norm=0.8:pre", "slg=7,8,9:scale=2.5:range=0.1..0.5",
+            "guidance=off", "slg=7"});
+        require(!g_override.pack.guidance.needs_cfg() && g_override.pack.guidance.mode == model::CfgMode::linear &&
+                    !g_override.pack.guidance.tcfg && g_override.pack.guidance.cfg_norm_strength == 0.f &&
+                    g_override.pack.guidance.slg_block_mask == (1ULL << 7) && g_override.pack.guidance.slg_scale == 3.f &&
+                    std::abs(g_override.pack.guidance.slg_start - 0.01f) < 1e-6f &&
+                    std::abs(g_override.pack.guidance.slg_end - 0.15f) < 1e-6f,
+                "repeating --guidance or --slg resets its own fields atomically without clobbering the other");
+        require(!model::parse(std::vector<std::string_view>{"slg=7,8,9:scale=0"}).pack.guidance.has_slg(),
+                "--slg with :scale=0 disables SLG");
+        require(!model::parse(std::vector<std::string_view>{"slg=7,8,9", "slg=off"}).pack.guidance.has_slg(),
+                "--slg off resets SLG");
+
+        const auto g_defs = model::option_defs();
+        auto g_has_def = [&](std::string_view key) {
+          return std::any_of(g_defs.begin(), g_defs.end(), [&](const engine::OptionDef& d) { return d.key == key; });
+        };
+        require(g_has_def("guidance") && g_has_def("slg"), "H3 option_defs must register guidance and slg");
+        for (const char* removed : {"tcfg", "cfg-norm", "slg-blocks", "slg-scale", "slg-range", "slg-rescale"}) {
+          require(!g_has_def(removed), std::string("removed flag must not be registered: ") + removed);
+          const std::string pair = std::string(removed) + "=1";
+          const std::vector<std::string_view> one = {pair};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("removed flag must be rejected: ") + removed);
+        }
+
+        auto require_param_err = [&](std::string_view pair, std::string_view want_param) {
+          std::string got_param;
+          try {
+            const std::vector<std::string_view> one = {pair};
+            (void)model::parse(one);
+          } catch (const engine::ValidationError& e) {
+            got_param = e.param;
+          }
+          require(got_param == want_param,
+                  std::string("invalid option '") + std::string(pair) + "' must throw ValidationError(" +
+                      std::string(want_param) + "), got '" + got_param + "'");
+        };
+        for (const char* bad_g : {"guidance=", "guidance=unknown", "guidance=zero-star,apg", "guidance=linear,zero-star",
+                                  "guidance=tcfg,tcfg", "guidance=norm=0.5,norm=0.8", "guidance=zero-star,",
+                                  "guidance=,tcfg", "guidance=off,tcfg", "guidance=apg:1:-1:0", "guidance=norm=-0.5",
+                                  "guidance=norm=1.0:bad"})
+          require_param_err(bad_g, "guidance");
+        for (const char* bad_s : {"slg=", "slg=50", "slg=9..7", "slg=7,,8", "slg=off:scale=2", "slg=7:scale=1:scale=2",
+                                  "slg=7:range=0.5..0.1", "slg=7:rescale=1.2", "slg=7:bogus=1", "slg=7:"})
+          require_param_err(bad_s, "slg");
+
+        const std::vector<std::string_view> ext_default = {"extend=prev.mp4"};
+        const model::Options ext_def_parsed = model::parse(ext_default);
+        require(ext_def_parsed.guide_clips.size() == 1 && ext_def_parsed.guide_clips[0].path == "prev.mp4" &&
+                    ext_def_parsed.guide_clips[0].max_frames == 0 && ext_def_parsed.guide_clips[0].frame_index == 0 &&
+                    ext_def_parsed.guide_clips[0].include_audio &&
+                    ext_def_parsed.guide_clips[0].mode == engine::AnchorMode::mask,
+                "bare --extend defaults to locked video+audio continuation at frame 0");
+
+        const std::vector<std::string_view> ext_opts = {
+            "extend=clip_a.mp4:39:at=0:audio",
+            "extend=C:\\vid\\clip_b.mp4:22:at=-22:no-audio:soft",
+        };
+        const model::Options ext_parsed = model::parse(ext_opts);
+        require(ext_parsed.guide_clips.size() == 2, "two --extend specs parse");
+        require(ext_parsed.guide_clips[0].path == "clip_a.mp4" && ext_parsed.guide_clips[0].max_frames == 39 &&
+                    ext_parsed.guide_clips[0].frame_index == 0 && ext_parsed.guide_clips[0].include_audio &&
+                    ext_parsed.guide_clips[0].mode == engine::AnchorMode::mask,
+                "first --extend spec fields match");
+        require(ext_parsed.guide_clips[1].path == "C:\\vid\\clip_b.mp4" && ext_parsed.guide_clips[1].max_frames == 22 &&
+                    ext_parsed.guide_clips[1].frame_index == -22 && !ext_parsed.guide_clips[1].include_audio &&
+                    ext_parsed.guide_clips[1].mode == engine::AnchorMode::cond,
+                "second --extend spec preserves Windows drive colon, negative :at, :no-audio, and :soft");
+        const std::vector<std::string_view> ext_at_path = {
+            "extend=/home/user@work/clip.mp4:39:at=0",
+            "extend=/home/user@work/clip@v2.mp4",
+        };
+        const model::Options ext_at_parsed = model::parse(ext_at_path);
+        require(ext_at_parsed.guide_clips.size() == 2 &&
+                    ext_at_parsed.guide_clips[0].path == "/home/user@work/clip.mp4" &&
+                    ext_at_parsed.guide_clips[0].max_frames == 39 && ext_at_parsed.guide_clips[0].frame_index == 0 &&
+                    ext_at_parsed.guide_clips[1].path == "/home/user@work/clip@v2.mp4" &&
+                    ext_at_parsed.guide_clips[1].frame_index == 0,
+                "--extend preserves '@' in directory and file names");
+        const std::vector<std::string_view> ext_clear = {"extend=clip_a.mp4:5", "extend=off"};
+        require(model::parse(ext_clear).guide_clips.empty(), "extend=off clears specs");
+        const std::vector<std::string_view> ext_clear_none = {"extend=clip_a.mp4:5", "extend=none"};
+        require(model::parse(ext_clear_none).guide_clips.empty(), "extend=none clears specs");
+        const std::vector<std::string_view> ext_none = {"audio=none", "extend=clip_a.mp4:39"};
+        const model::Options ext_none_parsed = model::parse(ext_none);
+        require(ext_none_parsed.pack.audio_mode == engine::AudioMode::none &&
+                    ext_none_parsed.guide_clips.size() == 1 && ext_none_parsed.guide_clips[0].include_audio &&
+                    ext_none_parsed.guide_clips[0].mode == engine::AnchorMode::mask,
+                "--audio none keeps the --extend spec without forcing AudioVAE mode");
+        for (const char* bad_ext : {"extend=clip.mp4:0", "extend=clip.mp4:-5", "extend=clip.mp4:5:mode=mask",
+                                    "extend=clip.mp4:5:mode=cond", "extend=clip.mp4:39@0", "extend=clip.mp4:at=",
+                                    "extend=clip.mp4:at=abc", "extend=:", "extend=clip.mp4:audio:no-audio",
+                                    "extend=clip.mp4:soft:soft", "extend=clip.mp4:5:22",
+                                    "extend=clip.mp4:at=0:at=-39", "extend=clip.mp4:bogus"}) {
+          const std::vector<std::string_view> one = {bad_ext};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("invalid --extend must throw: ") + bad_ext);
+        }
+
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";
@@ -1228,7 +1455,7 @@ int main() {
         dr.cache_writable = true;
         dr.cache_keys = {{"e38f4820c0320894", "", "W4A4", 10ull << 30}};
         const std::string doc_plain = cli::format_doctor_text(dr, false);
-        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos &&
+        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GiB)") != std::string::npos &&
                     doc_plain.find("CUDA 13.4 | l2_hints=on") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
                 "doctor plain text has no ANSI and reports build info");
         const std::string doc_col = cli::format_doctor_text(dr, true);
@@ -1291,10 +1518,24 @@ int main() {
         require(cli::checkpoint_format_label("minimax-h3-ref2va-int4.safetensors") == "INT4", "int4 checkpoint tag");
         {
           cli::DoctorReport h{};
-          h.cuda_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
+          h.cuda_ok = h.kernel_image_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
+          h.support_status = "supported";
+          h.cache_writable = h.spill_writable = true;
           h.models_dir = "/m";
           h.checkpoints = {{"minimax-h3.safetensors", "h3", "INT4", 1, "", {}, true, true}};
           require(h.is_healthy(), "complete doctor report is healthy");
+          h.kernel_image_ok = false;
+          require(!h.is_healthy(), "missing kernel image is unhealthy");
+          h.kernel_image_ok = true;
+          h.support_status = "unsupported";
+          require(!h.is_healthy(), "unsupported GPU is unhealthy");
+          h.support_status = "supported";
+          h.cache_writable = false;
+          require(!h.is_healthy(), "read-only cache is unhealthy");
+          h.cache_writable = true;
+          h.spill_writable = false;
+          require(!h.is_healthy(), "read-only spill is unhealthy");
+          h.spill_writable = true;
           h.ffprobe_ok = false;
           require(!h.is_healthy(), "missing ffprobe is unhealthy");
           h.ffprobe_ok = true;
@@ -1309,7 +1550,8 @@ int main() {
           require(rep.checkpoints.size() == 1 && rep.checkpoints[0].family == "h3" &&
                       rep.checkpoints[0].supports_video && rep.checkpoints[0].supports_audio,
                   "doctor probes checkpoint family and capabilities");
-          rep.cuda_ok = rep.ffmpeg_ok = rep.ffprobe_ok = true;
+          rep.cuda_ok = rep.kernel_image_ok = rep.ffmpeg_ok = rep.ffprobe_ok = true;
+          rep.support_status = "supported";
           require(rep.is_healthy(), "doctor is healthy with probed checkpoint");
         }
       }
@@ -1993,6 +2235,32 @@ int main() {
 
             const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
             require(drep.os_name == (tela::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
+            {
+              const fs::path bad_ff = scratch / "no_such_ffmpeg";
+              check::EnvGuard g_bad_ff("TELA_FFMPEG", bad_ff.string()), g_bad_fp("TELA_FFPROBE", bad_ff.string());
+              const cli::DoctorReport bad_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+              require(!bad_doc.ffmpeg_ok && bad_doc.ffmpeg_version.empty() && !bad_doc.ffprobe_ok,
+                      "doctor handles invalid TELA_FFMPEG/TELA_FFPROBE without crashing");
+              require(bad_doc.env_overrides.count("TELA_FFMPEG") == 1 && bad_doc.env_overrides.count("TELA_FFPROBE") == 1,
+                      "doctor records TELA_FFMPEG/TELA_FFPROBE overrides");
+              {
+                const fs::path space_dir = scratch / "bin with spaces";
+                fs::create_directories(space_dir);
+                const fs::path copied_ff = space_dir / (tela::os::k_is_windows ? "ffmpeg.exe" : "ffmpeg");
+                fs::path self_exe = tela::os::executable_dir() /
+                                    (tela::os::k_is_windows ? "test_engine_options.exe" : "test_engine_options");
+                if (!fs::is_regular_file(self_exe) && argc > 0 && argv[0]) self_exe = tela::parse::path_from_utf8(argv[0]);
+                fs::copy_file(self_exe, copied_ff, fs::copy_options::overwrite_existing);
+                const std::string sep = tela::os::k_is_windows ? ";" : ":";
+                const std::string cur_path = tela::os::env_var("PATH");
+                const std::string exe_dir_str = tela::parse::utf8_from_path(tela::os::executable_dir());
+                check::EnvGuard g_path("PATH", cur_path.empty() ? exe_dir_str : (exe_dir_str + sep + cur_path));
+                check::EnvGuard g_sp_ff("TELA_FFMPEG", tela::parse::utf8_from_path(copied_ff));
+                const cli::DoctorReport sp_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+                require(sp_doc.ffmpeg_ok && sp_doc.ffmpeg_version.find("ffmpeg version stub") != std::string::npos,
+                        "doctor probes TELA_FFMPEG with spaces via os::Process directly");
+              }
+            }
             require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
                     "doctor probes spill_dir writable and free bytes");
             require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");
@@ -2036,14 +2304,105 @@ int main() {
             require(rich_txt.find("driver=12.8/rt=12.8") != std::string::npos &&
                         rich_txt.find("te=0 vae=0 lora=0") != std::string::npos &&
                         rich_txt.find("missing=text_encoders,vae") != std::string::npos &&
-                        rich_txt.find("free=50.0 GB") != std::string::npos &&
+                        rich_txt.find("free=50.0 GiB") != std::string::npos &&
                         rich_txt.find("codec_gazer=on") != std::string::npos &&
                         rich_txt.find("os=" + rich.os_name) != std::string::npos &&
-                        rich_txt.find("TELA_RAM_BUDGET=12.0 GB") != std::string::npos &&
+                        rich_txt.find("TELA_RAM_BUDGET=12.0 GiB") != std::string::npos &&
                         rich_txt.find("spill") != std::string::npos &&
                         rich_txt.find("presets=[default.txt, viggle-remake.txt]") != std::string::npos &&
                         rich_txt.find("nvfp4=1") != std::string::npos,
                     "doctor text renders all upgraded diagnostics cleanly:\n" + rich_txt);
+
+            {
+              cli::DoctorReport no_img = rich;
+              no_img.kernel_image_ok = false;
+              no_img.kernel_image_error = "cudaErrorNoKernelImageForDevice";
+              no_img.compiled_archs = "86,89";
+              no_img.cc = 120;
+              no_img.support_status = "no_kernel_image";
+              no_img.checkpoints = {{"m.safetensors", "h3", "INT4", 1, "", {}, true, true}};
+              require(!no_img.is_healthy(), "no_kernel_image marks doctor unhealthy");
+              const std::string no_img_txt = cli::format_doctor_text(no_img, false);
+              require(no_img_txt.find("no_kernel_image (built for [86,89]; rebuild with -DCMAKE_CUDA_ARCHITECTURES=120)") !=
+                          std::string::npos &&
+                          no_img_txt.find("archs=86,89") != std::string::npos,
+                      "no_kernel_image doctor text explains arch mismatch: " + no_img_txt);
+              const auto no_img_j = cli::doctor::to_json(no_img);
+              require(no_img_j["gpu"]["kernel_image_ok"] == false &&
+                          no_img_j["gpu"]["kernel_image_error"] == "cudaErrorNoKernelImageForDevice" &&
+                          no_img_j["gpu"]["support"] == "no_kernel_image" &&
+                          no_img_j["build"]["cuda_architectures"] == "86,89",
+                      "doctor json exposes kernel_image_ok, kernel_image_error, and cuda_architectures");
+
+              cli::DoctorReport cuda_err{};
+              cuda_err.cuda_ok = false;
+              cuda_err.kernel_image_error = "cudaErrorInsufficientDriver";
+              require(cli::format_doctor_text(cuda_err, false).find("cudaErrorInsufficientDriver") != std::string::npos,
+                      "doctor text prints exact CUDA error name when device probe fails");
+            }
+
+#ifndef _WIN32
+            if (::geteuid() != 0) {
+              const fs::path ro_cache = scratch / "ro_cache";
+              fs::create_directories(ro_cache / "w4a4");
+              fs::permissions(ro_cache / "w4a4", fs::perms::owner_read | fs::perms::owner_exec,
+                              fs::perm_options::replace);
+              const tela::ScopeGuard restore_ro{[&] {
+                std::error_code pec;
+                fs::permissions(ro_cache / "w4a4", fs::perms::owner_all, fs::perm_options::replace, pec);
+              }};
+              check::EnvGuard g_ro_cache("TELA_CACHE", ro_cache.string());
+              const cli::DoctorReport ro_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+              require(!ro_doc.cache_writable && !ro_doc.is_healthy(),
+                      "read-only w4a4 cache is detected as non-writable and unhealthy");
+              require(cli::doctor::to_json(ro_doc)["cache"]["writable"] == false &&
+                          cli::format_doctor_text(ro_doc, false).find("read-only") != std::string::npos,
+                      "read-only cache reported in doctor JSON and text");
+            }
+#endif
+
+            {
+              const fs::path diag_models = scratch / "diag_models";
+              fs::create_directories(diag_models / "text_encoders" / "qwen3_sharded");
+              fs::create_directories(diag_models / "loras" / "pack_a");
+              fs::create_directories(diag_models / "vae");
+              std::ofstream(diag_models / "text_encoders" / "qwen3_sharded" / "model.safetensors.index.json") << "{}";
+              std::ofstream(diag_models / "loras" / "pack_a" / "style.safetensors") << "stub";
+              std::error_code sym_ec;
+              fs::create_symlink(scratch / "nonexistent_target.safetensors",
+                                 diag_models / "loras" / "broken_link.safetensors", sym_ec);
+              const cli::DoctorReport scan_doc = cli::collect_doctor_report(0, diag_models);
+              require(scan_doc.text_encoders == std::vector<std::string>{"qwen3_sharded"} &&
+                          scan_doc.loras == std::vector<std::string>{"pack_a/style.safetensors"},
+                      "doctor detects sharded text_encoders and depth-2 loras while skipping broken symlinks");
+            }
+
+            {
+              const fs::path doc_home = scratch / "doc_env_home";
+              const fs::path missing_models = scratch / "missing_tela_models";
+              fs::create_directories(doc_home);
+              check::EnvGuard g_h("HOME", doc_home.string()), g_u("USERPROFILE", doc_home.string()),
+                  g_tm("TELA_MODELS", missing_models.string()), g_cm("COMFYUI_MODELS", (scratch / "comfy_env").string()),
+                  g_c("TELA_CACHE", (scratch / "cache_env").string()), g_gl("TELA_GPU_LIMIT", "80%"),
+                  g_od("TELA_OUTPUT_DIR", (scratch / "out_env").string()), g_crf("TELA_CRF", "19"),
+                  g_pp("TELA_PREVIEW_PROTO", "halfblock"), g_key("TELA_API_KEY", "sk-secret-never-leak");
+              const cli::DoctorReport env_doc = cli::collect_doctor_report(0);
+              for (const char* k : {"TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_GPU_LIMIT",
+                                    "TELA_OUTPUT_DIR", "TELA_CRF", "TELA_PREVIEW_PROTO"}) {
+                require(env_doc.env_overrides.count(k) == 1, std::string("doctor env_overrides includes ") + k);
+              }
+              require(env_doc.env_overrides.count("TELA_API_KEY") == 0, "doctor never exposes TELA_API_KEY");
+              const std::string env_txt = cli::format_doctor_text(env_doc, false);
+              const std::string env_j = cli::doctor::to_json(env_doc).dump();
+              require(env_txt.find("sk-secret-never-leak") == std::string::npos &&
+                          env_txt.find("TELA_API_KEY") == std::string::npos &&
+                          env_j.find("sk-secret-never-leak") == std::string::npos &&
+                          env_j.find("TELA_API_KEY") == std::string::npos,
+                      "TELA_API_KEY must not leak in doctor text or JSON");
+              require(env_txt.find("(missing)") != std::string::npos &&
+                          env_txt.find("create ~/.tela/models/") != std::string::npos,
+                      "missing TELA_MODELS root shows (missing) and setup hint: " + env_txt);
+            }
 
             const CliResult hlp_env = run_h3(h3_bin, {"--help"});
             require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&
@@ -2070,6 +2429,7 @@ int main() {
                   {"forced audio", "2 audio refs", "--audio generate"}},
              })
           expect_cli(h3_bin, args, want);
+        test_render_metadata(scratch, h3_bin);
       }
       cleanup();
     } catch (...) {

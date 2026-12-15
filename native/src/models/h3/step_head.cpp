@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "models/common/sampler.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "models/h3/lora_policy.h"
@@ -161,7 +162,7 @@ PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float 
 }
 
 PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
-  const std::string root = ckpt.has("adaln_t_table") ? "" : "model.diffusion_model.";
+  const std::string root(detect_h3_root(ckpt));
   has_audio = ckpt.has(root + "audio_patch_proj.weight");
   auto rows_of = [&](std::string_view rel) -> std::int64_t {
     const std::string full = root + std::string(rel);
@@ -175,6 +176,11 @@ PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
 void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& checkpoint,
                           std::span<const lora::File> eff_loras, const std::filesystem::path& dwd_adapter,
                           const std::filesystem::path& overlay) {
+  if (!dwd_adapter.empty() && is_unpruned_adaln_checkpoint(ckpt)) {
+    throw std::runtime_error(std::format(
+        "{}: --dwd-adapter ({}) requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`",
+        checkpoint.filename().string(), dwd_adapter.filename().string()));
+  }
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
   const auto streams = basis_streams(has_audio);

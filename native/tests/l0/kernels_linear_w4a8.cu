@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "test_gpu_utils.h"
@@ -210,6 +211,7 @@ int main(int argc, char** argv) {
       check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
       check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
     } else {
+      require(gpu::read(0).cc < 86, "w4a8 multiply_swiglu_quantize g=256 must be supported on sm_86+");
       std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < 100992 B)\n");
     }
     check_w4a8_vs_w4a4_accuracy_gain(rng);

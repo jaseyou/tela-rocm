@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "core/fetch.h"
 #include "core/parse.h"
 #include "engine/options.h"
 
@@ -101,6 +102,8 @@ int run(const std::vector<std::string>& args) {
     } else if (key == "size") {
       const std::string val = need(key, eq);
       req.options.push_back("megapixels=" + std::to_string(parse_size_mp("--size", val)));
+    } else if (key == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else {
       const std::string val = eq ? *eq : (i < args.size() && !args[i].starts_with("-") ? args[i++] : "");
       req.options.push_back(val.empty() ? key : (key + "=" + val));

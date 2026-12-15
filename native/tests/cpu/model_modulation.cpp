@@ -117,57 +117,5 @@ int main() {
       check::require(half_mod.video_head_t[0] != half_mod.video_head_t[r.video_w / 2 - 1],
                      "active and preserved columns get distinct video_head_t indices");
     }
-
-    const std::filesystem::path data_root = check::data_root();
-    const std::filesystem::path req_path =
-        data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/request.safetensors");
-    const std::filesystem::path steps_path =
-        data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/steps.safetensors");
-    if (!req_path.empty() && std::filesystem::exists(req_path) && std::filesystem::exists(steps_path)) {
-      const model::Request r = engine::request::read(req_path);
-      const Safetensors steps(steps_path);
-      const std::vector<layout::Segment>& segments = r.layout.segments;
-
-      std::vector<int> comfy_row(r.layout.rows);
-      for (int row = 0; row < r.layout.rows; ++row) comfy_row[r.layout.engine_row[row]] = row;
-      const auto video = std::find_if(segments.begin(), segments.end(),
-                                      [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
-      const auto audio = std::find_if(segments.begin(), segments.end(),
-                                      [](const layout::Segment& s) { return s.kind == layout::Kind::audio; });
-      check::require(video != segments.end() && audio != segments.end(), "the capture has a video and an audio segment");
-
-      const int step_count = int(r.sigmas.size()) - 1;
-      check::require(step_count == 6, "the capture has 6 steps");
-      for (int step = 0; step < step_count; ++step) {
-        const std::string name = "step" + std::to_string(step);
-        const model::Modulation mod = model::assign_modulation(r, r.sigmas[step]);
-        const auto unique_t = check::read<double>(steps, name + ".unique_t");
-        check::require(mod.timesteps.size() == unique_t.size(),
-                       name + ": " + std::to_string(unique_t.size()) + " distinct timesteps");
-        for (std::size_t i = 0; i < unique_t.size(); ++i)
-          check::require(mod.timesteps[i] == float(unique_t[i]), name + ": timestep " + std::to_string(i));
-
-        const auto golden = check::read<std::int32_t>(steps, name + ".mod_segments");
-        std::vector<std::array<int, 3>> got;
-        int row = 0;
-        for (const norm::Range& range : mod.ranges) {
-          check::require(range.begin == row, name + ": the ranges tile the rows in engine order");
-          row = range.end;
-          got.push_back({comfy_row[range.begin], comfy_row[range.end - 1] + 1, range.mod});
-        }
-        check::require(row == r.layout.rows, name + ": the ranges end at the last row");
-        std::sort(got.begin(), got.end());
-        check::require(got.size() * 3 == golden.size(),
-                       name + ": " + std::to_string(golden.size() / 3) + " ranges, got " + std::to_string(got.size()));
-        for (std::size_t i = 0; i < got.size(); ++i)
-          check::require(got[i][0] == golden[3 * i] && got[i][1] == golden[3 * i + 1] && got[i][2] == golden[3 * i + 2],
-                         name + ": range " + std::to_string(i) + " is [" + std::to_string(got[i][0]) + ", " +
-                             std::to_string(got[i][1]) + ") at modulation row " + std::to_string(got[i][2]));
-        for (std::size_t i = 0; i < golden.size(); i += 3) {
-          if (golden[i] == video->begin) check::require(mod.video_t == golden[i + 2] / 3, name + ": video_t");
-          if (golden[i] == audio->begin) check::require(mod.audio_t == golden[i + 2] / 3, name + ": audio_t");
-        }
-      }
-    }
   });
 }

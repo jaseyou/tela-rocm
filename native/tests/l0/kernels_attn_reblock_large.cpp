@@ -5,6 +5,7 @@
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/reblock.h"
+#include "kernels/attn/spark/reblock_project.h"
 #include "reblock_probe.h"
 #include "test_gpu_utils.h"
 
@@ -317,7 +318,8 @@ void test_reblock_chunked_large(bool fast) {
 }
 
 void test_centered_covariance_factor() {
-  constexpr int tokens = 2048, heads = 2;
+  require(attn::detail::factor_smem_bytes() + 2 * sizeof(float) <= 64 * 1024, "factor exceeds 64 KiB per block");
+  constexpr int tokens = 33 * attn::tile, heads = 2;
   std::vector<__nv_bfloat16> hq_shift(std::size_t(tokens) * heads * k_dim), hq_const(hq_shift.size());
   Rng rng{0x5005ULL};
   for (int h = 0; h < heads; ++h) {
@@ -350,6 +352,16 @@ void test_centered_covariance_factor() {
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const auto f1 = df1.download(), fc = dfc.download();
+  std::vector<__nv_bfloat16> packed(samples.size() * heads * k_dim);
+  for (std::size_t i = 0; i < samples.size(); ++i)
+    std::copy_n(hq_shift.data() + std::size_t(samples[i]) * heads * k_dim, heads * k_dim,
+                packed.data() + i * heads * k_dim);
+  DeviceBuf<__nv_bfloat16> dq_packed(packed);
+  attn::detail::launch_factor_samples(dq_packed.ptr, dom, df1.ptr, nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const auto sampled = df1.download();
+  require(std::memcmp(f1.data(), sampled.data(), f_elems * sizeof(__nv_bfloat16)) == 0,
+          "sampled and direct factors disagree");
   const int count = int(samples.size());
   double diff_sq = 0.0, ref_sq = 0.0;
   for (int h = 0; h < heads; ++h) {

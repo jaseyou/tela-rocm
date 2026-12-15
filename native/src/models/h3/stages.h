@@ -71,10 +71,24 @@ struct Sound {
   std::vector<AudioTrack> standalone_refs;
   AudioTrack target;
 };
+enum class AnchorMode : std::uint8_t { cond, mask };
+
+struct GuideClipSpec {
+  std::filesystem::path path;
+  int max_frames = 0;
+  int frame_index = 0;
+  bool include_audio = true;
+  AnchorMode mode = AnchorMode::mask;
+  bool operator==(const GuideClipSpec&) const = default;
+};
+
 struct Keyframe {
   int frame_index = 0;
   std::vector<float> latent;
   int t = 1, h = 0, w = 0;
+  std::vector<float> audio_latent;
+  int audio_t = 0;
+  bool is_mask_bridge = false;
 };
 struct KeyframeInputs {
   tela_picture first{};
@@ -145,6 +159,10 @@ struct PackSettings {
   double megapixels = 0.92;
   double guide_megapixels = 0.23;
   bool has_explicit_guide_megapixels = false;
+  bool has_explicit_megapixels = false;
+  // First --extend clip WxH
+  // 0 = not probed yet
+  int extend_width = 0, extend_height = 0;
   std::optional<double> sheet_megapixels;
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;
@@ -159,6 +177,8 @@ struct PackSettings {
   int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+  bool is_lock_video = false;
+  model::GuidanceConfig guidance;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {
@@ -201,6 +221,7 @@ struct Geometry {
   std::vector<SheetGeometry> sheets;
   bool has_first_frame = false;
   bool has_last_frame = false;
+  bool extend_canvas_inherited = false;
   bool is_remake = false;
   AudioMode audio_mode = AudioMode::forced;
   int visual_refmod_count = 0;
@@ -264,6 +285,11 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
                           bool has_canvas_audio_latent = false);
 
 Geometry geometry(const tela_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
+// --extend may inherit WxH
+// without an explicit --size/--canvas
+inline bool extend_geometry_is_inherited(const PackSettings& settings) {
+  return settings.extend_width > 0 && settings.extend_height > 0 && !settings.has_explicit_megapixels;
+}
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
@@ -366,15 +392,18 @@ class Codecs {
   Sound encode_sound(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::pair<std::vector<float>, int> encode_audio_ref(const float* pcm, int samples, int channels, int rate,
                                                       Arena& arena, cudaStream_t stream);
+  std::vector<float> encode_audio_ref_aligned(const float* pcm, int samples, int channels, int rate, int want_steps,
+                                              Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
-                                   AudioWindow audio_window = {}) const;
+                                   AudioWindow audio_window = {}, bool lock_video = false) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {}) const;
+                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},
+                 bool lock_video = false) const;
 
  private:
   friend class PrefetchGuard;

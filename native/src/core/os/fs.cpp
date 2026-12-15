@@ -604,12 +604,7 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 }
 
 bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
-#ifdef _WIN32
-  (void)need_bytes;
-  return true;
-#else
   return prefers_nvme_spill(need_bytes);
-#endif
 }
 
 bool MappedFile::prefers_cached_read() const noexcept {

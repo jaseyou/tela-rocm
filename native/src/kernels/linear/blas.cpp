@@ -477,13 +477,15 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     const int sm = device_sm(device);
     const cublasComputeType_t eff_compute =
         (sm < 80 && g.compute == CUBLAS_COMPUTE_32F_FAST_TF32) ? CUBLAS_COMPUTE_32F : g.compute;
-    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F
+                                  : (eff_compute == CUBLAS_COMPUTE_32I && g.cd_type == CUDA_R_32I) ? CUDA_R_32I
+                                                                                                   : CUDA_R_32F;
     check_lt(cublasLtMatmulDescCreate(&d.op, eff_compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-    if (sm == 89 && is_fp8(g.ab_type)) {
+    if (sm >= 89 && is_fp8(g.ab_type)) {
       const std::int8_t fast_accum = 1;
       check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
                "FAST_ACCUM");
@@ -528,9 +530,14 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   const __half alpha_h = __float2half_rn(g.alpha);
   const __half beta_h = __float2half_rn(g.beta);
+  const std::int32_t alpha_i = static_cast<std::int32_t>(g.alpha);
+  const std::int32_t beta_i = static_cast<std::int32_t>(g.beta);
+  const bool is_i32_scale = (g.compute == CUBLAS_COMPUTE_32I && g.cd_type == CUDA_R_32I);
   const void* alpha_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&alpha_h)
+                        : is_i32_scale                      ? static_cast<const void*>(&alpha_i)
                                                             : static_cast<const void*>(&g.alpha);
   const void* beta_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&beta_h)
+                       : is_i32_scale                      ? static_cast<const void*>(&beta_i)
                                                            : static_cast<const void*>(&g.beta);
   check_lt(cublasLtMatmul(lt, entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
                           entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),

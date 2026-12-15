@@ -32,7 +32,7 @@ void denoise(const float* rows, int t, int h, int w, const float* x, float sigma
              cudaStream_t stream, const float* mask = nullptr);
 
 void denoise_audio(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
-                   float audio_scale, float* out, cudaStream_t stream);
+                   float audio_scale, float* out, cudaStream_t stream, const float* vel_mask = nullptr);
 
 void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
                         int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,

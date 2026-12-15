@@ -51,6 +51,22 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
   out[7] = bf16_hi_to_f32(v.w);
 }
 
+__device__ __forceinline__ uint32_t pack_s8x4(float a, float b, float c, float d) {
+  const uint32_t lo = __byte_perm(static_cast<uint32_t>(__float2int_rn(a)),
+                                  static_cast<uint32_t>(__float2int_rn(b)), 0x0040);
+  const uint32_t hi = __byte_perm(static_cast<uint32_t>(__float2int_rn(c)),
+                                  static_cast<uint32_t>(__float2int_rn(d)), 0x0040);
+  return __byte_perm(lo, hi, 0x5410);
+}
+
+__device__ __forceinline__ uint4 pack_s8x16(const float (&v)[16], float inv_scale) {
+  return make_uint4(
+      pack_s8x4(v[0] * inv_scale, v[1] * inv_scale, v[2] * inv_scale, v[3] * inv_scale),
+      pack_s8x4(v[4] * inv_scale, v[5] * inv_scale, v[6] * inv_scale, v[7] * inv_scale),
+      pack_s8x4(v[8] * inv_scale, v[9] * inv_scale, v[10] * inv_scale, v[11] * inv_scale),
+      pack_s8x4(v[12] * inv_scale, v[13] * inv_scale, v[14] * inv_scale, v[15] * inv_scale));
+}
+
 __device__ __forceinline__ float ex2_approx_ftz(float x) {
 #if defined(TELA_ROCM)
   return exp2f(x);

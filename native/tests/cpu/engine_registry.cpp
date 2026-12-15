@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
@@ -149,5 +150,19 @@ int main() {
             "tela_progress_event_bytes matches sizeof(tela_progress_event)");
     tela_output_spec spec{};
     require(tela_get_output_spec(nullptr, &spec) == 1, "tela_get_output_spec(NULL, &spec) fails cleanly");
+
+    const auto fams = engine::families();
+    require(!fams.empty(), "at least one engine family is registered");
+    for (const engine::Family& f : fams) {
+      require(f.name && f.name[0] != '\0', "registered family has non-empty name");
+      require(f.create != nullptr, std::string("family ") + f.name + " provides create()");
+      perf::state().reset();
+      std::unique_ptr<engine::Pipeline> pipe = f.create();
+      require(pipe != nullptr, std::string("family ") + f.name + " creates pipeline");
+      pipe->release_vram(nullptr);
+      require(pipe->vram_mapped_bytes() == 0, std::string("family ") + f.name + " release_vram leaves 0 mapped bytes");
+      require(perf::state().snapshot().heap_parks == 0,
+              std::string("family ") + f.name + " release_vram performs 0 heap parks");
+    }
   });
 }

@@ -77,7 +77,7 @@ class TelaVideoRenderTest(unittest.TestCase):
             mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
             mock.patch.object(tela_nodes.time, "sleep"),
         ):
-            (result_path,) = tela_nodes.TelaVideoRender().render(
+            (result_path, _, _) = tela_nodes.TelaVideoRender().render(
                 server_url="http://127.0.0.1:8765",
                 prompt="test",
                 size="768x1024",
@@ -122,7 +122,7 @@ class TelaVideoRenderTest(unittest.TestCase):
             mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
             mock.patch.object(tela_nodes.time, "sleep"),
         ):
-            (result_path,) = tela_nodes.TelaVideoRender().render(
+            (result_path, _, _) = tela_nodes.TelaVideoRender().render(
                 server_url="http://127.0.0.1:8765",
                 prompt="test",
                 size="768x1024",
@@ -330,7 +330,7 @@ class TelaVideoRenderTest(unittest.TestCase):
                 mock.patch.object(tela_nodes, "RETRY_BACKOFF_MAX_S", 0.02),
                 mock.patch.object(urllib.request, "urlopen", side_effect=flaky_urlopen),
             ):
-                (result_path,) = tela_nodes.TelaVideoRender().render(
+                (result_path, _, _) = tela_nodes.TelaVideoRender().render(
                     server_url=f"http://127.0.0.1:{port}",
                     prompt="live test",
                     size="768x1024",
@@ -349,6 +349,80 @@ class TelaVideoRenderTest(unittest.TestCase):
             self.assertEqual(fp.read(), mp4_payload)
         self.assertTrue(injected["done"])
         self.assertTrue(state["deleted"])
+
+
+class TelaComposableNodesTest(unittest.TestCase):
+    def test_server_config_and_model_override(self):
+        (srv,) = tela_nodes.TelaServerConfig().configure(
+            server_url="http://127.0.0.1:8765/", model="default-model", api_key="secret"
+        )
+        base, eff_model, api_key = tela_nodes._resolve_server(srv, "http://localhost:8080", override_model="explicit")
+        self.assertEqual(base, "http://127.0.0.1:8765")
+        self.assertEqual(eff_model, "explicit")
+        self.assertEqual(api_key, "secret")
+        _, inherited_model, _ = tela_nodes._resolve_server(srv, "http://localhost:8080", override_model="")
+        self.assertEqual(inherited_model, "default-model")
+
+    def test_refs_inpaint_advanced_payloads(self):
+        import numpy as np
+
+        rgba = np.zeros((1, 8, 8, 4), dtype=np.float32)
+        mask = np.ones((1, 8, 8), dtype=np.float32)
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(b"fake-mp4")
+            vid_path = tf.name
+        try:
+            (refs,) = tela_nodes.TelaRefs().build(
+                image=rgba,
+                image_size="1mp",
+                prompt_only=True,
+                window="0..1",
+                video_path=vid_path,
+                refmod="hero\nvillain:0.8",
+            )
+            self.assertEqual(len(refs["refs"]), 1)
+            self.assertEqual(len(refs["videos"]), 1)
+            self.assertTrue(refs["refs"][0]["data"].startswith("data:image/png;base64,"))
+            self.assertTrue(refs["videos"][0]["data"].startswith("data:video/mp4;base64,"))
+            self.assertEqual(refs["refmod"], ["hero", "villain:0.8"])
+
+            (inpaint,) = tela_nodes.TelaInpaint().build(
+                canvas_video_path=vid_path,
+                mask=mask,
+                denoise=0.6,
+                facefix=True,
+                mask_invert=True,
+                mask_grow=4,
+                mask_feather=8,
+            )
+            self.assertTrue(inpaint["canvas"].startswith("data:video/mp4;base64,"))
+            self.assertTrue(inpaint["inpaint_mask"].startswith("data:image/png;base64,"))
+            self.assertNotIn("lock-video", inpaint)
+
+            (adv,) = tela_nodes.TelaAdvancedOptions().build(
+                sampler="euler", spark="on", spark_topk=0.2, step_cache="tea", ref_cache="dna"
+            )
+            self.assertEqual(adv["sampler"], "euler")
+            self.assertEqual(adv["spark"], "on")
+            self.assertEqual(adv["spark-topk"], 0.2)
+            for denied in ("preset", "lora", "dwd-adapter", "image-vae", "quant"):
+                self.assertNotIn(denied, adv)
+        finally:
+            os.unlink(vid_path)
+
+    def test_refmod_list_and_free_vram(self):
+        def fake_urlopen(req, timeout=60):
+            if req.get_method() == "GET" and req.full_url.endswith("/v1/refmods"):
+                return _json_response({"object": "list", "data": [{"id": "hero", "object": "refmod", "bytes": 42}]})
+            if req.get_method() == "POST" and req.full_url.endswith("/free"):
+                return _json_response({"ok": True})
+            raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            (rm_json,) = tela_nodes.TelaRefModList().list_refmods("http://127.0.0.1:8765")
+            self.assertEqual(json.loads(rm_json)["data"][0]["id"], "hero")
+            (free_json,) = tela_nodes.TelaFreeVRAM().free_vram("http://127.0.0.1:8765")
+            self.assertTrue(json.loads(free_json)["ok"])
 
 
 if __name__ == "__main__":

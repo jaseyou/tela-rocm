@@ -504,20 +504,23 @@ void launch_signmag(const ExpertWeight& weight, const __nv_bfloat16* x, std::int
   const unsigned grid_y = static_cast<unsigned>(weight.row_sharded ? 1 : r_count);
   TELA_CHECK(grid_y <= 65535u, std::string(tag) + ": signmag GEMM grid.y exceeds 65535");
   const dim3 grid(static_cast<unsigned>(grid_x), grid_y);
-  auto run_cfg = [&](auto rsh_c) {
+  auto launch = [&](auto rsh_c, auto tr32_c) {
     constexpr bool k_rsh = std::decay_t<decltype(rsh_c)>::value;
-    dispatch_bool(tr == 32, [&](auto tr32_c) {
-      constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 64;
-      constexpr int k_smem = 2 * (k_tm * k_sm_bk + k_tn * k_sm_wstride);
-      configure_smem<signmag_grouped_kernel<k_dir, k_tm, k_rsh>>(k_smem);
-      signmag_grouped_kernel<k_dir, k_tm, k_rsh><<<grid, k_nt, k_smem, stream>>>(g);
-      CUDA_CHECK(cudaGetLastError());
-    });
+    constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 64;
+    constexpr int k_smem = 2 * (k_tm * k_sm_bk + k_tn * k_sm_wstride);
+    configure_smem<signmag_grouped_kernel<k_dir, k_tm, k_rsh>>(k_smem);
+    signmag_grouped_kernel<k_dir, k_tm, k_rsh><<<grid, k_nt, k_smem, stream>>>(g);
+    CUDA_CHECK(cudaGetLastError());
   };
   if constexpr (k_is_up) {
-    run_cfg(std::false_type{});
+    if (tr == 32) launch(std::false_type{}, std::true_type{});
+    else launch(std::false_type{}, std::false_type{});
+  } else if (weight.row_sharded && r_count > 1) {
+    if (tr == 32) launch(std::true_type{}, std::true_type{});
+    else launch(std::true_type{}, std::false_type{});
   } else {
-    dispatch_bool(weight.row_sharded && r_count > 1, [&](auto rsh_c) { run_cfg(rsh_c); });
+    if (tr == 32) launch(std::false_type{}, std::true_type{});
+    else launch(std::false_type{}, std::false_type{});
   }
 }
 

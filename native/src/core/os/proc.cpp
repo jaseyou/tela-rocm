@@ -255,6 +255,14 @@ void Process::write_all(const void* data, std::size_t bytes) const {
 #endif
 }
 
+void Process::close_stdin() noexcept {
+#ifdef _WIN32
+  if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
+#else
+  if (in_ >= 0) ::close(in_), in_ = -1;
+#endif
+}
+
 std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
   if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative read timeout");
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -332,8 +340,8 @@ std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
 
 int Process::finish(int timeout_ms) {
   if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative finish timeout");
+  close_stdin();
 #ifdef _WIN32
-  if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
   if (!process_) return -1;
   const DWORD wait = WaitForSingleObject(static_cast<HANDLE>(process_),
                                          timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : INFINITE);
@@ -357,7 +365,6 @@ int Process::finish(int timeout_ms) {
   if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   return static_cast<int>(code);
 #else
-  if (in_ >= 0) ::close(in_), in_ = -1;
   if (pid_ <= 0) return -1;
   int status = 0;
   pid_t rc = -1;
@@ -407,8 +414,11 @@ void* load_nvml_library() noexcept {
       return static_cast<void*>(LoadLibraryW(path.c_str()));
     }
   } catch (...) {}
-#endif
   return nullptr;
+#else
+  if (void* lib = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL)) return lib;
+  return ::dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+#endif
 }
 
 void* load_library(const char* name) noexcept {

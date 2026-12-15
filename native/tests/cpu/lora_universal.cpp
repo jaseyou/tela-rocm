@@ -226,6 +226,20 @@ void test_h3_aliases_and_264_linears(const fs::path& dir, int& cases) {
   const model::H3Linears img = model::linears_for(false, 4, 1);
   require(full.all.size() == 264 && full.block_gemms().size() == 200 && full.block_adalns().size() == 50 &&
               full.refiner_gemms().size() == 8 && full.head_io().size() == 5, "264 H3 linears");
+  {
+    const std::vector<lora::Linear> linears = model::linears();
+    require(linears.size() == 264, "model::linears() has 264 entries");
+    std::set<std::string> keys;
+    for (const lora::Linear& linear : linears) keys.insert(linear.key);
+    require(keys.size() == linears.size(), "model::linears(): duplicate key");
+    require(lora::seed_of("diffusion_model.") == 3401395496u, "seed_of(\"diffusion_model.\")");
+    require(lora::seed_of("diffusion_model.blocks.0.attn.qkv_proj") == 2595994588u, "seed_of block key");
+    require(lora::seed_of("diffusion_model.token_refiner.blocks.1.mlp.fc2") == 3991290294u, "seed_of refiner key");
+    require(lora::seed_of("") == 0, "seed_of(\"\")");
+    require(lora::factor_bytes(lora::open({}, linears, model::lora_policy()), lora::Apply::fold,
+                               "diffusion_model.blocks.0.attn.out_proj") == 0,
+            "empty stack has 0 factor_bytes");
+  }
   ++cases;
   require(img.all.size() == 262 && img.head_io().size() == 3, "262 H3-Image linears");
   ++cases;

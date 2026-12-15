@@ -5,8 +5,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #if defined(__has_include)
 #if __has_include(<nvtx3/nvToolsExt.h>)
@@ -18,118 +18,112 @@
 
 namespace tela::perf {
 
+struct OffReason {
+  const char* label = nullptr;
+  bool warn = false;
+};
+
+inline constexpr OffReason k_off_none{}, k_off_user{"user", false}, k_off_not_applicable{"not_applicable", false},
+    k_off_single_step{"single_step", false}, k_off_short_run{"short_run", false}, k_off_gpu_limit{"gpu_limit", false},
+    k_off_sm_lt_90{"sm<90", false};
+inline constexpr OffReason k_off_capture_failed{"capture_failed", true}, k_off_low_vram{"low_vram", true},
+    k_off_streamed_blocks{"streamed_blocks", true}, k_off_dynamic_layout{"dynamic_layout", true},
+    k_off_default_stream{"default_stream", true}, k_off_no_staging{"no_staging", true}, k_off_fallback{"fallback", true};
+
+struct OffLatch {
+  const char* reason = nullptr;
+  bool warn = false;
+  void latch(OffReason r) noexcept {
+    const char* lbl = r.label ? r.label : "unknown";
+    if (!reason || (r.warn && !warn)) { reason = lbl; warn = warn || r.warn; }
+  }
+};
+
 struct Fusion {
-  std::atomic<bool> seen{false};
-  std::atomic<bool> off{false};
-  std::atomic<bool> warn_off{false};
-  std::atomic<const char*> reason{nullptr};
-
-  Fusion() noexcept = default;
-  Fusion(const Fusion& o) noexcept
-      : seen(o.seen.load(std::memory_order_acquire)),
-        off(o.off.load(std::memory_order_acquire)),
-        warn_off(o.warn_off.load(std::memory_order_acquire)),
-        reason(o.reason.load(std::memory_order_acquire)) {}
-  Fusion& operator=(const Fusion& o) noexcept {
-    if (this != &o) {
-      reason.store(o.reason.load(std::memory_order_acquire), std::memory_order_relaxed);
-      warn_off.store(o.warn_off.load(std::memory_order_acquire), std::memory_order_relaxed);
-      off.store(o.off.load(std::memory_order_acquire), std::memory_order_relaxed);
-      seen.store(o.seen.load(std::memory_order_acquire), std::memory_order_release);
-    }
-    return *this;
-  }
-
-  void reset() noexcept {
-    seen.store(false, std::memory_order_relaxed);
-    off.store(false, std::memory_order_relaxed);
-    warn_off.store(false, std::memory_order_relaxed);
-    reason.store(nullptr, std::memory_order_release);
-  }
-
-  void hit(bool active, const char* off_reason = nullptr, bool is_warn = true) noexcept {
-    if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
-    if (active) return;
-    const bool was_off = off.load(std::memory_order_acquire);
-    const bool was_warn = warn_off.load(std::memory_order_acquire);
-    if (!was_off || (is_warn && !was_warn)) {
-      reason.store(off_reason ? off_reason : "unknown", std::memory_order_relaxed);
-      if (is_warn) warn_off.store(true, std::memory_order_release);
-      off.store(true, std::memory_order_release);
-    }
+  bool seen = false;
+  OffLatch off{};
+  void hit(bool active, OffReason r = k_off_none) noexcept { seen = true; if (!active) off.latch(r); }
+  void merge(const Fusion& src) noexcept {
+    if (!src.seen) return;
+    seen = true;
+    if (src.off.reason) off.latch({src.off.reason, src.off.warn});
   }
 };
 
 struct CudaGraphStats {
-  std::atomic<bool> seen{false};
-  std::atomic<int> captures{0};
-  std::atomic<int> replays{0};
-  std::atomic<const char*> off_reason{nullptr};
-  std::atomic<bool> warn_off{false};
-
-  void reset() noexcept {
-    seen.store(false, std::memory_order_relaxed);
-    captures.store(0, std::memory_order_relaxed);
-    replays.store(0, std::memory_order_relaxed);
-    off_reason.store(nullptr, std::memory_order_relaxed);
-    warn_off.store(false, std::memory_order_release);
-  }
-
-  void record_off(const char* reason, bool is_warn = false) noexcept {
-    seen.store(true, std::memory_order_release);
-    const char* cur = off_reason.load(std::memory_order_acquire);
-    const bool was_warn = warn_off.load(std::memory_order_acquire);
-    if (!cur || (is_warn && !was_warn)) {
-      off_reason.store(reason ? reason : "unknown", std::memory_order_relaxed);
-      if (is_warn) warn_off.store(true, std::memory_order_release);
-    }
-  }
-
-  void record_capture() noexcept {
-    seen.store(true, std::memory_order_release);
-    captures.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  void record_replay() noexcept {
-    seen.store(true, std::memory_order_release);
-    replays.fetch_add(1, std::memory_order_relaxed);
-  }
+  bool seen = false;
+  int captures = 0, replays = 0, nodes = 0;
+  OffLatch off{};
 };
 
-struct RefCacheStats {
-  bool active = false;
-  std::string steps;
-  int ref_pct = 0;
+struct PdlCounters {
+  std::atomic<std::size_t> launches{0};
+  std::atomic<bool> force_off{false};
+  void reset() noexcept { launches.store(0, std::memory_order_release); }
+  void record_launch(std::size_t n = 1) noexcept { if (n > 0) launches.fetch_add(n, std::memory_order_release); }
+};
+
+struct EmitArgs {
+  int streamed_blocks = 0, total_blocks = 0, cc = 0;
+  double enc_ms = 0.0, dit_ms = 0.0, vae_ms = 0.0, total_ms = 0.0, load_ms = 0.0;
+  std::size_t peak_vram_bytes = 0;
+};
+
+using FusionList = std::vector<std::pair<std::string, Fusion>>;
+
+struct Snapshot {
+  FusionList fusions;
+  CudaGraphStats graph{};
+  OffLatch pdl_off{};
+  bool pdl_seen = false;
+  std::size_t pdl_launches = 0;
+  int text_evictions = 0, heap_parks = 0;
+  const char* heap_park_reason = nullptr;
+  std::vector<std::pair<std::string, std::string>> fields;
+  std::vector<std::pair<std::string, std::pair<std::size_t, std::string>>> notes;
+
+  Fusion fusion(std::string_view name) const;
+  std::size_t note_count(std::string_view tag) const;
+  std::string note_reason(std::string_view tag) const;
 };
 
 struct State {
-  Fusion qkv_chunk;
-  Fusion quant_norm;
-  Fusion attn_gate;
-  Fusion swiglu_quant;
-  Fusion mlp_gate;
-  CudaGraphStats cuda_graph;
-  RefCacheStats ref_cache;
-  std::atomic<int> text_evictions{0};
-  std::atomic<int> heap_parks{0};
-  std::atomic<const char*> heap_park_reason{nullptr};
-  std::atomic<bool> overlap_encode{false};
-  std::atomic<int> gpu_limit{100};
-  std::string vram_plan;
-  mutable std::mutex notes_mu;
-  std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
+  PdlCounters pdl{};
 
-  void reset();
+  void reset() noexcept;
+  Snapshot snapshot() const;
+  void record_fusion(const char* name, bool active, OffReason off = k_off_none);
+  void set_fusions(const FusionList& snap);
+  void merge_fusions(const FusionList& snap);
+  void record_graph_capture(int nodes = 0);
+  void record_graph_replay(int nodes = 0);
+  void record_graph_off(OffReason reason);
+  void finalize_pdl(int cc);
+  void record_text_eviction();
   void record_heap_park(const char* reason);
-  void set_ref_cache(RefCacheStats stats);
-  void set_vram_plan(std::string plan);
+  void set_field(std::string_view key, std::string value);
   void note(const char* tag, const char* reason);
   std::string cuda_graph_summary() const;
-  std::string ref_cache_summary() const;
-  void emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms, double total_ms) const;
+  std::string pdl_summary() const;
+  std::string format_summary(const EmitArgs& a) const;
+  std::string format_warnings() const;
+  void emit(const EmitArgs& a);
+
+ private:
+  void record_graph_exec(int nodes, bool captured);
+
+  mutable std::mutex mu_;
+  Snapshot data_{};
 };
 
 State& state();
+
+struct RunScope {
+  RunScope() noexcept { state().reset(); }
+  ~RunScope() noexcept { state().reset(); }
+  RunScope(const RunScope&) = delete;
+  RunScope& operator=(const RunScope&) = delete;
+};
 
 struct Range {
 #ifdef TELA_HAS_NVTX

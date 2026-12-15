@@ -561,8 +561,7 @@ void apply_mask(Item& item, std::span<const std::uint8_t> rgb_mask, int mask_w, 
 
 Spec parse_spec(std::string_view text) {
   if (text.empty()) parse::fail("refmod", text, "is empty");
-  const std::size_t sep = text.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t base_start = parse::path_modifier_start(text, true);
   std::vector<std::string_view> tail;
   for (std::size_t from = base_start;;) {
     const std::size_t at = text.find(':', from);

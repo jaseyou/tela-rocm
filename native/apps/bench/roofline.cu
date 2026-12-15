@@ -44,7 +44,7 @@ using namespace tela;
 
 constexpr int k_dit_dim = 5376, k_dit_ffn = 14336, k_dit_heads = 56, k_dit_head_dim = attn::k_head_dim;
 constexpr int k_dit_attn_dim = k_dit_heads * k_dit_head_dim, k_dit_qkv_dim = 3 * k_dit_attn_dim;
-constexpr int k_dit_m_crush = 30435, k_dit_vt_crush = 29760;
+constexpr int k_dit_m_crush = 30435, k_dit_vt_crush = 26026;
 constexpr int k_dit_m_still = 17644, k_dit_vt_still = 16428;
 constexpr int k_dit_rank = 32, k_dit_group = 256;
 constexpr float k_spark_topk = 0.2f;
@@ -102,7 +102,9 @@ struct DevMem {
 
 struct PinnedHostMem {
   void* ptr = nullptr;
-  explicit PinnedHostMem(std::size_t n) { if (n > 0) CUDA_CHECK(cudaHostAlloc(&ptr, n, cudaHostAllocDefault)); }
+  explicit PinnedHostMem(std::size_t n) {
+    if (n > 0) CUDA_CHECK(cudaHostAlloc(&ptr, n, cudaHostAllocDefault));  // perf-lint-ok: benchmark PCIe DMA ceiling pinned buffer
+  }
   ~PinnedHostMem() { if (ptr) cudaFreeHost(ptr); }
   PinnedHostMem(const PinnedHostMem&) = delete;
   PinnedHostMem& operator=(const PinnedHostMem&) = delete;
@@ -644,13 +646,14 @@ linear::Weight make_nvfp4_device_weight(DevMem& mem, int rows, int cols, int ran
   return w;
 }
 
-void bench_int4_swiglu(BenchCtx& ctx, const ShapeCase& sc, bool is_w4a8, bool has_br) {
+void measure_int4_swiglu(BenchCtx& ctx, const ShapeCase& sc, bool is_w4a8, bool has_br) {
   const int m = sc.rows, n_half = k_dit_ffn, k = k_dit_dim;
   const std::string mtag = std::string(sc.tag) + ":" + std::to_string(m);
   const std::string kname = std::string(is_w4a8 ? "w4a8" : "int4") + "::swiglu_quant<HasBranch=" +
                             (has_br ? "true>" : "false>");
   const std::string shape = mtag + "x14336x5376";
   if (!ctx.want(kname, shape)) return;
+  if (!is_w4a8 && ctx.ceil.sm_arch >= 120) return;
   if (!linear::swiglu_quant_supported(linear::Format::int4, is_w4a8 ? linear::Path::w4a8 : linear::Path::base,
                                       k_dit_group))
     return;
@@ -733,7 +736,7 @@ void bench_int8_gemm(BenchCtx& ctx, const std::string& name, const std::string& 
   ctx.record_tc("GEMM", name, shape, 2.0 * double(m) * double(n) * double(k), t, "TC_INT8", ctx.ceil.tc_int8_tops);
 }
 
-void bench_dit_hbm(BenchCtx& ctx, const ShapeCase& sc) {
+void measure_dit_hbm(BenchCtx& ctx, const ShapeCase& sc) {
   const int m = sc.rows;
   const std::string mtag = std::string(sc.tag) + ":" + std::to_string(m);
 
@@ -909,7 +912,7 @@ void bench_dit_hbm(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
-void bench_vae_hbm(BenchCtx& ctx) {
+void measure_vae_hbm(BenchCtx& ctx) {
   if (ctx.want("vid_vae::add_scaled_rms_norm_quant")) {
     const int rows = k_vid_vae_m, cols = vae::k_dec_dim;
     const std::size_t x_b = align256(std::size_t(rows) * cols * 2), y_b = align256(std::size_t(rows) * cols * 2),
@@ -969,22 +972,23 @@ void bench_vae_hbm(BenchCtx& ctx) {
     ctx.record_hbm("audio_vae::snake", "2x65536x128", 2ull * audio_vae::k_streams * rows * cols * 4, t);
   }
 
-  if (ctx.want("audio_vae::upsample_snake")) {
+  if (ctx.want("audio_vae::alias_free_snake")) {
     const int rows = 32768, cols = 128, pad = audio_vae::k_halo;
     const std::size_t act_b = align256(audio_vae::Act{nullptr, rows, cols, pad}.floats() * 4);
-    const std::size_t up_b = align256(std::size_t(audio_vae::k_streams) * (rows * 2) * cols * 4);
-    const int n_slots = choose_slots(act_b + up_b, ctx.ceil.l2_bytes);
-    DevMem d_x(act_b * n_slots), d_up(up_b * n_slots), d_filt(align256(64)), d_alpha(align256(cols * 4)),
-        d_ib(align256(cols * 4));
+    const int n_slots = choose_slots(act_b * 2, ctx.ceil.l2_bytes);
+    DevMem d_x(act_b * n_slots), d_y(act_b * n_slots), d_upf(align256(64)), d_dnf(align256(64)),
+        d_alpha(align256(cols * 4)), d_ib(align256(cols * 4));
     fill_f32(d_x.ptr, (act_b * n_slots) / 4, 0.25f, ctx.stream);
-    fill_f32(d_filt.ptr, 16, 0.08f, ctx.stream);
+    fill_f32(d_upf.ptr, 16, 0.08f, ctx.stream);
+    fill_f32(d_dnf.ptr, 16, 0.08f, ctx.stream);
     fill_f32(d_alpha.ptr, cols, 1.5f, ctx.stream);
     fill_f32(d_ib.ptr, cols, 0.7f, ctx.stream);
     auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-      audio_vae::launch_upsample_snake({d_x.as<float>(slot * act_b), rows, cols, pad}, d_filt.as<float>(),
-                                       d_alpha.as<float>(), d_ib.as<float>(), d_up.as<float>(slot * up_b), s);
+      audio_vae::launch_alias_free_snake({d_x.as<float>(slot * act_b), rows, cols, pad}, d_upf.as<float>(),
+                                         d_dnf.as<float>(), d_alpha.as<float>(), d_ib.as<float>(),
+                                         {d_y.as<float>(slot * act_b), rows, cols, pad}, s);
     });
-    ctx.record_hbm("audio_vae::upsample_snake", "2x32768x128->65536", 3ull * audio_vae::k_streams * rows * cols * 4, t);
+    ctx.record_hbm("audio_vae::alias_free_snake", "2x32768x128(1x)", 2ull * audio_vae::k_streams * rows * cols * 4, t);
   }
 
   if (ctx.want("qwen3vl::unpack_w4g32")) {
@@ -1004,12 +1008,12 @@ void bench_vae_hbm(BenchCtx& ctx) {
   }
 }
 
-void bench_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
+void measure_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
   const int m = sc.rows;
   const std::string mtag = std::string(sc.tag) + ":" + std::to_string(m);
 
   for (bool is_w4a8 : {true, false})
-    for (bool has_br : {false, true}) bench_int4_swiglu(ctx, sc, is_w4a8, has_br);
+    for (bool has_br : {false, true}) measure_int4_swiglu(ctx, sc, is_w4a8, has_br);
 
   for (const GemmSpec& gs : k_dit_gemms) {
     const std::string kname = std::string("w4a8::gemm(") + gs.tag + ")";
@@ -1108,7 +1112,7 @@ void bench_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
-void bench_vae_gemm(BenchCtx& ctx) {
+void measure_vae_gemm(BenchCtx& ctx) {
   struct VaeGemmSpec { const char* name; int n, k; bool swiglu; };
   constexpr std::array<VaeGemmSpec, 4> k_vid = {{
       {"vid_vae::int8::gemm(qkv)", vae::k_dec_qkv_dim, vae::k_dec_dim, false},
@@ -1152,7 +1156,7 @@ void bench_vae_gemm(BenchCtx& ctx) {
   }
 }
 
-void bench_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
+void measure_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
   const attn::Device dev_info{ctx.ceil.sms, ctx.ceil.smem_optin_bytes, ctx.ceil.l2_bytes};
   const attn::Path dense_path = ctx.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8;
   const char* dense_name = ctx.has_fp8 ? "attn::dense<PvFp8>" : "attn::dense<PvInt8>";
@@ -1199,6 +1203,56 @@ void bench_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
     af.qkv = DevMem();
 
+    DevMem reference(out_b);
+    attn::spark::run_exact(dims, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(),
+                           attn::spark::carve(d_ws.ptr, dims), reference.as<__nv_bfloat16>(), dense_path,
+                           ctx.stream, ctx.has_fp8);
+    auto check_rows = [&](int first, int count) {
+      const std::size_t row_bytes = std::size_t(heads) * hd * sizeof(__nv_bfloat16);
+      const std::size_t bytes = std::size_t(count) * row_bytes;
+      std::vector<std::byte> want(4 << 20), got(want.size());
+      CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+      for (std::size_t off = 0; off < bytes; off += want.size()) {
+        const std::size_t n = std::min(bytes - off, want.size());
+        CUDA_CHECK(cudaMemcpy(want.data(), reference.as<void>(first * row_bytes + off), n, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.as<void>(off), n, cudaMemcpyDeviceToHost));
+        check::require(std::memcmp(want.data(), got.data(), n) == 0, "Spark benchmark disagrees with full dispatch");
+      }
+    };
+
+    const int sparse_rows = dims.sink_first * attn::tile;
+    auto measure_rows = [&](int first, int count) {
+      auto pass = dims;
+      pass.rows = pass.queries = count;
+      pass.video_tokens = std::min(count, dims.video_tokens - first);
+      pass.sink_first = pass.video_tokens / attn::tile;
+      fill_identity_i32(af.ord.as<std::int32_t>(), heads, count, ctx.stream);
+      fill_identity_i32(af.qperm.as<std::int32_t>(), heads, pass.video_tokens, ctx.stream);
+
+      const std::size_t elems = std::size_t(count) * heads;
+      DevMem q(elems * hd * n_slots), scales(elems * sizeof(float) * n_slots);
+      std::vector<attn::spark::Buffers> slots;
+      for (int i = 0; i < n_slots; ++i) {
+        auto b = attn::spark::carve(d_ws.as<void>(i * ws_b), dims);
+        auto* dst = q.as<std::int8_t>(i * elems * hd);
+        auto* scale = scales.as<float>(i * elems * sizeof(float));
+        CUDA_CHECK(cudaMemcpy2DAsync(dst, count * hd, b.q + first * hd, m * hd, count * hd, heads,
+                                     cudaMemcpyDeviceToDevice, ctx.stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(scale, count * sizeof(float), b.q_scale + first, m * sizeof(float),
+                                     count * sizeof(float), heads, cudaMemcpyDeviceToDevice, ctx.stream));
+        b.q = dst;
+        b.q_scale = scale;
+        slots.push_back(b);
+      }
+      CUDA_CHECK(cudaMemsetAsync(d_out.ptr, 0xff, out_b, ctx.stream));
+      auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
+        attn::spark::run_exact(pass, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(), slots[slot],
+                               d_out.as<__nv_bfloat16>(slot * out_b), dense_path, s, ctx.has_fp8);
+      });
+      check_rows(first, count);
+      return t;
+    };
+
     if (ctx.want("spark::exact_sparse", shape)) {
       auto b0 = attn::spark::carve(d_ws.ptr, dims);
       std::vector<std::int32_t> h_kc(std::size_t(heads) * dims.tiles);
@@ -1218,27 +1272,15 @@ void bench_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
             if ((lo | hi) != 0u) ++summary_groups;
           }
         }
-      attn::spark::Dims d_sp = dims;
-      d_sp.rows = d_sp.queries = dims.sink_first * attn::tile;
-      auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-        attn::spark::run_exact(d_sp, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(),
-                               attn::spark::carve(d_ws.as<void>(slot * ws_b), dims),
-                               d_out.as<__nv_bfloat16>(slot * out_b), dense_path, s, ctx.has_fp8);
-      });
+      const auto t = measure_rows(0, sparse_rows);
       ctx.record_tc("ATTN", "spark::exact_sparse", shape,
                     4.0 * double(exact_pairs + summary_groups) * double(attn::tile) * double(attn::tile) * double(hd),
                     t, ctx.attn_tc_lbl, ctx.attn_tc_ref);
     }
 
     if (ctx.want("spark::exact_dense", shape)) {
-      const int tail_rows = m - dims.sink_first * attn::tile;
-      attn::spark::Dims d_dn = dims;
-      d_dn.sink_first = 0; d_dn.rows = d_dn.queries = tail_rows;
-      auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-        attn::spark::run_exact(d_dn, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(),
-                               attn::spark::carve(d_ws.as<void>(slot * ws_b), dims),
-                               d_out.as<__nv_bfloat16>(slot * out_b), dense_path, s, ctx.has_fp8);
-      });
+      const int tail_rows = m - sparse_rows;
+      const auto t = measure_rows(sparse_rows, tail_rows);
       ctx.record_tc("ATTN", "spark::exact_dense", mtag + ",tail=" + std::to_string(tail_rows) + ",H56",
                     4.0 * double(heads) * double(tail_rows) * double(dims.tiles * attn::tile) * double(hd), t,
                     ctx.attn_tc_lbl, ctx.attn_tc_ref);
@@ -1288,7 +1330,7 @@ void bench_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
-void bench_vae_attn(BenchCtx& ctx) {
+void measure_vae_attn(BenchCtx& ctx) {
   if (ctx.want("vid_vae::dec_attend_quant")) {
     const int B = k_vid_vae_b, S = k_vid_vae_s, rows = B * S, s_stride = int(align256(rows));
     const std::size_t qkv_b = align256(std::size_t(rows) * vae::k_dec_qkv_dim * 2);
@@ -1351,7 +1393,7 @@ std::string json_escape(const std::string& s) {
 }
 
 void write_json(const std::string& path, const Ceilings& c, const std::vector<BenchRow>& rows) {
-  const std::filesystem::path p(path);
+  const std::filesystem::path p = parse::path_from_utf8(path);
   if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
   std::FILE* fp = os::open_file_write(p);
   if (!fp) throw std::runtime_error("failed to open json output: " + path);
@@ -1432,12 +1474,12 @@ int main(int argc, char** argv) {
     BenchCtx ctx{stream.s, ceil, filter, has_fp8, gpu::supported(linear::Format::nvfp4, facts),
                  attn_tc_ref, fp4_tc_ref, attn_tc_lbl, fp4_tc_lbl, {}};
 
-    for (const ShapeCase& sc : k_canonical_m) bench_dit_hbm(ctx, sc);
-    bench_vae_hbm(ctx);
-    for (const ShapeCase& sc : k_canonical_m) bench_dit_gemm(ctx, sc);
-    bench_vae_gemm(ctx);
-    for (const ShapeCase& sc : k_canonical_m) bench_dit_attn(ctx, sc);
-    bench_vae_attn(ctx);
+    for (const ShapeCase& sc : k_canonical_m) measure_dit_hbm(ctx, sc);
+    measure_vae_hbm(ctx);
+    for (const ShapeCase& sc : k_canonical_m) measure_dit_gemm(ctx, sc);
+    measure_vae_gemm(ctx);
+    for (const ShapeCase& sc : k_canonical_m) measure_dit_attn(ctx, sc);
+    measure_vae_attn(ctx);
 
     print_section_table("Section 2A — Memory-Bound Kernels (Cold-L2 CUDA Graph, Bar >=95% HBM_COPY)", ctx.rows, "HBM",
                         "Bytes (MiB)");

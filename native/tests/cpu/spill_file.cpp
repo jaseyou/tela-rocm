@@ -324,6 +324,8 @@ void test_ram_budget_tri_state_and_tela_env() {
   if (real_mem.effective_available_bytes() > (std::size_t(12) << 30)) {
     os::set_host_ram_budget_bytes(std::size_t(64) << 30);
     require(!os::prefers_nvme_spill(std::size_t(4) << 30), "64 GiB ram-budget keeps 4 GiB need in RAM");
+    require(!os::MappedFile::prefers_file_backed_tail(std::size_t(4) << 30),
+            "64 GiB ram-budget keeps the 4 GiB tail in RAM on every host");
   }
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);

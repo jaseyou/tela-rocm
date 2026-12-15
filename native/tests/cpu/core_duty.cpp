@@ -117,9 +117,13 @@ void test_scopes_and_perf_reset() {
   }
   require(!tela::gpu::is_paced() && tela::gpu::active_pacer() == nullptr, "exiting outer DutyScope clears slot");
 
-  tela::perf::state().gpu_limit = 50;
-  tela::perf::state().reset();
-  require(tela::perf::state().gpu_limit == 100, "perf::state().reset() resets gpu_limit to 100");
+  {
+    DutyScope scope(50);
+    const std::string s = tela::perf::state().format_summary({});
+    require(s.find("gpu_limit=50%") != std::string::npos, "DutyScope(50) surfaces gpu_limit=50% in perf summary");
+  }
+  require(tela::perf::state().format_summary({}).find("gpu_limit=") == std::string::npos,
+          "exiting DutyScope omits gpu_limit from perf summary");
 }
 
 }

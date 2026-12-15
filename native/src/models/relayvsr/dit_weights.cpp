@@ -271,11 +271,10 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk_bytes, 24.0, 4.0);
   resident_blocks_ = std::clamp(rp.resident_layers, 0, arch_.depth);
   ring_slots_ = (resident_blocks_ < arch_.depth) ? std::max(1, rp.ring_slots) : 0;
+  single_ring_slot_ = (resident_blocks_ < arch_.depth && ring_slots_ < 2);
+  host_pin_degraded_ = false;
   if (resident_blocks_ < arch_.depth) {
     heap_.reserve_host(reserve_bytes);
-    if (ring_slots_ < 2) {
-      perf::state().note("relayvsr_ring_slots", "RelayVSR DiT using 1-slot streaming ring under tight VRAM budget");
-    }
   }
 
   if (on_the_fly_int8) {
@@ -363,10 +362,7 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
   if (resident_blocks_ < arch_.depth) {
     const std::size_t tail_off = blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
     heap_.pin_host_tail(tail_off);
-    if (!heap_.host_is_pinned() && heap_.borrowed_bytes() == 0) {
-      perf::state().note("relayvsr_host_pin_degraded",
-                         "RelayVSR DiT streaming tail running pageable under host RAM cap");
-    }
+    host_pin_degraded_ = (!heap_.host_is_pinned() && heap_.borrowed_bytes() == 0);
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {

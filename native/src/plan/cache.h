@@ -101,7 +101,6 @@ class ReblockCache {
   int blocks_ = 0, sparse_ = 0, heads_ = 0;
   int prefetched_block_ = -1;
   bool d2h_pending_ = false;
-  bool logged_stage_oom_ = false;
 };
 
 }

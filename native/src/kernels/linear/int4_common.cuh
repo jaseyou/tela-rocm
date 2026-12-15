@@ -16,6 +16,16 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef TELA_GRID_CONSTANT
+#if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define TELA_GRID_CONSTANT const __grid_constant__
+#else
+#define TELA_GRID_CONSTANT const
+#endif
+#endif
+
 namespace tela::linear::int4::detail {
 
 using kernels::device_supports_pdl;
@@ -912,6 +922,15 @@ __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr
 #endif
 }
 
+__device__ __forceinline__ void stage_bf16_pred_for_mma(void* smem_dst, const void* gmem_src, bool pred) {
+#if defined(TELA_ROCM) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+  cp_async_l2(smem_dst, gmem_src, pred);
+#else
+  *static_cast<uint4*>(smem_dst) =
+      pred ? bf16x8_to_f16x8_raw(__ldg(static_cast<const uint4*>(gmem_src))) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
 __device__ __forceinline__ float i32_div1024(std::int32_t d) {
   return __uint_as_float(0x46400000u + static_cast<std::uint32_t>(d)) - 12288.0f;
 }
@@ -1456,10 +1475,10 @@ __device__ __forceinline__ void mma_bf16_stage_r32(const std::uint8_t* stage_bas
 #if defined(TELA_ROCM)
         tela::kernels::mma_m16n8k16_bf16_x2(acc[mi][n0], acc[mi][n1], a[cur], lb00, lb10, lb01, lb11);
 #else
-        mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
-                          a[cur][0], a[cur][1], a[cur][2], a[cur][3], lb00, lb10);
-        mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
-                          a[cur][0], a[cur][1], a[cur][2], a[cur][3], lb01, lb11);
+        mma_bf16_staged_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                                 a[cur][0], a[cur][1], a[cur][2], a[cur][3], lb00, lb10);
+        mma_bf16_staged_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                                 a[cur][0], a[cur][1], a[cur][2], a[cur][3], lb01, lb11);
 #endif
       }
     }
@@ -1476,22 +1495,30 @@ __device__ __forceinline__ void issue_bf16_stage_r32(std::uint8_t* stage_base, c
   const int n_half = N >> 1;
   std::uint8_t* sT = stage_base;
   std::uint8_t* sL = stage_base + kTBytes;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
   for (int it = 0; it < kTIters; ++it) {
     const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
     const int g_row = bm + row, col = rk + chunk * 8;
     const bool pred = (g_row < M) && (col < R);
-    cp_async_l2(sT + swizzle64_offset(row, chunk),
-                mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
+    stage_bf16_pred_for_mma(sT + swizzle64_offset(row, chunk),
+                            mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
   for (int it = 0; it < 4; ++it) {
     const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
     const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
     const int col = rk + chunk * 8;
     const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (col < R);
-    cp_async_l2(sL + swizzle64_offset(row, chunk),
-                up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
+    stage_bf16_pred_for_mma(sL + swizzle64_offset(row, chunk),
+                            up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
   }
   cp_async_commit();
 }

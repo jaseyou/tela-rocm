@@ -96,6 +96,14 @@ class MockPipeline final : public engine::Pipeline {
     release_all();
   }
 
+  void release_vram(cudaStream_t stream) noexcept override {
+    try {
+      g_events.push_back(tag_ + ".release_vram");
+    } catch (...) {}
+    if (stream) gpu::drain_teardown(stream);
+    release_all();
+  }
+
  private:
   void account_add(std::size_t bytes) {
     tracked_bytes_ = bytes;
@@ -218,6 +226,7 @@ int main() {
       const char* set_b_bad_val[] = {opt_b.c_str(), "fail-validate=1"};
       require(tela_set(eng, set_b_bad_val, 2) == 1, "B validate failure must return 1");
       require(find_event(g_events, "A.free_vram", mark) == std::string::npos &&
+                  find_event(g_events, "A.release_vram", mark) == std::string::npos &&
                   find_event(g_events, "A.dtor", mark) == std::string::npos,
               "A must stay untouched when B validate() throws");
       require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
@@ -230,6 +239,7 @@ int main() {
       require(tela_set(eng, set_unk, 1) == 1 && std::strstr(tela_error(eng), "unrecognized") != nullptr,
               "unrecognized checkpoint must fail with clear error");
       require(find_event(g_events, "A.free_vram", mark) == std::string::npos &&
+                  find_event(g_events, "A.release_vram", mark) == std::string::npos &&
                   find_event(g_events, "A.dtor", mark) == std::string::npos,
               "A must stay untouched on unrecognized checkpoint");
       require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
@@ -241,13 +251,15 @@ int main() {
       g_last_b_extra.clear();
       const char* set_b_reset[] = {"reset=on", opt_b.c_str()};
       require(tela_set(eng, set_b_reset, 2) == 0, std::string("tela_set(reset=on, B) failed: ") + tela_error(eng));
-      const std::size_t idx_free = find_event(g_events, "A.free_vram", mark);
+      const std::size_t idx_rel = find_event(g_events, "A.release_vram", mark);
       const std::size_t idx_dtor = find_event(g_events, "A.dtor", mark);
       const std::size_t idx_b_cfg = find_event(g_events, "B.configure", mark);
-      require(idx_free != std::string::npos && idx_dtor != std::string::npos && idx_b_cfg != std::string::npos,
-              "switch A->B must emit A.free_vram, A.dtor, B.configure");
-      require(idx_free < idx_dtor && idx_dtor < idx_b_cfg,
-              "A.free_vram and A.dtor MUST complete strictly before B.configure");
+      require(idx_rel != std::string::npos && idx_dtor != std::string::npos && idx_b_cfg != std::string::npos,
+              "switch A->B must emit A.release_vram, A.dtor, B.configure");
+      require(find_event(g_events, "A.free_vram", mark) == std::string::npos,
+              "switch A->B must not park via A.free_vram");
+      require(idx_rel < idx_dtor && idx_dtor < idx_b_cfg,
+              "A.release_vram and A.dtor MUST complete strictly before B.configure");
       require(g_peak_vram_bytes == single_pipeline_peak,
               "peak VRAM across A->B switch must never exceed max(A, B)");
       require(g_last_b_extra.empty(), "reset=on must prevent stale A-only opts.extra from leaking to B");
@@ -265,9 +277,9 @@ int main() {
       const char* set_b_fail[] = {"reset=on", opt_b.c_str(), "fail-configure=1"};
       require(tela_set(eng, set_b_fail, 3) == 1, "B mid-load configure failure must return 1");
       require(find_event(g_events, "A.dtor", fail_mark) != std::string::npos &&
-                  find_event(g_events, "B.free_vram", fail_mark) != std::string::npos &&
+                  find_event(g_events, "B.release_vram", fail_mark) != std::string::npos &&
                   find_event(g_events, "B.dtor", fail_mark) != std::string::npos,
-              "mid-load B failure must roll back B and release A");
+              "mid-load B failure must roll back B via release_vram and release A");
       require(g_live_vram_bytes == 0 && Pinned::total_pinned_bytes() == 0,
               "mid-load failure must leave 0 live VRAM and 0 pinned bytes");
       baseline.check_clean("after mid-load B failure");

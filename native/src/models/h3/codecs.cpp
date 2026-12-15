@@ -8,6 +8,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "models/common/blob_store.h"
+#include "models/common/codec_retain.h"
 #include "models/common/vram.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
@@ -159,6 +160,23 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
   return "int8";
 }
 
+constexpr int k_audio_chunk_steps = 400;
+
+std::vector<float> encode_audio_chunks(audio_vae::HostModel& aud, const audio_vae::Wave& wave, int first_sample,
+                                       int steps, Arena& arena, cudaStream_t stream) {
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, std::min(steps, k_audio_chunk_steps)));
+  const std::size_t rows = std::size_t(audio_vae::k_channels) * audio_vae::k_streams;
+  std::vector<float> out(rows * std::size_t(steps), 0.f);
+  for (int pos = 0; pos < steps; pos += k_audio_chunk_steps) {
+    const int n = std::min(k_audio_chunk_steps, steps - pos);
+    const audio_vae::Crop crop{first_sample + pos * audio_vae::k_step_samples, n};
+    const std::vector<float> piece = audio_vae::encode(aud, wave, crop, arena.at(0), stream);
+    for (std::size_t r = 0; r < rows; ++r)
+      std::copy_n(piece.data() + r * std::size_t(n), std::size_t(n), out.data() + r * std::size_t(steps) + pos);
+  }
+  return out;
+}
+
 }
 
 struct Codecs::Impl {
@@ -226,15 +244,20 @@ struct Codecs::Impl {
     text_est_bytes = paths.text_encoder.empty()
                          ? 0
                          : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
-    if (can_keep_resident()) preload_all();
+    if (can_preload()) preload_all();
   }
 
   ~Impl() {
     cancel_and_drain();
     drain_future(prep_guides_rgb);
     drain_future(prep_sound_waves);
+    gpu::NothrowDeviceGuard dg(device);
+    if (prompt_stream) gpu::drain_teardown(prompt_stream);
     text.reset();
-    if (prompt_stream) cudaStreamDestroy(prompt_stream);
+    if (prompt_stream) {
+      (void)cudaStreamDestroy(prompt_stream);
+      prompt_stream = nullptr;
+    }
   }
 
   void cancel_and_drain() const noexcept {
@@ -295,12 +318,16 @@ struct Codecs::Impl {
     return prompt_stream;
   }
 
-  bool can_keep_resident() const noexcept {
-    const bool preload = is_preload_codecs.load(std::memory_order_acquire);
-    if (!preload) {
+  bool can_preload() const noexcept {
+    if (!is_preload_codecs.load(std::memory_order_acquire)) {
       degraded_reason.store("preload_disabled", std::memory_order_release);
       return false;
     }
+    return can_keep_resident();
+  }
+
+  bool can_keep_resident() const noexcept {
+    const bool preload = is_preload_codecs.load(std::memory_order_acquire);
     bool warm = false;
     std::size_t text_owned_ram = 0;
     {
@@ -315,13 +342,20 @@ struct Codecs::Impl {
       const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(b.total_bytes) / 2);
       b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
     }
-    if (os::plan_host_tier(extra_ram, 0, b) != os::HostTier::disk) {
+    const std::size_t usable_vram =
+        preload ? 0 : vram::usable_bytes_or_fallback(device, 0, vram_budget.load(std::memory_order_acquire));
+    const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, b, usable_vram, preload);
+    if (retain == vram::CodecRetain::keep) {
       degraded_reason.store("", std::memory_order_release);
       logged_degraded.store(false, std::memory_order_release);
       return true;
     }
+    if (retain == vram::CodecRetain::vram_tight) {
+      degraded_reason.store("vram_tight", std::memory_order_release);
+      return false;
+    }
     degraded_reason.store("host_ram_insufficient", std::memory_order_release);
-    if (!logged_degraded.exchange(true, std::memory_order_acq_rel)) {
+    if (preload && !logged_degraded.exchange(true, std::memory_order_acq_rel)) {
       log("codecs",
           std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
                       "total_gib={:.2f})",
@@ -351,7 +385,7 @@ struct Codecs::Impl {
     }
     const text_encoder::OpenOptions opts{
         .precision = paths.text_precision,
-        .allow_pin = can_keep_resident(),
+        .allow_pin = can_preload(),
         .load_vision = true,
         .vram_budget_bytes = vram_budget.load(std::memory_order_acquire),
         .added_tokens = model::prompt_format::added_tokens(),
@@ -479,9 +513,9 @@ struct Codecs::Impl {
       if (video_dec) video_dec->set_vram_budget(budget);
       if (image_dec) image_dec->set_vram_budget(budget);
     }
-    if (can_keep_resident()) {
+    if (can_preload()) {
       preload_all();
-    } else {
+    } else if (!can_keep_resident()) {
       std::lock_guard<std::mutex> lock(state_mu);
       text.reset();
       video_enc.reset();
@@ -615,7 +649,7 @@ void Codecs::finish_encode() {
     impl_->audio.reset();
     if (had_text) {
       impl_->aux_evictions.fetch_add(1, std::memory_order_relaxed);
-      perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
+      perf::state().record_text_eviction();
       log("codecs", "evicted text_encoder after encode");
     }
   }
@@ -1020,21 +1054,20 @@ std::pair<std::vector<float>, int> Codecs::encode_audio_ref(const float* pcm, in
   const audio_vae::Crop full = audio_vae::reference_crop(wave.count);
   if (full.steps < 1) throw std::runtime_error("encode_audio_ref: audio is shorter than one 25 ms latent frame");
   impl_->release_text_scratch();
-  audio_vae::HostModel& aud = impl_->ensure_audio();
-  constexpr int k_chunk_steps = 400;
-  const int chunk_max = std::min(full.steps, k_chunk_steps);
-  ensure_arena(arena, audio_vae::scratch_bytes(aud, chunk_max));
-  const std::size_t rows = std::size_t(audio_vae::k_channels) * audio_vae::k_streams;
-  std::vector<float> out(rows * std::size_t(full.steps), 0.f);
-  for (int pos = 0; pos < full.steps; pos += k_chunk_steps) {
-    const int n = std::min(k_chunk_steps, full.steps - pos);
-    const audio_vae::Crop crop{full.first_sample + pos * audio_vae::k_step_samples, n};
-    const std::vector<float> piece = audio_vae::encode(aud, wave, crop, arena.at(0), stream);
-    for (std::size_t r = 0; r < rows; ++r)
-      std::copy_n(piece.data() + r * std::size_t(n), std::size_t(n), out.data() + r * std::size_t(full.steps) + pos);
-  }
+  std::vector<float> out = encode_audio_chunks(impl_->ensure_audio(), wave, full.first_sample, full.steps, arena, stream);
   impl_->release_transient_audio();
   return {std::move(out), full.steps};
+}
+
+std::vector<float> Codecs::encode_audio_ref_aligned(const float* pcm, int samples, int channels, int rate,
+                                                    int want_steps, Arena& arena, cudaStream_t stream) {
+  if (!pcm || samples <= 0 || channels < 1 || channels > 2 || rate <= 0 || want_steps <= 0)
+    throw std::runtime_error("encode_audio_ref_aligned: invalid PCM audio or step count");
+  const audio_vae::Wave wave = audio_vae::resample(pcm, samples, channels, rate);
+  impl_->release_text_scratch();
+  std::vector<float> out = encode_audio_chunks(impl_->ensure_audio(), wave, 0, want_steps, arena, stream);
+  impl_->release_transient_audio();
+  return out;
 }
 
 std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bool need_sheet, bool need_guide,
@@ -1204,12 +1237,17 @@ void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, c
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
-                                         AudioWindow audio_window) const {
+                                         AudioWindow audio_window, bool lock_video) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
-  std::size_t need = impl_->use_image_vae(t)
-                         ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w, impl_->vram_budget.load(std::memory_order_acquire))
-                         : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision, impl_->vram_budget.load(std::memory_order_acquire));
+  std::size_t need = 0;
+  if (!lock_video) {
+    need = impl_->use_image_vae(t)
+               ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
+                                                  impl_->vram_budget.load(std::memory_order_acquire))
+               : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
+                                             impl_->vram_budget.load(std::memory_order_acquire));
+  }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
     need = std::max(need, audio_vae::decode_scratch_bytes(audio_t));
   return need;
@@ -1217,11 +1255,17 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const tela_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
-                       AudioWindow audio_window) const {
+                       AudioWindow audio_window, bool lock_video) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   Decoded out;
-  if (!result.dwd_frames.empty()) {
+  if (lock_video) {
+    out.frame_count = g.frames;
+    out.width = g.width;
+    out.height = g.height;
+    out.vae_label = "video-locked (remux)";
+    log("decode", "video_vae: skipped (video-locked remux)");
+  } else if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
     out.width = result.dwd_width;
     out.height = result.dwd_height;

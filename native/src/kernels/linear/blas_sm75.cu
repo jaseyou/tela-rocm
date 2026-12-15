@@ -10,6 +10,7 @@
 namespace tela::linear {
 namespace {
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 constexpr int k_bk = 32;
 
 __device__ __forceinline__ int swz_f16_32(int r, int c8) {
@@ -32,27 +33,22 @@ __device__ __forceinline__ uint4 load_bf16x8_slow(const __nv_bfloat16* base, int
 
 // SWAR BF16->FP16 (Turing has no BF16 MMA). `& 0x7ff87ff8` clears bits [2:0] per lane: BF16 has 7 mantissa
 // bits, so FP16 bits [2:0] must be 000 -- leaving them in lets the low lane's <<3 carry bleed into the high
-// lane's mantissa (+0.39% on every odd element). Lanes below the FP16 normal range are reported through
-// sub_bits and converted exactly by the caller (this trick cannot encode subnormals); |x| >= 2^14 goes
+// lane's mantissa (+0.39% on every odd element). Non-zero lanes below the FP16 normal range are reported through
+// sub_bits and converted exactly by the caller (exact +-0.0 stays on the SWAR fast path); |x| >= 2^14 goes
 // through the rescaled rewrite instead.
 __device__ __forceinline__ std::uint32_t bf16x2_to_f16x2_swar(std::uint32_t u, std::uint32_t& ovf_bits,
                                                               std::uint32_t& sub_bits) {
   const std::uint32_t abs2 = u & 0x7fff7fffu;
   ovf_bits |= (abs2 + 0x397f397fu);
   const std::uint32_t ge = (abs2 + 0x47804780u) & 0x80008000u;
-  sub_bits |= (0x80008000u ^ ge);
+  const std::uint32_t nz = (abs2 + 0x7fff7fffu) & 0x80008000u;
+  sub_bits |= (nz & ~ge);
   const std::uint32_t mask = (ge - (ge >> 15)) | ge;
   const std::uint32_t body = (((abs2 | 0x80008000u) - 0x38003800u) << 3) & 0x7ff87ff8u;
   return ((u & 0x80008000u) | body) & mask;
 }
 
-__device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 raw, std::uint32_t& ovf_bits) {
-  std::uint32_t sub = 0u;
-  const uint4 bits = make_uint4(bf16x2_to_f16x2_swar(raw.x, ovf_bits, sub),
-                                bf16x2_to_f16x2_swar(raw.y, ovf_bits, sub),
-                                bf16x2_to_f16x2_swar(raw.z, ovf_bits, sub),
-                                bf16x2_to_f16x2_swar(raw.w, ovf_bits, sub));
-  if ((sub & 0x80008000u) == 0u) return bits;
+__device__ __forceinline__ uint4 bf16x8_to_f16x8_exact(uint4 raw) {
   const auto* src = reinterpret_cast<const __nv_bfloat162*>(&raw);
   uint4 out;
   auto* dst = reinterpret_cast<__half2*>(&out);
@@ -62,6 +58,16 @@ __device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 raw, std::uint32_t& ovf_b
     dst[i] = __floats2half2_rn(f.x, f.y);
   }
   return out;
+}
+
+__device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 raw, std::uint32_t& ovf_bits) {
+  std::uint32_t sub = 0u;
+  const uint4 bits = make_uint4(bf16x2_to_f16x2_swar(raw.x, ovf_bits, sub),
+                                bf16x2_to_f16x2_swar(raw.y, ovf_bits, sub),
+                                bf16x2_to_f16x2_swar(raw.z, ovf_bits, sub),
+                                bf16x2_to_f16x2_swar(raw.w, ovf_bits, sub));
+  if ((sub & 0x80008000u) == 0u) return bits;
+  return bf16x8_to_f16x8_exact(raw);
 }
 
 __device__ __forceinline__ float bf16x8_amax(uint4 raw) {
@@ -86,6 +92,7 @@ __device__ __forceinline__ uint4 bf16x8_to_f16x8_scaled(uint4 raw, float scale) 
   }
   return out;
 }
+#endif
 
 template <int kBM, int kBN, int kThreads, int kMinBlocks, bool FastPath>
 __global__ void __launch_bounds__(kThreads, kMinBlocks)
@@ -98,18 +105,27 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 
   constexpr int k_warps = kThreads / 32;
-  constexpr int k_wm_tiles = 2;
-  constexpr int k_wn_tiles = (kBN == 128) ? 8 : 4;
+  constexpr int k_warps_m = k_warps / 2;
+  constexpr int k_wm_stride = kBM / k_warps_m;
+  constexpr int k_wm_tiles = k_wm_stride / 16;
+  constexpr int k_wn_stride = kBN / 2;
+  constexpr int k_wn_tiles = k_wn_stride / 8;
   constexpr int k_wn_pairs = k_wn_tiles / 2;
-  constexpr int k_wn_stride = (kBN == 128) ? 64 : 32;
-  static_assert(kBM == kBN && (kBM == 128 || kBM == 64));
+  constexpr int k_row_step = kThreads / 4;
+  constexpr int k_a_iters = kBM / k_row_step;
+  constexpr int k_b_iters = kBN / k_row_step;
+  static_assert(kBM % k_row_step == 0 && kBN % k_row_step == 0 && (k_row_step & 7) == 0);
 
+  // Alias the overflow-reduction buffer onto stage A so static SMEM stays 24 KiB (64x128) / 16 KiB (64x64).
+  union StageA {
+    alignas(128) __half tile[kBM * k_bk];
+    alignas(128) float red[2 * k_warps];
+  };
   struct Smem {
-    alignas(128) __half a[2][kBM * k_bk];
+    StageA a[2];
     alignas(128) __half b[2][kBN * k_bk];
   };
   __shared__ Smem sm;
-  __shared__ float red[2 * k_warps];
 
   const int batch = static_cast<int>(blockIdx.z);
   const int tile_m = static_cast<int>(blockIdx.x) >> log_tile;
@@ -127,58 +143,81 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
   const __nv_bfloat16* xb = x + std::size_t(batch) * stride_x;
   __nv_bfloat16* yb = y + std::size_t(batch) * stride_y;
 
-  constexpr int k_half_r = kBM / 2;
   const int r0 = tid >> 2, c8 = tid & 3;
   const int w_off0 = swz_f16_32(r0, c8);
-  const int w_off_step = k_half_r * k_bk;
-  const bool valid_a0 = (bm + r0) < m, valid_a1 = (bm + r0 + k_half_r) < m;
-  const bool valid_b0 = (bn + r0) < n, valid_b1 = (bn + r0 + k_half_r) < n;
-  const __nv_bfloat16* a_ptr0 = valid_a0 ? (xb + std::size_t(bm + r0) * ldx + c8 * 8) : nullptr;
-  const __nv_bfloat16* a_ptr1 = valid_a1 ? (xb + std::size_t(bm + r0 + k_half_r) * ldx + c8 * 8) : nullptr;
-  const __nv_bfloat16* b_ptr0 = valid_b0 ? (wb + std::size_t(bn + r0) * ldw + c8 * 8) : nullptr;
-  const __nv_bfloat16* b_ptr1 = valid_b1 ? (wb + std::size_t(bn + r0 + k_half_r) * ldw + c8 * 8) : nullptr;
+  const int w_off_step = k_row_step * k_bk;
+  bool valid_a[k_a_iters], valid_b[k_b_iters];
+  const __nv_bfloat16* a_ptr[k_a_iters];
+  const __nv_bfloat16* b_ptr[k_b_iters];
+#pragma unroll
+  for (int i = 0; i < k_a_iters; ++i) {
+    const int gr = bm + r0 + i * k_row_step;
+    valid_a[i] = gr < m;
+    a_ptr[i] = valid_a[i] ? (xb + std::size_t(gr) * ldx + c8 * 8) : nullptr;
+  }
+#pragma unroll
+  for (int i = 0; i < k_b_iters; ++i) {
+    const int gn = bn + r0 + i * k_row_step;
+    valid_b[i] = gn < n;
+    b_ptr[i] = valid_b[i] ? (wb + std::size_t(gn) * ldw + c8 * 8) : nullptr;
+  }
 
-  auto load_tile = [&](int k0, uint4 (&pa)[2], uint4 (&pb)[2]) {
+  auto load_tile = [&](int k0, uint4 (&pa)[k_a_iters], uint4 (&pb)[k_b_iters]) {
     if constexpr (FastPath) {
-      pa[0] = valid_a0 ? *reinterpret_cast<const uint4*>(a_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
-      pa[1] = valid_a1 ? *reinterpret_cast<const uint4*>(a_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
-      pb[0] = valid_b0 ? *reinterpret_cast<const uint4*>(b_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
-      pb[1] = valid_b1 ? *reinterpret_cast<const uint4*>(b_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int i = 0; i < k_a_iters; ++i) {
+        pa[i] = valid_a[i] ? *reinterpret_cast<const uint4*>(a_ptr[i] + k0) : make_uint4(0u, 0u, 0u, 0u);
+      }
+#pragma unroll
+      for (int i = 0; i < k_b_iters; ++i) {
+        pb[i] = valid_b[i] ? *reinterpret_cast<const uint4*>(b_ptr[i] + k0) : make_uint4(0u, 0u, 0u, 0u);
+      }
     } else {
-      pa[0] = load_bf16x8_slow(xb, bm + r0, k0, c8, m, k, ldx, trans_x);
-      pa[1] = load_bf16x8_slow(xb, bm + r0 + k_half_r, k0, c8, m, k, ldx, trans_x);
-      pb[0] = load_bf16x8_slow(wb, bn + r0, k0, c8, n, k, ldw, !trans_w);
-      pb[1] = load_bf16x8_slow(wb, bn + r0 + k_half_r, k0, c8, n, k, ldw, !trans_w);
+#pragma unroll
+      for (int i = 0; i < k_a_iters; ++i) {
+        pa[i] = load_bf16x8_slow(xb, bm + r0 + i * k_row_step, k0, c8, m, k, ldx, trans_x);
+      }
+#pragma unroll
+      for (int i = 0; i < k_b_iters; ++i) {
+        pb[i] = load_bf16x8_slow(wb, bn + r0 + i * k_row_step, k0, c8, n, k, ldw, !trans_w);
+      }
     }
   };
 
-  auto commit_stage = [&](int st, const uint4 (&pa)[2], const uint4 (&pb)[2], float& stage_scale) {
+  auto commit_stage = [&](int st, const uint4 (&pa)[k_a_iters], const uint4 (&pb)[k_b_iters], float& stage_scale) {
     std::uint32_t ovf_bits = 0u;
-    *reinterpret_cast<uint4*>(&sm.a[st][w_off0]) = bf16x8_to_f16x8(pa[0], ovf_bits);
-    *reinterpret_cast<uint4*>(&sm.a[st][w_off0 + w_off_step]) = bf16x8_to_f16x8(pa[1], ovf_bits);
-    *reinterpret_cast<uint4*>(&sm.b[st][w_off0]) = bf16x8_to_f16x8(pb[0], ovf_bits);
-    *reinterpret_cast<uint4*>(&sm.b[st][w_off0 + w_off_step]) = bf16x8_to_f16x8(pb[1], ovf_bits);
+#pragma unroll
+    for (int i = 0; i < k_a_iters; ++i) {
+      *reinterpret_cast<uint4*>(&sm.a[st].tile[w_off0 + i * w_off_step]) = bf16x8_to_f16x8(pa[i], ovf_bits);
+    }
+#pragma unroll
+    for (int i = 0; i < k_b_iters; ++i) {
+      *reinterpret_cast<uint4*>(&sm.b[st][w_off0 + i * w_off_step]) = bf16x8_to_f16x8(pb[i], ovf_bits);
+    }
     if (!__syncthreads_or((ovf_bits & 0x80008000u) != 0u)) {
       stage_scale = 1.f;
       return;
     }
-    float amax_a = fmaxf(bf16x8_amax(pa[0]), bf16x8_amax(pa[1]));
-    float amax_b = fmaxf(bf16x8_amax(pb[0]), bf16x8_amax(pb[1]));
+    float amax_a = 0.f, amax_b = 0.f;
+#pragma unroll
+    for (int i = 0; i < k_a_iters; ++i) amax_a = fmaxf(amax_a, bf16x8_amax(pa[i]));
+#pragma unroll
+    for (int i = 0; i < k_b_iters; ++i) amax_b = fmaxf(amax_b, bf16x8_amax(pb[i]));
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) {
       amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, mask));
       amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, mask));
     }
     if (lane == 0) {
-      red[warp] = amax_a;
-      red[k_warps + warp] = amax_b;
+      sm.a[st].red[warp] = amax_a;
+      sm.a[st].red[k_warps + warp] = amax_b;
     }
     __syncthreads();
     float blk_a = 0.f, blk_b = 0.f;
 #pragma unroll
     for (int wi = 0; wi < k_warps; ++wi) {
-      blk_a = fmaxf(blk_a, red[wi]);
-      blk_b = fmaxf(blk_b, red[k_warps + wi]);
+      blk_a = fmaxf(blk_a, sm.a[st].red[wi]);
+      blk_b = fmaxf(blk_b, sm.a[st].red[k_warps + wi]);
     }
     __syncthreads();
     const bool sca = blk_a > 16384.f;
@@ -186,18 +225,22 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
     const float sa = sca ? (16384.f / blk_a) : 1.f;
     const float sb = scb ? (16384.f / blk_b) : 1.f;
     stage_scale = (sca ? (blk_a * (1.f / 16384.f)) : 1.f) * (scb ? (blk_b * (1.f / 16384.f)) : 1.f);
-    *reinterpret_cast<uint4*>(&sm.a[st][w_off0]) = bf16x8_to_f16x8_scaled(pa[0], sa);
-    *reinterpret_cast<uint4*>(&sm.a[st][w_off0 + w_off_step]) = bf16x8_to_f16x8_scaled(pa[1], sa);
-    *reinterpret_cast<uint4*>(&sm.b[st][w_off0]) = bf16x8_to_f16x8_scaled(pb[0], sb);
-    *reinterpret_cast<uint4*>(&sm.b[st][w_off0 + w_off_step]) = bf16x8_to_f16x8_scaled(pb[1], sb);
+#pragma unroll
+    for (int i = 0; i < k_a_iters; ++i) {
+      *reinterpret_cast<uint4*>(&sm.a[st].tile[w_off0 + i * w_off_step]) = bf16x8_to_f16x8_scaled(pa[i], sa);
+    }
+#pragma unroll
+    for (int i = 0; i < k_b_iters; ++i) {
+      *reinterpret_cast<uint4*>(&sm.b[st][w_off0 + i * w_off_step]) = bf16x8_to_f16x8_scaled(pb[i], sb);
+    }
     __syncthreads();
   };
 
-  const int a_ld_off0 = swz_f16_32(wm * 32 + (lane & 15), lane >> 4);
+  const int a_ld_off0 = swz_f16_32(wm * k_wm_stride + (lane & 15), lane >> 4);
   const int b_ld_off0 = swz_f16_32(wn * k_wn_stride + (lane & 7) + ((lane & 16) >> 1), (lane >> 3) & 1);
 
   float acc[k_wm_tiles][k_wn_tiles][4] = {};
-  uint4 pa[2], pb[2];
+  uint4 pa[k_a_iters], pb[k_b_iters];
   float cur_scale = 1.f;
   if (k > 0) {
     load_tile(0, pa, pb);
@@ -210,15 +253,17 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
     const bool has_next = next_k0 < k;
     if (has_next) load_tile(next_k0, pa, pb);
 
-    const __half* sa = sm.a[stage];
+    const __half* sa = sm.a[stage].tile;
     const __half* sb = sm.b[stage];
     if (cur_scale == 1.f) {
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         const int k_xor = ks << 4;
         std::uint32_t fa[k_wm_tiles][4];
-        kernels::ldmatrix_x4(fa[0], &sa[a_ld_off0 ^ k_xor]);
-        kernels::ldmatrix_x4(fa[1], &sa[(a_ld_off0 + 512) ^ k_xor]);
+#pragma unroll
+        for (int mi = 0; mi < k_wm_tiles; ++mi) {
+          kernels::ldmatrix_x4(fa[mi], &sa[(a_ld_off0 + mi * 512) ^ k_xor]);
+        }
 #pragma unroll
         for (int ni2 = 0; ni2 < k_wn_pairs; ++ni2) {
           std::uint32_t fb[4];
@@ -235,8 +280,10 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
       for (int ks = 0; ks < 2; ++ks) {
         const int k_xor = ks << 4;
         std::uint32_t fa[k_wm_tiles][4];
-        kernels::ldmatrix_x4(fa[0], &sa[a_ld_off0 ^ k_xor]);
-        kernels::ldmatrix_x4(fa[1], &sa[(a_ld_off0 + 512) ^ k_xor]);
+#pragma unroll
+        for (int mi = 0; mi < k_wm_tiles; ++mi) {
+          kernels::ldmatrix_x4(fa[mi], &sa[(a_ld_off0 + mi * 512) ^ k_xor]);
+        }
 #pragma unroll
         for (int ni2 = 0; ni2 < k_wn_pairs; ++ni2) {
           std::uint32_t fb[4];
@@ -269,7 +316,7 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
   for (int mi = 0; mi < k_wm_tiles; ++mi) {
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
-      const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
+      const int gr = bm + wm * k_wm_stride + mi * 16 + gid + 8 * rr;
       if (gr >= m) continue;
 #pragma unroll
       for (int ni = 0; ni < k_wn_tiles; ++ni) {
@@ -321,7 +368,8 @@ void launch_sm75_bf16(const DenseGemm& g, std::int64_t ldw, std::int64_t ldx, st
   const dim3 grid(static_cast<unsigned>(tiles_m * grp), static_cast<unsigned>((tiles_n + grp - 1) / grp),
                   static_cast<unsigned>(g.batches));
   kernels::dispatch_bool(fast_path, [&](auto tag) {
-    constexpr auto fn = sm75_bf16_gemm_kernel<kBM, kBN, kThreads, kMinBlocks, decltype(tag)::value>;
+    constexpr bool k_fast = decltype(tag)::value;
+    constexpr auto fn = sm75_bf16_gemm_kernel<kBM, kBN, kThreads, kMinBlocks, k_fast>;
     kernels::configure_smem<fn, true>(0);
     fn<<<grid, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(g.w), static_cast<const __nv_bfloat16*>(g.x),
@@ -343,7 +391,7 @@ void sm75_bf16_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   const bool fast_path = !g.trans_x && g.trans_w && (g.k & 31) == 0 && (ldx & 7) == 0 && (ldw & 7) == 0 &&
                          kernels::is_aligned16(g.x) && kernels::is_aligned16(g.w);
   if (g.m >= 64 && g.n >= 96) {
-    launch_sm75_bf16<128, 128, 256, 1>(g, ldw, ldx, ldy, fast_path, stream);
+    launch_sm75_bf16<64, 128, 128, 2>(g, ldw, ldx, ldy, fast_path, stream);
   } else {
     launch_sm75_bf16<64, 64, 128, 2>(g, ldw, ldx, ldy, fast_path, stream);
   }

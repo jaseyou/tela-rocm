@@ -2,8 +2,8 @@
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
-#include "core/log.h"
 #include "core/os.h"
+#include "core/perf.h"
 
 #include <cuda_runtime.h>
 
@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace tela::vram {
 namespace {
@@ -26,10 +27,19 @@ struct NvmlMemory {
   std::uint64_t used = 0;
 };
 
+struct NvmlProcessInfo {
+  unsigned int pid = 0;
+  unsigned long long used_gpu_memory = 0;
+  unsigned int gpu_instance_id = 0;
+  unsigned int compute_instance_id = 0;
+};
+
 struct NvmlApi {
   int (*init_v2)() = nullptr;
   int (*handle_by_pci)(const char*, void**) = nullptr;
   int (*memory_info)(void*, NvmlMemory*) = nullptr;
+  int (*compute_procs)(void*, unsigned int*, NvmlProcessInfo*) = nullptr;
+  int (*graphics_procs)(void*, unsigned int*, NvmlProcessInfo*) = nullptr;
   bool ready = false;
 };
 
@@ -46,30 +56,87 @@ const NvmlApi& nvml_api() noexcept {
         !load(out.handle_by_pci, "nvmlDeviceGetHandleByPciBusId_v2") ||
         !load(out.memory_info, "nvmlDeviceGetMemoryInfo"))
       return out;
+    if (!load(out.compute_procs, "nvmlDeviceGetComputeRunningProcesses_v3"))
+      load(out.compute_procs, "nvmlDeviceGetComputeRunningProcesses_v2");
+    if (!load(out.graphics_procs, "nvmlDeviceGetGraphicsRunningProcesses_v3"))
+      load(out.graphics_procs, "nvmlDeviceGetGraphicsRunningProcesses_v2");
     out.ready = (out.init_v2() == 0);
     return out;
   }();
   return api;
 }
 
-bool query_nvml_free_bytes(int device, std::size_t& out_free_bytes) noexcept {
-  const NvmlApi& api = nvml_api();
-  if (!api.ready) return false;
+void* nvml_handle_for_device(const NvmlApi& api, int device) noexcept {
   int dev = device;
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
-    return false;
+    return nullptr;
   }
   char pci_bus_id[64] = {};
   if (cudaDeviceGetPCIBusId(pci_bus_id, int(sizeof(pci_bus_id)), dev) != cudaSuccess) {
     (void)cudaGetLastError();
-    return false;
+    return nullptr;
   }
   void* handle = nullptr;
-  if (api.handle_by_pci(pci_bus_id, &handle) != 0 || !handle) return false;
+  if (api.handle_by_pci(pci_bus_id, &handle) != 0) return nullptr;
+  return handle;
+}
+
+bool query_nvml_free_bytes(int device, std::size_t& out_free_bytes) noexcept {
+  const NvmlApi& api = nvml_api();
+  if (!api.ready) return false;
+  void* handle = nvml_handle_for_device(api, device);
+  if (!handle) return false;
   NvmlMemory mem{};
   if (api.memory_info(handle, &mem) != 0 || mem.total == 0) return false;
   out_free_bytes = static_cast<std::size_t>(mem.free);
+  return true;
+}
+
+bool query_nvml_self_used_bytes(int device, std::size_t total_vram, std::size_t& out_used_bytes) noexcept {
+  const NvmlApi& api = nvml_api();
+  if (!api.ready || (!api.compute_procs && !api.graphics_procs)) return false;
+  void* handle = nvml_handle_for_device(api, device);
+  if (!handle) return false;
+  constexpr int k_nvml_insufficient_size = 7;
+  constexpr unsigned long long k_nvml_not_available = ~0ULL;
+  const std::uint64_t self_pid = os::process_id();
+  bool found = false;
+  std::size_t best = 0;
+
+  auto scan_list = [&](int (*fn)(void*, unsigned int*, NvmlProcessInfo*)) noexcept {
+    if (!fn) return;
+    try {
+      unsigned int cap = 32;
+      std::vector<NvmlProcessInfo> buf;
+      for (int attempt = 0; attempt < 4; ++attempt) {
+        unsigned int count = cap;
+        buf.resize(count);
+        const int rc = fn(handle, &count, buf.data());
+        if (rc == 0) {
+          const unsigned int n = std::min(count, cap);
+          for (unsigned int i = 0; i < n; ++i) {
+            if (static_cast<std::uint64_t>(buf[i].pid) != self_pid) continue;
+            const unsigned long long mem = buf[i].used_gpu_memory;
+            if (mem == k_nvml_not_available || (total_vram > 0 && mem > total_vram)) continue;
+            best = std::max(best, static_cast<std::size_t>(mem));
+            found = true;
+          }
+          return;
+        }
+        if (rc == k_nvml_insufficient_size) {
+          cap = std::min<unsigned int>(std::max(count, cap * 2), 4096u);
+          continue;
+        }
+        return;
+      }
+    } catch (...) {}
+  };
+
+  scan_list(api.compute_procs);
+  scan_list(api.graphics_procs);
+  if (!found || best == 0) return false;
+  out_used_bytes = best;
   return true;
 }
 
@@ -109,14 +176,28 @@ std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::s
     return usable_bytes(device, owned_bytes, cap_bytes, fixed_bytes);
   } catch (...) {
     const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
-    static std::once_flag logged_once;
-    std::call_once(logged_once, [cap_bytes] {
-      log("[tela:perf]",
-          cap_bytes > 0 ? "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=use_vram_budget"
-                        : "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
-    });
+    perf::state().note("vram_estimate_fallback",
+                       cap_bytes > 0 ? "cudaMemGetInfo_failed; using vram_budget" : "cudaMemGetInfo_failed; assuming 24 GiB");
     return sat_sub(budget_from_raw(raw), fixed_bytes);
   }
+}
+
+std::size_t self_used_bytes(int device) noexcept {
+  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
+  if (!has_driver) return 0;
+  int dev = device;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  if (dev < 0) return 0;
+  gpu::NothrowDeviceGuard scope(dev);
+  std::size_t free_bytes = 0, total_bytes = 0;
+  const bool has_mem = (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess);
+  if (!has_mem) (void)cudaGetLastError();
+  std::size_t nvml_used = 0;
+  if (query_nvml_self_used_bytes(dev, total_bytes, nvml_used)) return nvml_used;
+  return (has_mem && total_bytes >= free_bytes) ? (total_bytes - free_bytes) : 0;
 }
 
 bool is_unified_memory(int device) noexcept {

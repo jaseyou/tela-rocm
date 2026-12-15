@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/perf.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
@@ -16,6 +17,13 @@
 #include <type_traits>
 
 namespace tela::nn {
+
+inline constexpr perf::OffReason k_off_bf16{"bf16", false}, k_off_branch_lora{"branch_lora", false},
+    k_off_hessian_capture{"hessian_capture", false}, k_off_post_input{"post_input", false},
+    k_off_small_l2{"small_l2", false}, k_off_mode{"mode", false}, k_off_group_rank{"group_rank", false},
+    k_off_cc_lt_80{"cc<80", false}, k_off_small_smem{"small_smem", false}, k_off_format{"format", false};
+inline constexpr perf::OffReason k_off_norm_unsupported{"norm", true}, k_off_shape_unsupported{"shape", true},
+    k_off_mixed_format{"mixed_format", true};
 
 struct LinearHooks {
   int tap_slot = 0;

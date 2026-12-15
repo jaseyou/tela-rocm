@@ -52,7 +52,7 @@ struct Settings {
   float taylor_alpha = -0.15f;
   int qkv_chunk = -1;
   bool swiglu_quant = true;
-  CudaGraph cuda_graph = CudaGraph::off;
+  CudaGraph cuda_graph = CudaGraph::auto_;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;
   bool operator==(const Settings&) const = default;

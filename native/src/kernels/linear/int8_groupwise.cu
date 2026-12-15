@@ -7,6 +7,7 @@
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>

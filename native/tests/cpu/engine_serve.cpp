@@ -1,4 +1,5 @@
 #include "check.h"
+#include "core/log.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
@@ -18,12 +19,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifdef _WIN32
@@ -948,29 +951,15 @@ void test_prod_lifecycle_and_tsan_concurrency() {
 void test_video_job_failure_logging() {
   TempDir tmp("serve_video_err_log");
   auto run_mode = [&](std::string log_fmt) {
-    const fs::path log_file = tmp.dir / ("err_" + log_fmt + ".log");
-#ifdef _WIN32
-    auto fd_dup = _dup;
-    auto fd_dup2 = _dup2;
-    auto fd_close = _close;
-    auto fd_fileno = _fileno;
-#else
-    auto fd_dup = ::dup;
-    auto fd_dup2 = ::dup2;
-    auto fd_close = ::close;
-    auto fd_fileno = ::fileno;
-#endif
-    std::fflush(stderr);
-    const int saved = fd_dup(2);
-    std::FILE* out = std::fopen(log_file.string().c_str(), "w");
-    require(out != nullptr && saved >= 0, "stderr capture open");
-    fd_dup2(fd_fileno(out), 2);
-    try {
+    return check::capture_stderr(tmp.dir / ("err_" + log_fmt + ".log"), [&] {
       cli::RenderBackend backend;
       backend.work_dir = tmp.dir / ("work_" + log_fmt);
       backend.log_format = log_fmt;
       backend.initially_ready = true;
-      backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+      std::promise<void> render_invoked;
+      auto render_future = render_invoked.get_future();
+      backend.render = [&render_invoked](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+        render_invoked.set_value();
         throw std::runtime_error("boom_gpu_oom");
       };
       cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
@@ -979,26 +968,13 @@ void test_video_job_failure_logging() {
       const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
       require(post && post->status == 202, "enqueue failing video job");
       const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
-      bool failed = false;
-      for (int i = 0; i < 200; ++i) {
-        const auto get = c.Get("/v1/videos/" + vid);
-        if (get && get->status == 200 && nlohmann::json::parse(get->body).at("status") == "failed") {
-          failed = true;
-          break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      }
+      require(render_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "failing video job invoked render callback");
+      const auto sse = c.Get("/v1/videos/" + vid + "/events");
       server.stop();
-      require(failed, "failing video job reached failed status");
-    } catch (...) {
-      std::fflush(stderr);
-      fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-      throw;
-    }
-    std::fflush(stderr);
-    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-    std::ifstream in(log_file);
-    return std::string((std::istreambuf_iterator<char>(in)), {});
+      require(sse && sse->status == 200 && sse->body.find("event: failed") != std::string::npos,
+              "failing video job reached failed status");
+    });
   };
 
   const std::string text_log = run_mode("text");
@@ -1010,6 +986,154 @@ void test_video_job_failure_logging() {
   require(json_log.find("\"event\":\"video_job_failed\"") != std::string::npos &&
               json_log.find("boom_gpu_oom") != std::string::npos,
           "json log-format logs video_job_failed JSON: " + json_log);
+}
+
+void test_serve_json_log_sink_and_lifecycle() {
+  TempDir tmp("serve_json_log_sink");
+
+  {
+    const auto cfg_json = cli::parse_serve_args({"--log-format", "JSON"});
+    require(cfg_json.log_format == "json", "parse_serve_args normalizes --log-format JSON");
+    const auto cfg_text = cli::parse_serve_args({"--log-format=text"});
+    require(cfg_text.log_format == "text", "parse_serve_args accepts --log-format=text");
+    require(!check::error_of([] { (void)cli::parse_serve_args({"--log-format", "yaml"}); }).empty(),
+            "--log-format rejects invalid values");
+    require(cli::install_serve_log_sink("text") == nullptr, "text log-format installs no sink");
+  }
+
+  auto split_lines = [](std::string_view text) {
+    std::vector<std::string> lines;
+    for (std::size_t pos = 0; pos < text.size();) {
+      const std::size_t nl = text.find('\n', pos);
+      std::string_view line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      if (!line.empty()) lines.emplace_back(line);
+      if (nl == std::string_view::npos) break;
+      pos = nl + 1;
+    }
+    return lines;
+  };
+
+  {
+    const std::string inj_msg = "bad\"quote\nline2\r\t\x01end";
+    const auto lines = split_lines(check::capture_stderr(tmp.dir / "sink_json.log", [&] {
+      {
+        const auto sink = cli::install_serve_log_sink("json");
+        require(sink != nullptr, "json log-format installs ScopedLogSink");
+        log("serve", "started");
+        notice("\x1b[38;2;244;239;231mclean_notice\x1b[0m");
+        warn("h3", inj_msg);
+      }
+      log("serve", "after_sink_plain");
+    }));
+    require(lines.size() == 4, "expected 3 JSON lines + 1 plain line, got " + std::to_string(lines.size()));
+    const auto j0 = nlohmann::json::parse(lines[0]);
+    const auto j1 = nlohmann::json::parse(lines[1]);
+    const auto j2 = nlohmann::json::parse(lines[2]);
+    require(j0["level"] == "info" && j0["tag"] == "serve" && j0["msg"] == "started" && j0["ts"].is_number_integer(),
+            "info JSON entry valid");
+    require(j1["level"] == "notice" && j1["msg"] == "clean_notice", "notice JSON strips ANSI escapes");
+    require(j2["level"] == "warn" && j2["tag"] == "h3" && j2["msg"] == inj_msg,
+            "warn JSON safely escapes quotes and control characters");
+    require(lines[3] == "serve after_sink_plain", "stderr reverts to plain log text after sink pops");
+  }
+
+  {
+    const std::string raw = check::capture_stderr(tmp.dir / "legacy_render.log", [&] {
+      const auto sink = cli::install_serve_log_sink("json");
+      cli::RenderBackend backend;
+      backend.work_dir = tmp.dir / "work_legacy";
+      backend.allow_legacy_render = true;
+      backend.log_format = "json";
+      backend.initially_ready = true;
+      backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+        write_bytes(spec.out, "PNG");
+        return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
+      };
+      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      server.start();
+      httplib::Client c("127.0.0.1", server.port());
+      const fs::path legacy_out = tmp.dir / "legacy_out.png";
+      const std::string body = nlohmann::json{{"prompt", "hi"}, {"out", legacy_out.string()}}.dump();
+      const auto r = c.Post("/render", body, "application/json");
+      server.stop();
+      require(r && r->status == 200, "legacy POST /render returns 200 when enabled");
+    });
+    bool saw_dep = false;
+    for (const std::string& ln : split_lines(raw)) {
+      const auto j = nlohmann::json::parse(ln);
+      if (j.value("level", "") == "warn" &&
+          j.value("msg", "").find("/render is deprecated") != std::string::npos) {
+        saw_dep = true;
+      }
+    }
+    require(saw_dep, "POST /render emits deprecation warning in JSON serve logs");
+  }
+
+  {
+    const std::string err_payload = "oom\"\n{\"injected\":true}\r\t\x01tail";
+    const std::string raw = check::capture_stderr(tmp.dir / "video_inj.log", [&] {
+      cli::RenderBackend backend;
+      backend.work_dir = tmp.dir / "work_inj";
+      backend.log_format = "json";
+      backend.initially_ready = true;
+      backend.render = [&err_payload](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+        throw std::runtime_error(err_payload);
+      };
+      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      server.start();
+      httplib::Client c("127.0.0.1", server.port());
+      const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
+      require(post && post->status == 202, "enqueue injected failure video job");
+      const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
+      const auto sse = c.Get("/v1/videos/" + vid + "/events");
+      server.stop();
+      require(sse && sse->status == 200 && sse->body.find("event: failed") != std::string::npos,
+              "injected failure job finishes cleanly");
+    });
+    bool saw_vid_fail = false;
+    for (const std::string& ln : split_lines(raw)) {
+      const auto j = nlohmann::json::parse(ln);
+      if (j.value("event", "") == "video_job_failed") {
+        require(!j.contains("injected") && j["error"] == err_payload,
+                "video_job_failed escapes control chars without JSON injection");
+        saw_vid_fail = true;
+      }
+    }
+    require(saw_vid_fail, "found escaped video_job_failed JSON event");
+  }
+
+  {
+    const fs::path empty_models = tmp.dir / "empty_models";
+    fs::create_directories(empty_models);
+    std::string err_msg;
+    const auto lines = split_lines(check::capture_stderr(tmp.dir / "cli_serve_lifecycle.log", [&] {
+      cli::ServeConfig cfg;
+      cfg.host = "127.0.0.1";
+      cfg.port = 0;
+      cfg.log_format = "json";
+      cfg.api_key = "sk-test-json-serve";
+      cfg.work_dir = tmp.dir / "serve_work";
+      cfg.engine_options = {"models=" + empty_models.string(), "checkpoint=missing_serve_ckpt.safetensors"};
+      err_msg = check::error_of([&] { (void)cli::serve(cfg); });
+      log("serve", "post_unwind_plain");
+    }));
+    require(!err_msg.empty(), "cli::serve fails cleanly when startup checkpoint is missing");
+    bool saw_listen = false, saw_api = false, saw_plain_unwind = false;
+    for (const std::string& ln : lines) {
+      if (ln == "serve post_unwind_plain") {
+        saw_plain_unwind = true;
+        continue;
+      }
+      const auto j = nlohmann::json::parse(ln);
+      if (j["tag"] == "serve" && j["msg"].get<std::string>().find("listening on 127.0.0.1:") != std::string::npos) {
+        saw_listen = true;
+      }
+      if (j["tag"] == "serve" && j["msg"] == "API key required on /v1/* routes") saw_api = true;
+    }
+    require(saw_listen && saw_api && saw_plain_unwind,
+            "cli::serve emits JSON logs during startup/loader failure and unwinds ScopedLogSink cleanly");
+  }
 }
 
 void test_controlnet_http_preflight() {
@@ -1046,11 +1170,202 @@ void test_controlnet_http_preflight() {
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
 }
 
+void test_extend_media_modifiers() {
+  const TempDir tmp("tela_extend_modifiers");
+  cli::ScopedTempFiles temps;
+  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+
+  const std::string bare = "prev.mp4";
+  auto [base, suffix] = cli::split_media_option_modifiers(bare, "extend");
+  require(base == "prev.mp4" && suffix.empty(), "bare --extend path keeps zero modifiers");
+
+  const std::string rel = "clip.mp4:39:at=0:audio";
+  std::tie(base, suffix) = cli::split_media_option_modifiers(rel, "extend");
+  require(base == "clip.mp4" && suffix == ":39:at=0:audio", "--extend modifiers split from media path");
+  require(cli::extract_media_option_path(rel, "extend") == fs::path("clip.mp4"),
+          "--extend media path extraction drops modifiers");
+
+  const std::string win = "C:\\vid\\clip.mp4:22:at=-22:no-audio:soft";
+  std::tie(base, suffix) = cli::split_media_option_modifiers(win, "extend");
+  require(base == "C:\\vid\\clip.mp4" && suffix == ":22:at=-22:no-audio:soft",
+          "Windows drive colon survives --extend modifier stripping");
+
+  const std::string at_path = "/home/user@work/clip@v2.mp4:39:at=-39";
+  std::tie(base, suffix) = cli::split_media_option_modifiers(at_path, "extend");
+  require(base == "/home/user@work/clip@v2.mp4" && suffix == ":39:at=-39",
+          "at-sign in directory and file names survives --extend modifier splitting");
+
+  for (const char* drive_only : {"C:39", "C:soft", "C:no-audio", "C:audio", "C:at=0"}) {
+    std::tie(base, suffix) = cli::split_media_option_modifiers(drive_only, "extend");
+    require(base == drive_only && suffix.empty(),
+            std::string("drive-relative '") + drive_only + "' keeps its single drive colon intact");
+  }
+  std::tie(base, suffix) = cli::split_media_option_modifiers("C:clip.mp4:39:at=0:no-audio", "extend");
+  require(base == "C:clip.mp4" && suffix == ":39:at=0:no-audio",
+          "drive-relative --extend path strips only trailing modifiers");
+
+  bool local_rejected = false;
+  try {
+    cli::RenderSpec local_spec;
+    cli::apply_spec_field(local_spec, "extend", "/etc/passwd:39:at=0:soft", cli::SpecPolicy::http_upload, nullptr,
+                          &resolver);
+  } catch (const cli::BadRequest& e) {
+    local_rejected = std::string_view(e.what()).find("not allowed over HTTP") != std::string_view::npos;
+  }
+  require(local_rejected, "HTTP upload_only rejects local --extend paths even with trailing modifiers");
+
+  const std::string uri = "data:video/mp4;base64," + cli::base64::encode("fake-mp4") + ":39:at=-39:no-audio:soft";
+  std::tie(base, suffix) = cli::split_media_option_modifiers(uri, "extend");
+  require(base == "data:video/mp4;base64," + cli::base64::encode("fake-mp4") &&
+              suffix == ":39:at=-39:no-audio:soft",
+          "data URI base64 payload is kept intact when --extend modifiers are stripped");
+
+  cli::RenderSpec spec;
+  cli::apply_spec_field(spec, "extend", uri, cli::SpecPolicy::http_upload, nullptr, &resolver);
+  require(spec.options.size() == 1 && spec.options[0].starts_with("extend="),
+          "HTTP --extend upload keeps one option");
+  const std::string value = spec.options[0].substr(std::string("extend=").size());
+  const std::size_t cut = value.find(":39:at=-39:no-audio:soft");
+  require(cut != std::string::npos && fs::path(value.substr(0, cut)).extension() == ".mp4",
+          "HTTP resolve_media materializes the video upload and reattaches --extend modifiers");
+}
+
+void test_structured_refs_inpaint_and_refmods() {
+  const check::ScratchDir td("serve_parity_137");
+  const fs::path rm_dir = td.dir / "refmods";
+  fs::create_directories(rm_dir);
+  write_bytes(rm_dir / "hero.safetensors", "stub-refmod-bytes");
+  write_bytes(rm_dir / "alpha.safetensors", "stub-refmod-alpha");
+  const fs::path outside_refmod = td.dir / "outside.safetensors";
+  write_bytes(outside_refmod, "outside-file-must-not-leak");
+  std::error_code symlink_ec;
+  fs::create_symlink(outside_refmod, rm_dir / "leak.safetensors", symlink_ec);
+  const bool symlink_created = !symlink_ec;
+
+  cli::RenderSpec captured{};
+  cli::RenderBackend backend;
+  backend.models_dir = td.dir;
+  backend.default_model = "h3-test";
+  backend.api_key = "secret-key-137";
+  backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{20000, 24000}; };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    captured = spec;
+    write_bytes(spec.out, "stub-png-bytes");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 16, 16, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  server.set_ready(true);
+  httplib::Client cli_http("127.0.0.1", server.port());
+  const httplib::Headers auth = {{"Authorization", "Bearer secret-key-137"}};
+
+  const auto rm_unauth = cli_http.Get("/v1/refmods");
+  require(rm_unauth && rm_unauth->status == 401, "GET /v1/refmods returns 401 without Bearer token");
+
+  const auto rm_res = cli_http.Get("/v1/refmods", auth);
+  require(rm_res && rm_res->status == 200, "GET /v1/refmods returns 200");
+  const auto rm_json = nlohmann::json::parse(rm_res->body);
+  require(rm_json["object"] == "list" && rm_json["data"].size() == 2 &&
+              rm_json["data"][0]["id"] == "alpha" && rm_json["data"][1]["id"] == "hero",
+          "GET /v1/refmods lists refmods/*.safetensors sorted deterministically and ignores symlinks");
+  if (symlink_created) {
+    bool leaked = false;
+    for (const auto& item : rm_json["data"])
+      if (item["id"] == "leak") leaked = true;
+    require(!leaked, "GET /v1/refmods must not follow a symlink out of refmods/");
+  }
+
+  const auto rm_post = cli_http.Post("/v1/refmods", auth, "{}", "application/json");
+  require(rm_post && rm_post->status == 405 && rm_post->get_header_value("Allow") == "GET",
+          "POST /v1/refmods returns 405 with Allow: GET");
+
+  const std::string rgba_png_b64 =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const std::string png_b64 = "data:image/png;base64," + cli::base64::encode("stub-png-bytes");
+  const nlohmann::json body = {
+      {"prompt", "edit test"},
+      {"size", "512x512"},
+      {"canvas", png_b64},
+      {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp"}, {"prompt_only", true}, {"window", "0..1"}}})},
+      {"inpaint_mask", rgba_png_b64},
+      {"mask_invert", true},
+      {"mask_grow", 6},
+      {"mask_feather", 4},
+  };
+  const auto edit_res = cli_http.Post("/v1/images/edits", auth, body.dump(), "application/json");
+  require(edit_res && edit_res->status == 200,
+          "POST /v1/images/edits with structured refs & inpaint_mask succeeds: " + (edit_res ? edit_res->body : "null"));
+  require(!captured.refs.empty() && captured.refs[0].find(":1mp:w0-1:prompt") != std::string::npos,
+          "structured ref object attaches :size:w<range>:prompt suffixes");
+  const auto mask_it = std::find_if(captured.options.begin(), captured.options.end(), [](const std::string& o) {
+    return o.starts_with("mask=") && o.find("mask_alpha_") != std::string::npos &&
+           o.find(":invert:grow=6:feather=4") != std::string::npos;
+  });
+  require(mask_it != captured.options.end(),
+          "RGBA alpha inpaint_mask runs convert_openai_rgba_mask before appending modifiers");
+
+  const nlohmann::json canvas_only = {
+      {"prompt", "canvas only edit"},
+      {"size", "512x512"},
+      {"canvas", png_b64},
+      {"inpaint_mask", png_b64},
+  };
+  const auto canvas_res = cli_http.Post("/v1/images/edits", auth, canvas_only.dump(), "application/json");
+  require(canvas_res && canvas_res->status == 200, "POST /v1/images/edits accepts canvas + inpaint_mask without refs");
+
+  const nlohmann::json structured_images = {
+      {"prompt", "structured images"},
+      {"size", "512x512"},
+      {"images", nlohmann::json::array({{{"data", png_b64}, {"size", "max"}}})},
+  };
+  const auto simg_res = cli_http.Post("/v1/images/edits", auth, structured_images.dump(), "application/json");
+  require(simg_res && simg_res->status == 200, "POST /v1/images/edits accepts structured objects in images[]");
+
+  const nlohmann::json vid_body = {
+      {"prompt", "video mask test"},
+      {"size", "512x512"},
+      {"frames", 5},
+      {"canvas", png_b64},
+      {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp"}, {"window", "0..1"}}})},
+      {"inpaint_mask", rgba_png_b64},
+      {"mask_invert", true},
+      {"mask_grow", 4},
+      {"mask_feather", 2},
+  };
+  const auto vid_res = cli_http.Post("/v1/videos", auth, vid_body.dump(), "application/json");
+  require(vid_res && (vid_res->status == 200 || vid_res->status == 202),
+          "POST /v1/videos accepts structured refs + inpaint_mask + modifiers: " + (vid_res ? vid_res->body : "null"));
+
+  const nlohmann::json vid_conflict = {
+      {"prompt", "video mask conflict"},
+      {"frames", 5},
+      {"mask", png_b64},
+      {"inpaint_mask", png_b64},
+  };
+  const auto vid_bad = cli_http.Post("/v1/videos", auth, vid_conflict.dump(), "application/json");
+  require(vid_bad && vid_bad->status == 400, "POST /v1/videos rejects both mask and inpaint_mask");
+
+  for (const nlohmann::json& bad : std::vector<nlohmann::json>{
+           {{"prompt", "bad size"}, {"refs", nlohmann::json::array({{{"data", png_b64}, {"size", "1mp:prompt"}}})}},
+           {{"prompt", "bad win"}, {"refs", nlohmann::json::array({{{"data", png_b64}, {"window", "0:prompt"}}})}},
+           {{"prompt", "neg grow"}, {"canvas", png_b64}, {"inpaint_mask", png_b64}, {"mask_grow", -1}},
+           {{"prompt", "huge feather"}, {"canvas", png_b64}, {"inpaint_mask", png_b64}, {"mask_feather", 9999}},
+           {{"prompt", "both masks"}, {"canvas", png_b64}, {"mask", png_b64}, {"inpaint_mask", png_b64}},
+           {{"prompt", "orphan mod"}, {"canvas", png_b64}, {"mask_invert", true}},
+       }) {
+    const auto bad_res = cli_http.Post("/v1/images/edits", auth, bad.dump(), "application/json");
+    require(bad_res && bad_res->status == 400, "invalid edit payload must return 400: " + bad.dump());
+  }
+  server.stop();
+}
+
 }
 
 int main() {
   return check::run("engine_serve", [] {
     test_canvas_upload_suffix();
+    test_extend_media_modifiers();
     test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();
@@ -1059,6 +1374,8 @@ int main() {
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
     test_video_job_failure_logging();
+    test_serve_json_log_sink_and_lifecycle();
     test_controlnet_http_preflight();
+    test_structured_refs_inpaint_and_refmods();
   });
 }

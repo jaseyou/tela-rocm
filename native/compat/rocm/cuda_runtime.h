@@ -28,6 +28,10 @@
 #define cudaErrorCapturedEvent hipErrorCapturedEvent
 #define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
 #define cudaErrorLaunchFailure hipErrorLaunchFailure
+#define cudaErrorInvalidDevice hipErrorInvalidDevice
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
+#define cudaErrorInvalidPtx hipErrorInvalidImage
+#define cudaErrorUnsupportedPtxVersion hipErrorInvalidImage
 
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetErrorName hipGetErrorName
@@ -159,14 +163,21 @@ inline hipError_t tela_cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t gra
 #define cudaDevAttrMaxThreadsPerBlock hipDeviceAttributeMaxThreadsPerBlock
 #define cudaDevAttrMaxThreadsPerMultiProcessor hipDeviceAttributeMaxThreadsPerMultiProcessor
 #define cudaDevAttrPersistingL2CacheMaxSize hipDeviceAttributeL2CacheSize
+#define cudaFuncAttributes hipFuncAttributes
 #ifdef __cplusplus
 template <typename T>
 inline hipError_t tela_cudaFuncSetAttribute(T* func, hipFuncAttribute attr, int value) {
   return hipFuncSetAttribute(reinterpret_cast<const void*>(func), attr, value);
 }
+template <typename T>
+inline hipError_t tela_cudaFuncGetAttributes(hipFuncAttributes* attr, T* func) {
+  return hipFuncGetAttributes(attr, reinterpret_cast<const void*>(func));
+}
 #define cudaFuncSetAttribute tela_cudaFuncSetAttribute
+#define cudaFuncGetAttributes tela_cudaFuncGetAttributes
 #else
 #define cudaFuncSetAttribute hipFuncSetAttribute
+#define cudaFuncGetAttributes hipFuncGetAttributes
 #endif
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout

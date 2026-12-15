@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/os.h"
+#include "models/common/codec_retain.h"
 #include "models/common/vram.h"
 
 #include <algorithm>
@@ -282,6 +283,23 @@ void test_clean_mmap_non_double_count_under_ram_budget() {
           "committed anonymous RAM must reduce effective_available_bytes under --ram-budget");
 }
 
+void test_codec_retention_policy() {
+  const os::HostBudget roomy = make_budget(128 * GiB, 90 * GiB, PlatformMode::linux_discrete);
+  require(vram::eval_codec_retention(0, roomy, 95 * GiB, false) == vram::CodecRetain::keep,
+          "ample VRAM + host RAM keeps resident text encoder even without --preload-codecs");
+  require(vram::eval_codec_retention(0, roomy, 24 * GiB, false) == vram::CodecRetain::keep,
+          "24 GiB VRAM + ample host RAM keeps resident text encoder without --preload-codecs");
+  require(vram::eval_codec_retention(0, roomy, 8 * GiB, true) == vram::CodecRetain::keep,
+          "explicit preload_requested keeps resident text encoder");
+
+  const os::HostBudget tight_ram = make_budget(16 * GiB, 1 * GiB, PlatformMode::linux_discrete);
+  require(vram::eval_codec_retention(4 * GiB, tight_ram, 95 * GiB, false) == vram::CodecRetain::host_ram_insufficient,
+          "insufficient host RAM evicts text encoder");
+
+  require(vram::eval_codec_retention(0, roomy, 512 * MiB, false) == vram::CodecRetain::vram_tight,
+          "tight VRAM without preload evicts text encoder");
+}
+
 }
 
 int main() {
@@ -290,5 +308,6 @@ int main() {
     test_small_host_monotonicity_and_zero_cliffs();
     test_warm_hysteresis_symmetry();
     test_clean_mmap_non_double_count_under_ram_budget();
+    test_codec_retention_policy();
   });
 }

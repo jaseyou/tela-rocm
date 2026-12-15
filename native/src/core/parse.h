@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/os.h"
 
@@ -93,7 +94,8 @@ inline std::vector<std::string_view> split_colon_modifiers(std::string_view valu
     const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
     const bool drive_after_eq =
         (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
-    if (drive_at_start || drive_after_eq) continue;
+    const bool url_scheme = (i + 2 < value.size() && value[i + 1] == '/' && value[i + 2] == '/');
+    if (drive_at_start || drive_after_eq || url_scheme) continue;
     tokens.push_back(value.substr(start, i - start));
     start = i + 1;
   }
@@ -311,6 +313,17 @@ inline bool has_drive_prefix(std::string_view s) noexcept {
   return s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) != 0 && s[1] == ':';
 }
 
+inline std::size_t path_modifier_start(std::string_view value, bool skip_drive = false) noexcept {
+  std::size_t sep = value.find_last_of("/\\");
+  if (fetch::is_url(value) && sep != std::string_view::npos &&
+      (sep + 1 == value.size() || value[sep + 1] == ':')) {
+    if (const std::size_t trim_end = value.find_last_not_of('/', sep); trim_end != std::string_view::npos)
+      sep = value.find_last_of('/', trim_end);
+  }
+  const std::size_t start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  return (skip_drive && start == 0 && has_drive_prefix(value)) ? 2 : start;
+}
+
 inline bool is_bare_filename(const std::filesystem::path& p) {
   if (p.empty() || p.is_absolute() || p.has_parent_path() || p.has_root_name()) return false;
   const std::string s = utf8_from_path(p);
@@ -391,8 +404,11 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
                                            std::span<const ModelRoot> roots, std::string_view role,
                                            bool required = true, bool emit_log = true) {
   namespace fs = std::filesystem;
-  if (spec.empty() || !is_bare_filename(spec)) {
-    if (!spec.empty() && emit_log) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
+  if (spec.empty()) return spec;
+  const std::string raw = utf8_from_path(spec);
+  if (fetch::is_url(raw)) return fetch::resolve_url(raw, folder, roots, role, emit_log);
+  if (!is_bare_filename(spec)) {
+    if (emit_log) log("model", std::string(role) + "=" + raw + " [path]");
     return spec;
   }
   std::error_code ec;

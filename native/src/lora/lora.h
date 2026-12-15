@@ -207,6 +207,14 @@ struct ParsedKey {
 
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept;
 std::string_view strip_prefixes(std::string_view sv) noexcept;
+inline bool eq_sep(std::string_view input, std::string_view dotted, bool under) noexcept {
+  if (!under) return input == dotted;
+  if (input.size() != dotted.size()) return false;
+  for (std::size_t i = 0; i < dotted.size(); ++i) {
+    if (input[i] != (dotted[i] == '.' ? '_' : dotted[i])) return false;
+  }
+  return true;
+}
 float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem,
                     std::string_view adapter_name, int rank, float strength);
 
@@ -247,6 +255,13 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
                 linear::SwiGLUBranch* out, int max_out, cudaStream_t stream);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols = 0);
+struct BranchSlice {
+  int first;
+  __nv_bfloat16* y;
+};
+bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept;
+void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
+                   std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream);
 bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                        __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols);
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,

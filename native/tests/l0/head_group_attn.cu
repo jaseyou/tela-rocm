@@ -10,6 +10,8 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 #include "lora/lora.h"
+#include "models/h3/config.h"
+#include "models/h3/qkv.h"
 #include "nn/linear.h"
 #include "plan/cache.h"
 #include "test_gpu_utils.h"
@@ -18,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -110,6 +113,31 @@ void check_lokr_slicing_rules() {
           "non-divisible LoKr r2 must be rejected");
 }
 
+void check_partial_lokr_scratch() {
+  constexpr int inner = model::heads * model::head_dim, width = inner / 4;
+  const auto x = nn::CodedTensor::at(linear::Format::int8, linear::Path::base, nullptr, 1024, model::hidden);
+  std::array<__nv_bfloat16, 8 * 16> w1{};
+  std::vector<__nv_bfloat16> w2(256 * (model::hidden / 16));
+  for (int p = 0; p < 3; ++p) {
+    const auto f = lora::Factors::make_kron(w1.data(), w2.data(), 8, 16, 256, model::hidden / 16,
+                                            false, 1.f, 1.f, 1.f, p * inner);
+    const nn::Linear qkv{.w = {.rows = 3 * inner, .cols = model::hidden}, .format = linear::Format::int8,
+                         .branch = {&f, 1}};
+    auto plan = nn::Ctx::measure();
+    model::QkvGroup::measure(plan, qkv, x, width);
+    std::array<std::vector<lora::Factors>, 3> branches;
+    auto actual = nn::Ctx::measure();
+    for (int begin = 0; begin < inner; begin += width) {
+      auto scope = actual.scope();
+      model::QkvGroup group{};
+      group.slice(qkv, begin, width, branches);
+      group.forward(actual, x);
+    }
+    std::printf("  partial LoKr plane=%d planned=%zu peak=%zu\n", p, plan.total_bytes(), actual.total_bytes());
+    require(plan.total_bytes() == actual.total_bytes(), "partial LoKr grouped scratch mismatch");
+  }
+}
+
 void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t stream, bool fast = false) {
   const int k_rows = fast ? 64 : 192;
   constexpr int k_in = 512;
@@ -126,13 +154,16 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
                           .stride = 2 * k_in, .ranges = d_range.ptr, .count = 1};
   const nn::Tensor<__nv_bfloat16> h_t{const_cast<__nv_bfloat16*>(d_h.ptr), k_rows, k_in};
 
-  const DeviceBuf<__nv_bfloat16> d_lora_a(test_gpu::rand_bf16(rng, sz(8, k_in), 0.08));
-  const DeviceBuf<__nv_bfloat16> d_lora_b(test_gpu::rand_bf16(rng, sz(k_out, 8), 0.08));
+  constexpr int rank = 128;
+  const DeviceBuf<__nv_bfloat16> d_lora_a(test_gpu::rand_bf16(rng, sz(rank, k_in), 0.08));
+  const DeviceBuf<__nv_bfloat16> d_lora_b(test_gpu::rand_bf16(rng, sz(k_out, rank), 0.08));
   const DeviceBuf<__nv_bfloat16> d_w1(test_gpu::rand_bf16(rng, sz(k_out / 32, 4), 0.08));
   const DeviceBuf<__nv_bfloat16> d_w2(test_gpu::rand_bf16(rng, sz(32, k_in / 4), 0.08));
-  std::vector<lora::Factors> branches(2);
-  branches[0] = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, 8, k_out, 0.5f, 0.5f, 1.f, 0);
-  branches[1] = lora::Factors::make_kron(d_w1.ptr, d_w2.ptr, k_out / 32, 4, 32, k_in / 4, false, 0.25f, 0.25f, 1.f, 0);
+  const auto small = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, 8, k_out, 0.5f, 0.5f, 1.f);
+  const auto wide = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, rank, k_out, -0.371f, 1.f, -0.371f);
+  const auto partial = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, rank, k_inner, 0.7f, 1.f, 0.7f, k_inner);
+  const auto kron = lora::Factors::make_kron(d_w1.ptr, d_w2.ptr, k_out / 32, 4, 32, k_in / 4, false, 0.25f, 0.25f, 1.f);
+  const std::array stacked{small, wide};
 
   struct Combo {
     const char* name;
@@ -156,13 +187,19 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
     if (cb.need_fp4 && !facts.has_fp4) continue;
     if (fast && cb.fmt == linear::Format::bf16) continue;
     LinearFixture lf(rng, cb.fmt, cb.path, k_out, k_in, stream);
-    const std::pair<const char*, std::span<const lora::Factors>> branch_cases[] = {
-        {"lora", std::span<const lora::Factors>(branches.data(), 1)},
-        {"lokr", std::span<const lora::Factors>(branches.data() + 1, 1)},
+    struct BranchCase {
+      const char* name;
+      std::span<const lora::Factors> factors;
+      bool share_int8;
     };
-    for (const auto& [bname, bspan] : branch_cases) {
-      if (fast && ((cb.fmt == linear::Format::int8 && bname[2] == 'k') ||
-                   (cb.fmt == linear::Format::int4 && bname[2] == 'r'))) continue;
+    const BranchCase branch_cases[] = {
+        {"lora", {&small, 1}, true}, {"lokr", {&kron, 1}, false},
+        {"lora128", {&wide, 1}, true}, {"stacked", stacked, false}, {"partial", {&partial, 1}, false},
+    };
+    const auto cases = std::span(branch_cases).first(cb.fmt == linear::Format::int8 ? std::size(branch_cases) : 2);
+    for (const auto& [bname, bspan, share_int8] : cases) {
+      if (fast && ((cb.fmt == linear::Format::int8 && !share_int8) ||
+                   (cb.fmt == linear::Format::int4 && share_int8))) continue;
       const nn::Linear full{.w = lf.w, .format = cb.fmt, .path = cb.path, .branch = bspan};
       {
         nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity(), stream);
@@ -176,21 +213,26 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
       for (int g_cnt : g_list) {
         const int g_dim = (k_heads / g_cnt) * attn::head_dim;
         std::vector<__nv_bfloat16> h_got(sz(k_rows, k_out));
-        DeviceBuf<__nv_bfloat16> d_part(sz(k_rows, g_dim));
         std::vector<__nv_bfloat16> h_part(sz(k_rows, g_dim));
-        std::vector<lora::Factors> br_s;
+        std::array<std::vector<lora::Factors>, 3> br_s;
         for (int g = 0; g < g_cnt; ++g) {
           const int h0 = g * (k_heads / g_cnt);
-          nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity(), stream);
-          const nn::CodedTensor xq = full.quantize_norm(c, norm1, h_t, 0, k_rows);
+          model::QkvGroup group{};
+          group.slice(full, h0 * attn::head_dim, g_dim, br_s);
+          const bool shared = cb.fmt == linear::Format::int8 && share_int8;
+          require(group.shared.empty() != shared, "wrong shared down dispatch");
+          auto project = [&](nn::Ctx& c) {
+            return group.forward(c, full.quantize_norm(c, norm1, h_t, 0, k_rows));
+          };
+          auto measure = nn::Ctx::measure();
+          project(measure);
+          require(measure.total_bytes() <= scratch.capacity(), "grouped QKV scratch too large");
+          auto c = nn::Ctx::over(scratch.at(0), measure.total_bytes(), stream);
+          const auto parts = project(c);
+          CUDA_CHECK(cudaStreamSynchronize(stream));
           for (int p = 0; p < 3; ++p) {
             const int row0 = p * k_inner + h0 * attn::head_dim;
-            require(lora::try_slice_factors(bspan, row0, g_dim, br_s), "branch slice must succeed");
-            const nn::Linear sub{.w = linear::slice_rows(lf.w, cb.fmt, row0, g_dim),
-                                 .format = cb.fmt, .path = cb.path, .branch = br_s};
-            sub.forward_coded(c, xq, {d_part.ptr, k_rows, g_dim});
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaMemcpy(h_part.data(), d_part.ptr, h_part.size() * sizeof(__nv_bfloat16),
+            CUDA_CHECK(cudaMemcpy(h_part.data(), parts[p].data, h_part.size() * sizeof(__nv_bfloat16),
                                   cudaMemcpyDeviceToHost));
             for (int r = 0; r < k_rows; ++r) {
               std::copy_n(h_part.data() + sz(r, g_dim), g_dim, h_got.data() + sz(r, k_out) + row0);
@@ -199,7 +241,8 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
         }
         const double err = test_gpu::rel_l2(h_got, h_ref);
         std::printf("  [PASS] linear_slice %s+%s G=%d -> rel_l2=%.9f\n", cb.name, bname, g_cnt, err);
-        require(err == 0.0, std::string("linear slice mismatch for ") + cb.name + "+" + bname);
+        require(std::memcmp(h_got.data(), h_ref.data(), h_ref.size() * sizeof(__nv_bfloat16)) == 0,
+                std::string("linear slice mismatch for ") + cb.name + "+" + bname);
       }
     }
   }
@@ -405,6 +448,7 @@ int main(int argc, char** argv) {
     auto stream = gpu::Stream::create(false, true);
     Rng rng(1337);
     check_lokr_slicing_rules();
+    check_partial_lokr_scratch();
     check_linear_slice_parity(rng, facts, stream, fast);
     test_gpu::VramScope vram;
     if (fast) {

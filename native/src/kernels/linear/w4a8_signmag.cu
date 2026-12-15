@@ -118,9 +118,6 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
   const int n_ks = g.padded_k / k_bk;
   const int code_row_bytes = g.padded_k >> 1;
   const int gs_row_bytes = g.padded_k >> 4;
-  const std::size_t rank_q_stride = static_cast<std::size_t>(g.m) * g.padded_k;
-  const std::size_t rank_w_stride = static_cast<std::size_t>(g.total_n) * code_row_bytes;
-  const std::size_t rank_gs_stride = static_cast<std::size_t>(g.total_n) * gs_row_bytes;
 
   // (kk*2 + (lane>>4)) ^ (row&7) == ((lane>>4) ^ (row&7)) ^ (kk*2): disjoint bit 0 and bits 2:1.
   const std::uint32_t a_off0 = static_cast<std::uint32_t>(2 * swizzle_chunk<8>(lane & 15, lane >> 4));
@@ -140,17 +137,17 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
     }
   }
 
-  const bool dst_u32_ok = ((g.total_n & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(g.y) & 3u) == 0u);
+  const std::int8_t* q_rank = g.q_a;
+  const std::uint8_t* w_rank = g.packed;
+  const std::uint8_t* gs_rank = g.group_scale;
+  const std::size_t q_rank_stride = static_cast<std::size_t>(g.m) * g.padded_k;
+  const std::size_t w_rank_stride = static_cast<std::size_t>(g.total_n) * code_row_bytes;
+  const std::size_t gs_rank_stride = static_cast<std::size_t>(g.total_n) * gs_row_bytes;
   const int ranks_n = k_row_sharded ? g.r_count : 1;
   for (int r_idx = 0; r_idx < ranks_n; ++r_idx) {
     if constexpr (k_row_sharded) {
       if (r_idx > 0) __syncthreads();
     }
-    const std::int8_t* q_rank = g.q_a + static_cast<std::size_t>(r_idx) * rank_q_stride;
-    const float* rs_rank = g.row_scale + static_cast<std::size_t>(r_idx) * g.m;
-    const std::uint8_t* w_rank = g.packed + static_cast<std::size_t>(r_idx) * rank_w_stride;
-    const std::uint8_t* gs_rank = g.group_scale + static_cast<std::size_t>(r_idx) * rank_gs_stride;
-    const float* cs_rank = g.channel_scale + static_cast<std::size_t>(r_idx) * g.total_n;
 
     auto load_stage = [&](int stage, int ks) {
       const std::uint32_t a_base = smem_addr(a_smem[stage]);
@@ -241,6 +238,8 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
       if (ks + 1 < n_ks) __syncthreads();
     }
 
+    const float* cs_rank = g.channel_scale + static_cast<std::size_t>(r_idx) * g.total_n;
+    const float* rs_rank = g.row_scale + static_cast<std::size_t>(r_idx) * g.m;
     float cs[2][2];
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
@@ -266,11 +265,14 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
                                                        out_acc[acc_mt][nt][2 * half + 1]);
           if (!k_row_sharded || r_idx + 1 == ranks_n) {
             store_bf16_pair(g.y + static_cast<std::size_t>(row) * g.total_n + col0, col0, g.total_n, v.x, v.y,
-                            dst_u32_ok);
+                            ((g.total_n & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(g.y) & 3u) == 0u));
           }
         }
       }
     }
+    q_rank += q_rank_stride;
+    w_rank += w_rank_stride;
+    gs_rank += gs_rank_stride;
   }
 }
 

@@ -273,14 +273,12 @@ void serve_detail::ServerCore::run_video_worker() {
       if (backend.log_format == "json") {
         const std::string line =
             nlohmann::json{{"ts", unix_now()}, {"event", "video_job_failed"}, {"job_id", job_id}, {"error", msg}}
-                .dump() +
+                .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
             "\n";
-        std::fwrite(line.data(), 1, line.size(), stderr);
+        write_stderr_locked(line);
       } else {
-        std::fprintf(stderr, "tela serve: video job %.*s failed: %.*s\n", int(job_id.size()), job_id.data(),
-                     int(msg.size()), msg.data());
+        write_stderr_locked(std::format("tela serve: video job {} failed: {}\n", job_id, msg));
       }
-      std::fflush(stderr);
     };
     try {
       if (!backend.render) throw std::runtime_error("render backend not configured");

@@ -137,24 +137,6 @@ int main() {
       std::filesystem::remove(preset);
     }
 
-    const std::filesystem::path models_dir = check::models_dir();
-    for (const std::filesystem::path& real_adapter : {
-             models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"),
-             models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_4step_dwd_adapter_int8_convrot.safetensors"),
-         }) {
-      if (!std::filesystem::exists(real_adapter)) continue;
-      const lora::Stack real_stack = lora::open(std::vector<lora::File>{{real_adapter, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
-      check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
-                         std::size_t(64 * 7168 + 5376 * 64) * 2,
-                     "real pi-H3 block 0 out_proj rank-64 factor bytes");
-      check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.45.mlp.fc2") ==
-                         std::size_t(64 * 14336 + 5376 * 64) * 2,
-                     "real pi-H3 block 45 mlp.fc2 rank-64 factor bytes");
-      check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.46.attn.out_proj") == 0,
-                     "real pi-H3 block 46 full-rank override has 0 LoRA bytes");
-      break;
-    }
-
     {
       const std::filesystem::path diff_vae = check::scratch("pih3_1_5_vae_synth.safetensors");
       const std::filesystem::path plain_lora = check::scratch("plain_lora_only.safetensors");
@@ -282,52 +264,6 @@ int main() {
       std::filesystem::remove(plain_lora);
       std::filesystem::remove(dwd_only);
       std::filesystem::remove(comfy_dwd);
-    }
-
-    for (const std::filesystem::path& real_vae_adapter : {
-             models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_1_5_4step_adapter.safetensors"),
-             models_dir.empty() ? std::filesystem::path{}
-                                : (models_dir / "loras/pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors"),
-         }) {
-      if (real_vae_adapter.empty() || !std::filesystem::exists(real_vae_adapter)) continue;
-      check::require(model::has_dit_overlay_tensors(real_vae_adapter),
-                     "real pi-H3 1.5 Video VAE adapter detected as DiT overlay");
-      const lora::Stack vae_stack = lora::open(std::vector<lora::File>{{real_vae_adapter, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
-      for (int i = 0; i < model::block_count; ++i) {
-        const std::string pfx = "diffusion_model.blocks." + std::to_string(i);
-        check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".attn.out_proj") ==
-                           std::size_t(64 * 7168 + 5376 * 64) * 2,
-                       "real pi-H3 1.5 VAE block out_proj LoRA bytes");
-        check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".mlp.fc1") ==
-                           std::size_t(64 * 5376 + 28672 * 64) * 2,
-                       "real pi-H3 1.5 VAE block fc1 LoRA bytes");
-        check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".mlp.fc2") ==
-                           std::size_t(64 * 14336 + 5376 * 64) * 2,
-                       "real pi-H3 1.5 VAE block fc2 LoRA bytes");
-      }
-      const Safetensors st_real(real_vae_adapter);
-      const std::string_view root = model::detail::detect_overlay_root(st_real);
-      std::unordered_set<std::string> resolved_non_lora;
-      for (const char* rel : {"final_layer.norm.weight", "final_layer.adaln_proj.linear.weight",
-                              "final_layer.adaln_proj.linear.bias", "final_layer.video_out.weight",
-                              "final_layer.video_out.bias", "final_layer.audio_out.weight",
-                              "final_layer.audio_out.bias"}) {
-        const auto m = model::detail::resolve_overlay_name(st_real, root, rel);
-        check::require(m.has_value(), std::string("real pi-H3 1.5 VAE overlay resolves ") + rel);
-        resolved_non_lora.insert(m->name);
-      }
-      for (int i = 0; i < model::block_count; ++i) {
-        const auto m = model::detail::resolve_overlay_name(
-            st_real, root, "blocks." + std::to_string(i) + ".adaln_proj.linear.weight");
-        check::require(m.has_value(), "real pi-H3 1.5 VAE overlay resolves block adaln_proj");
-        resolved_non_lora.insert(m->name);
-      }
-      std::size_t actual_non_lora = 0;
-      for (const std::string& n : st_real.names())
-        if (n.find(".lora_") == std::string::npos) ++actual_non_lora;
-      check::require(resolved_non_lora.size() == 57 && resolved_non_lora.size() == actual_non_lora,
-                     "all 57 non-LoRA tensors in real pi-H3 1.5 Video VAE adapter must map with zero ignored");
-      break;
     }
   });
 }

@@ -243,10 +243,9 @@ std::size_t max_dec_act_floats(const DecoderLayout& model, int steps) {
   return best;
 }
 
-void run_anti_alias_act(const float* device, const AntiAliasAct& act, const Act& x, const Act& y, float* buf_up,
-                        cudaStream_t stream) {
-  launch_upsample_snake(x, device + act.up_filter, device + act.alpha, device + act.inv_beta, buf_up, stream);
-  launch_downsample(buf_up, device + act.down_filter, y, stream);
+void run_anti_alias_act(const float* device, const AntiAliasAct& act, const Act& x, const Act& y, cudaStream_t stream) {
+  launch_alias_free_snake(x, device + act.up_filter, device + act.down_filter, device + act.alpha,
+                          device + act.inv_beta, y, stream);
 }
 
 void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* device, const nn::Workspace& ws,
@@ -291,7 +290,6 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
     Act acc{alloc_floats(c, stage_floats), next_rows, next_cols, k_halo};
     Act tmp1{alloc_floats(c, stage_floats), next_rows, next_cols, k_halo};
     Act tmp2{alloc_floats(c, stage_floats), next_rows, next_cols, k_halo};
-    float* buf_up = alloc_floats(c, std::size_t(k_streams) * next_rows * 2 * next_cols);
 
     if (!c.is_measuring()) {
       zero_act(up_out, c.stream);
@@ -304,9 +302,9 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
         CUDA_CHECK(cudaMemcpyAsync(rb_x.data, up_out.data, stage_floats * sizeof(float), cudaMemcpyDeviceToDevice, c.stream));
         for (int m = 0; m < 3; ++m) {
           const int d = k_dilations[m];
-          run_anti_alias_act(device, blk.acts[2 * m], rb_x, tmp1, buf_up, c.stream);
+          run_anti_alias_act(device, blk.acts[2 * m], rb_x, tmp1, c.stream);
           convolve(c, device, model.math, ws, blk.convs1[m], tmp1, 1, d, (blk.kernel * d - d) / 2, tmp2, false);
-          run_anti_alias_act(device, blk.acts[2 * m + 1], tmp2, tmp1, buf_up, c.stream);
+          run_anti_alias_act(device, blk.acts[2 * m + 1], tmp2, tmp1, c.stream);
           convolve(c, device, model.math, ws, blk.convs2[m], tmp1, 1, 1, (blk.kernel - 1) / 2, rb_x, true);
         }
         if (j == 0) CUDA_CHECK(cudaMemcpyAsync(acc.data, rb_x.data, stage_floats * sizeof(float), cudaMemcpyDeviceToDevice, c.stream));
@@ -319,11 +317,10 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
 
   auto post_scope = c.scope();
   Act post{alloc_floats(c, cur.floats()), cur.rows, cur.cols, k_halo};
-  float* post_up = alloc_floats(c, std::size_t(k_streams) * cur.rows * 2 * cur.cols);
   auto dev_pcm = c.alloc<float>(cur.rows, k_streams);
   if (!c.is_measuring()) {
     zero_act(post, c.stream);
-    run_anti_alias_act(device, model.act_post, cur, post, post_up, c.stream);
+    run_anti_alias_act(device, model.act_post, cur, post, c.stream);
     launch_conv_post(post, device + model.conv_post_weight, dev_pcm.data, c.stream);
     const std::size_t src_off = std::size_t(trim_steps) * k_step_samples * k_streams;
     const std::size_t keep_floats = std::size_t(keep_steps) * k_step_samples * k_streams;

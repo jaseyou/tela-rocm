@@ -609,7 +609,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
 
   auto retire_d2h_slot = [&](int slot) {
     if (!d2h_busy[slot]) return;
-    d2h_done[slot].sync();
+    gpu::sync_download(d2h_done[slot]);
     d2h_busy[slot] = false;
     const int pf = pending_frame[slot];
     pending_frame[slot] = -1;
@@ -638,7 +638,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
       if (async_u8) {
         const int islot = in_buf_idx;
         if (in_busy[islot]) {
-          in_consumed[islot].sync();
+          gpu::sync_stage(in_consumed[islot]);
           in_busy[islot] = false;
         }
         std::memcpy(in_pin[islot], src_u8, in_frame_bytes);
@@ -685,7 +685,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
               detail_bits,
               stream,
           };
-          const model::GraphCaptureResult cap = model::capture_or_replay(graph_cache_, gkey, stream, exec_frame);
+          const model::GraphCaptureResult cap = model::capture_or_replay(graph_cache_, gkey, stream, exec_frame, false);
           if (cap.status == model::GraphReplay::fallback) {
             const std::string reason = std::string("OFF(") + (cap.error ? cap.error : "capture_failed") + ")";
             perf::state().note("flash_vae_graph", reason.c_str());

@@ -249,10 +249,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
   if (!use_stage) {
     dev_stage_.release();
   } else if (perm_bytes_ > dev_stage_.capacity()) {
-    if (dev_stage_.try_resize(perm_bytes_)) {
-      logged_stage_oom_ = false;
-    } else if (!logged_stage_oom_) {
-      logged_stage_oom_ = true;
+    if (!dev_stage_.try_resize(perm_bytes_)) {
       perf::state().note("reblock_stage_fallback", "vram_oom; direct_h2d");
     }
   }

@@ -44,13 +44,11 @@ __device__ __forceinline__ Floats8 load(const __half* pixel, int vector, int cha
 
 struct Affine {
   float mean[vector_width], scale[vector_width];
-  uint4 beta_raw;
 };
 
-__device__ __forceinline__ Affine affine_of(const float2* stats, const __half* gamma, const __half* beta, int groups, int channels, int vector) {
+__device__ __forceinline__ Affine affine_of(const float2* stats, const __half* gamma, int groups, int channels, int vector) {
   const Floats8 g = unpack(reinterpret_cast<const uint4*>(gamma)[vector]);
   Affine out;
-  out.beta_raw = reinterpret_cast<const uint4*>(beta)[vector];
   const int per_group = channels / groups;
 #pragma unroll
   for (int i = 0; i < vector_width; ++i) {
@@ -65,8 +63,8 @@ __device__ __forceinline__ float silu_affine(float x, float mean, float scale, f
   return y / (1.f + expf(-y));
 }
 
-__device__ __forceinline__ void activate_all(const Affine& a, Floats8& v) {
-  const __half2* bp = reinterpret_cast<const __half2*>(&a.beta_raw);
+__device__ __forceinline__ void activate_all(const Affine& a, Floats8& v, const uint4& beta_raw) {
+  const __half2* bp = reinterpret_cast<const __half2*>(&beta_raw);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 b = __half22float2(bp[i]);
@@ -206,21 +204,26 @@ __device__ __forceinline__ Floats8 hadamard(Floats8 v, int lane, int vectors) {
 }
 
 template <bool is_rot, int row_stride = 1>
-__global__ void __launch_bounds__(block_threads)
+__global__ void __launch_bounds__(block_threads, 4)
 magnitude_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ stats, const __half* __restrict__ gamma,
                  const __half* __restrict__ beta, unsigned* __restrict__ amax) {
   __shared__ float warp_peak[block_threads / 32];
+  extern __shared__ uint4 beta_bank[];  // one vector-wide beta per lane, allocated only when stats != nullptr
   const int rows = job.h * job.w, frame = blockIdx.y, vectors = (job.c + vector_width - 1) / vector_width;
   const int step = block_threads / vectors, lane = threadIdx.x % vectors;
   const int first = blockIdx.x * step * rows_per_thread * row_stride;
   const int last = min(first + step * rows_per_thread * row_stride, rows);
   Affine a;
-  if (stats) a = affine_of(stats + std::size_t(frame) * job.groups, gamma, beta, job.groups, job.c, lane);
+  if (stats) {
+    if (threadIdx.x < vectors) beta_bank[threadIdx.x] = reinterpret_cast<const uint4*>(beta)[threadIdx.x];
+    a = affine_of(stats + std::size_t(frame) * job.groups, gamma, job.groups, job.c, lane);
+  }
+  __syncthreads();
 
   float peak = 0.f;
   for (int r = first + (threadIdx.x / vectors) * row_stride; r < last; r += step * row_stride) {
     Floats8 v = load(x + (std::size_t(frame) * rows + r) * job.c, lane, job.c);
-    if (stats) activate_all(a, v);
+    if (stats) activate_all(a, v, beta_bank[lane]);
     if constexpr (is_rot) v = hadamard(v, lane, vectors);
 #pragma unroll
     for (int i = 0; i < vector_width; ++i) peak = fmaxf(peak, fabsf(v.v[i]));
@@ -273,7 +276,11 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
   }
   const int frame = item * job.d + t;
   Affine a;
-  if (is_real && stats) a = affine_of(stats + std::size_t(frame) * job.groups, gamma, beta, job.groups, job.c, lane);
+  uint4 beta_raw{};
+  if (is_real && stats) {
+    a = affine_of(stats + std::size_t(frame) * job.groups, gamma, job.groups, job.c, lane);
+    beta_raw = reinterpret_cast<const uint4*>(beta)[lane];
+  }
 
   for (int row = first + threadIdx.x / vectors; row < last; row += step) {
     Floats8 v = {};
@@ -281,7 +288,7 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
       const int y0 = row / w_out, x0 = row - y0 * w_out;
       const int y = reflect(y0 - job.pad.top, job.h), xx = reflect(x0 - job.pad.left, job.w);
       v = load(x + ((std::size_t(frame) * job.h + y) * job.w + xx) * job.c, lane, job.c);
-      if (stats) activate_all(a, v);
+      if (stats) activate_all(a, v, beta_raw);
       if constexpr (is_rot) v = hadamard(v, lane, vectors);
     }
     const std::size_t at = (std::size_t(frame_out) * rows_out + row) * vectors + lane;
@@ -405,19 +412,20 @@ Input prepare(Path path, Format format, const __half* x, Shape shape, const floa
     case Path::fast: {
       if (is_int8) {
         const int step = block_threads / vectors_in;
+        const std::size_t beta_bytes = statistics ? std::size_t(vectors_in) * sizeof(uint4) : 0;
         CUDA_CHECK(cudaMemsetAsync(amax, 0, std::size_t(shape.n) * sizeof(float), stream));
         if (path == Path::fast && rows >= 4096) {
           const dim3 mgrid(div_up(rows, step * rows_per_thread * 4), unsigned(std::size_t(shape.n) * shape.d));
           if (is_rot)
-            magnitude_kernel<true, 4><<<mgrid, block_threads, 0, stream>>>(job, x, statistics, gamma, beta, amax);
+            magnitude_kernel<true, 4><<<mgrid, block_threads, beta_bytes, stream>>>(job, x, statistics, gamma, beta, amax);
           else
-            magnitude_kernel<false, 4><<<mgrid, block_threads, 0, stream>>>(job, x, statistics, gamma, beta, amax);
+            magnitude_kernel<false, 4><<<mgrid, block_threads, beta_bytes, stream>>>(job, x, statistics, gamma, beta, amax);
         } else {
           const dim3 mgrid(div_up(rows, step * rows_per_thread), unsigned(std::size_t(shape.n) * shape.d));
           if (is_rot)
-            magnitude_kernel<true, 1><<<mgrid, block_threads, 0, stream>>>(job, x, statistics, gamma, beta, amax);
+            magnitude_kernel<true, 1><<<mgrid, block_threads, beta_bytes, stream>>>(job, x, statistics, gamma, beta, amax);
           else
-            magnitude_kernel<false, 1><<<mgrid, block_threads, 0, stream>>>(job, x, statistics, gamma, beta, amax);
+            magnitude_kernel<false, 1><<<mgrid, block_threads, beta_bytes, stream>>>(job, x, statistics, gamma, beta, amax);
         }
         CUDA_CHECK(cudaGetLastError());
       }

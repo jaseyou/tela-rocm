@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace tela::attn::ptx {
@@ -407,10 +408,88 @@ __device__ __forceinline__ void mma_f16_x2(float (&d0)[4], float (&d1)[4], const
   d1[1] += (t4 == 0) ? r1t[1] : (t4 == 1) ? r1t[3] : (t4 == 2) ? r1t[5] : r1t[7];
   d1[2] += (t4 == 0) ? r1b[0] : (t4 == 1) ? r1b[2] : (t4 == 2) ? r1b[4] : r1b[6];
   d1[3] += (t4 == 0) ? r1b[1] : (t4 == 1) ? r1b[3] : (t4 == 2) ? r1b[5] : r1b[7];
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+  const int lane = threadIdx.x & 31;
+  const int m_idx = lane & 15;
+  const int a_row_gid = m_idx & 7;
+  const bool a_is_bot = (m_idx >= 8);
+  std::uint32_t a_u32[8], b_u32[8];
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const int sa = a_row_gid * 4 + kk;
+    const int sb = (m_idx & 7) * 4 + kk;
+    const std::uint32_t v0 = __shfl(a[0], sa), v1 = __shfl(a[1], sa);
+    const std::uint32_t v2 = __shfl(a[2], sa), v3 = __shfl(a[3], sa);
+    a_u32[kk] = a_is_bot ? v1 : v0;
+    a_u32[kk + 4] = a_is_bot ? v3 : v2;
+    const std::uint32_t vb0 = __shfl(b0, sb), vb1 = __shfl(b1, sb);
+    const std::uint32_t vb2 = __shfl(b2, sb), vb3 = __shfl(b3, sb);
+    b_u32[kk] = a_is_bot ? vb2 : vb0;
+    b_u32[kk + 4] = a_is_bot ? vb3 : vb1;
+  }
+  const rocm_half16 va = *reinterpret_cast<const rocm_half16*>(a_u32);
+  const rocm_half16 vb = *reinterpret_cast<const rocm_half16*>(b_u32);
+  rocm_float8 vc = {0, 0, 0, 0, 0, 0, 0, 0};
+  vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vb, va, vc);
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  float r0te[4], r0to[4], r0be[4], r0bo[4];
+  float r1te[4], r1to[4], r1be[4], r1bo[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r0te[i] = __shfl(vc[i], gid);
+    r0to[i] = __shfl(vc[i], gid + 16);
+    r0be[i] = __shfl(vc[i], gid + 8);
+    r0bo[i] = __shfl(vc[i], gid + 24);
+    r1te[i] = __shfl(vc[i + 4], gid);
+    r1to[i] = __shfl(vc[i + 4], gid + 16);
+    r1be[i] = __shfl(vc[i + 4], gid + 8);
+    r1bo[i] = __shfl(vc[i + 4], gid + 24);
+  }
+  d0[0] += (t4 == 0) ? r0te[0] : (t4 == 1) ? r0te[1] : (t4 == 2) ? r0te[2] : r0te[3];
+  d0[1] += (t4 == 0) ? r0to[0] : (t4 == 1) ? r0to[1] : (t4 == 2) ? r0to[2] : r0to[3];
+  d0[2] += (t4 == 0) ? r0be[0] : (t4 == 1) ? r0be[1] : (t4 == 2) ? r0be[2] : r0be[3];
+  d0[3] += (t4 == 0) ? r0bo[0] : (t4 == 1) ? r0bo[1] : (t4 == 2) ? r0bo[2] : r0bo[3];
+  d1[0] += (t4 == 0) ? r1te[0] : (t4 == 1) ? r1te[1] : (t4 == 2) ? r1te[2] : r1te[3];
+  d1[1] += (t4 == 0) ? r1to[0] : (t4 == 1) ? r1to[1] : (t4 == 2) ? r1to[2] : r1to[3];
+  d1[2] += (t4 == 0) ? r1be[0] : (t4 == 1) ? r1be[1] : (t4 == 2) ? r1be[2] : r1be[3];
+  d1[3] += (t4 == 0) ? r1bo[0] : (t4 == 1) ? r1bo[1] : (t4 == 2) ? r1bo[2] : r1bo[3];
 #else
   mma_f16(d0, a, b0, b1);
   mma_f16(d1, a, b2, b3);
 #endif
+}
+
+__device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                            std::uint32_t b1) {
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+  float acc[4] = {f0.x, f0.y, f1.x, f1.y};
+  mma_f16(acc, a, b0, b1);
+  const __half2 h0 = __floats2half2_rn(acc[0], acc[1]);
+  const __half2 h1 = __floats2half2_rn(acc[2], acc[3]);
+  d[0] = *reinterpret_cast<const std::uint32_t*>(&h0);
+  d[1] = *reinterpret_cast<const std::uint32_t*>(&h1);
+}
+
+__device__ __forceinline__ void mma_f16_f16_x2(std::uint32_t (&d0)[2], std::uint32_t (&d1)[2],
+                                               const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1,
+                                               std::uint32_t b2, std::uint32_t b3) {
+  const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&d0[0]));
+  const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&d0[1]));
+  const float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(&d1[0]));
+  const float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(&d1[1]));
+  float f0[4] = {a0.x, a0.y, a1.x, a1.y};
+  float f1[4] = {c0.x, c0.y, c1.x, c1.y};
+  mma_f16_x2(f0, f1, a, b0, b1, b2, b3);
+  const __half2 h00 = __floats2half2_rn(f0[0], f0[1]);
+  const __half2 h01 = __floats2half2_rn(f0[2], f0[3]);
+  const __half2 h10 = __floats2half2_rn(f1[0], f1[1]);
+  const __half2 h11 = __floats2half2_rn(f1[2], f1[3]);
+  d0[0] = *reinterpret_cast<const std::uint32_t*>(&h00);
+  d0[1] = *reinterpret_cast<const std::uint32_t*>(&h01);
+  d1[0] = *reinterpret_cast<const std::uint32_t*>(&h10);
+  d1[1] = *reinterpret_cast<const std::uint32_t*>(&h11);
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {

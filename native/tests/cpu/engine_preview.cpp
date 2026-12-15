@@ -1,15 +1,20 @@
 #include "check.h"
+#include "core/log.h"
+#include "core/os.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "preview.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <regex>
@@ -410,7 +415,7 @@ void test_full_hud_layout() {
   }
   const std::string exp_bar = cli::sfumato_glyphs(cli::sfumato_levels(cli::weighted_step_fraction(s.step, s.steps, s.block, s.blocks, s.is_spark), 24));
   require(plain.find("step 3/6   " + exp_bar) != std::string::npos, "line 2 step + bar");
-  require(plain.find("7.0 / 24.0 GB · 50/50 res · ring idle") != std::string::npos, "line 3 vram + idle ring");
+  require(plain.find("7.0 / 24.0 GiB · 50/50 res · ring idle") != std::string::npos, "line 3 vram + idle ring");
   require(plain.find("spark 20% · 3.5 s/step · 424 TOPS") != std::string::npos, "line 4 compute + live TOPS");
   require(plain.find("→ crush.mp4  (enc 1.9 s · dit 12.7 s · dec --)") != std::string::npos, "line 5 output + timings");
 
@@ -581,11 +586,83 @@ void test_preview_hud_branches() {
   }
 }
 
+void test_preview_defer_sync_race() {
+  constexpr int k_steps = 10;
+  constexpr int H = 16, W = 16, T = 4;
+  const std::size_t elems = std::size_t(24) * T * H * W;
+
+  cli::PreviewHud hud("defer_sync_host.mp4");
+  tela_progress_event start{};
+  start.stage = TELA_STAGE_SAMPLE_START;
+  start.steps = k_steps;
+  start.video_t = T;
+  start.video_h = H;
+  start.video_w = W;
+  start.latent_channels = 24;
+  cli::PreviewHud::callback(&hud, &start);
+
+  std::vector<float> z(elems, 0.f);
+  for (int s = 0; s < k_steps; ++s) {
+    std::fill(z.begin(), z.end(), float(s - 5) * 0.25f);
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
+    ev.step = s;
+    ev.steps = k_steps;
+    ev.video_t = T;
+    ev.video_h = H;
+    ev.video_w = W;
+    ev.denoised = z.data();
+    ev.is_device = 0;
+    ev.latent_channels = 24;
+    ev.stage_ms = 0.0;
+    ev.dit_ms = double(s + 1) * 5.0;
+    cli::PreviewHud::callback(&hud, &ev);
+  }
+  hud.finish();
+  const cli::HudSnapshot snap = hud.snapshot();
+  require(snap.step == k_steps - 1 && snap.steps == k_steps, "preview_defer_sync_race host final step mismatch");
+}
+
+void test_preview_hud_log_capture() {
+  check::ScratchDir scratch("preview_hud_log_capture");
+  const std::string basic = check::capture_stderr(scratch.dir / "basic.log", [] {
+    cli::PreviewHud hud("hud_capture.mp4");
+    log("h3", "suppressed info");
+    std::fprintf(stderr, "stray_fprintf\n");
+    std::fflush(stderr);
+    notice("[tela:perf] ok");
+    warn("h3", "careful");
+    hud.finish();
+  });
+  require(basic.find("[tela:perf] ok\n") != std::string::npos, "PreviewHud flushes notice: " + basic);
+  require(basic.find("tela: warning: h3: careful\n") != std::string::npos, "PreviewHud flushes warn: " + basic);
+  require(basic.find("suppressed info") == std::string::npos, "PreviewHud suppresses LogLevel::info");
+  require(basic.find("stray_fprintf") == std::string::npos, "PreviewHud absorbs raw stderr fprintf");
+
+  const std::string ovf = check::capture_stderr(scratch.dir / "overflow.log", [] {
+    {
+      cli::PreviewHud hud("hud_overflow.mp4");
+      for (int i = 0; i < 270; ++i) warn("cap", std::to_string(i));
+    }
+    warn("after", "restored");
+  });
+  require(ovf.find("tela: warning: cap: 0\n") != std::string::npos &&
+              ovf.find("tela: warning: cap: 255\n") != std::string::npos &&
+              ovf.find("tela: warning: cap: 256\n") == std::string::npos,
+          "PreviewHud caps buffered logs at 256");
+  require(ovf.find("tela: warning: 14 log line(s) dropped during preview HUD\n") != std::string::npos,
+          "PreviewHud reports exact dropped log count on unwind: " + ovf);
+  require(ovf.find("tela: warning: after: restored\n") != std::string::npos,
+          "PreviewHud restores stderr and uninstalls sink on destructor unwind");
+}
+
 }  // namespace
 
 int main() {
   return check::run("engine_preview", [] {
     test_preview_hud_branches();
+    test_preview_defer_sync_race();
+    test_preview_hud_log_capture();
     test_preview_option_and_tty();
     test_latent_to_rgb_matrix();
     test_grid_and_resize();

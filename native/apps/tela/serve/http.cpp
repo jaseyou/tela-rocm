@@ -1,5 +1,8 @@
 #include "serve/internal.h"
 
+#include "core/check.h"
+#include "core/fetch.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
@@ -12,6 +15,7 @@
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -58,6 +62,21 @@ using serve_detail::since_ms;
 
 std::atomic<bool> g_stop{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
+
+std::string strip_ansi_escapes(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size();) {
+    if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
+      i += 2;
+      while (i < s.size() && !(static_cast<unsigned char>(s[i]) >= '@' && static_cast<unsigned char>(s[i]) <= '~')) ++i;
+      if (i < s.size()) ++i;
+      continue;
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
 
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
 
@@ -110,7 +129,10 @@ void relay_progress(void* raw, const tela_progress_event* ev) {
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
+  const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = Clock::now();
+  if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
+    engine::require_media_tool("ffmpeg", "the served output " + job.out);
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
 
@@ -161,9 +183,9 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   tela_output_spec ospec{};
   tela_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
-  double dit_ms = 0.0;
-  for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
+                     {}, dub_source_video(eff));
+  const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
                       out.audio_samples, out.audio_rate};
@@ -258,21 +280,44 @@ void HttpServer::run(const std::atomic<bool>* external_stop) {
   stop();
 }
 
+std::unique_ptr<ScopedLogSink> install_serve_log_sink(std::string_view log_format) {
+  if (log_format != "json") return nullptr;
+  return std::make_unique<ScopedLogSink>([](LogLevel level, std::string_view tag, std::string_view message) {
+    const char* lvl = level == LogLevel::warn ? "warn" : (level == LogLevel::notice ? "notice" : "info");
+    const std::string line =
+        nlohmann::json{{"ts", unix_now()}, {"level", lvl}, {"tag", tag}, {"msg", strip_ansi_escapes(message)}}
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+        "\n";
+    write_stderr_locked(line);
+  });
+}
+
 int serve(const ServeConfig& cfg) {
   g_stop.store(false, std::memory_order_release);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
   const auto start_tp = Clock::now();
+  const auto log_sink = install_serve_log_sink(cfg.log_format);
 
   ServerState st;
+  auto close_engine_now = [&] {
+    std::lock_guard<std::mutex> rlk(st.render_mu);
+    st.live_engine.store(nullptr, std::memory_order_release);
+    if (st.engine) {
+      tela_close(st.engine);
+      st.engine = nullptr;
+    }
+  };
+  const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
   cudaDeviceProp props{};
-  const std::string gpu_name =
-      (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";
+  std::string gpu_name = "CUDA GPU";
+  if (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) gpu_name = parse::clean_gpu_name(props.name);
+  else (void)cudaGetLastError();
   std::mutex meta_mu;
   std::string active_model = "tela";
   engine::ModelSpec startup_spec{};
@@ -311,15 +356,13 @@ int serve(const ServeConfig& cfg) {
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
-  std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s (loading weights...)\n", server.host().c_str(), server.port(), gpu_name.c_str());
+  log("serve", std::format("listening on {}:{} gpu={} (loading weights...)", server.host(), server.port(), gpu_name));
   if (cfg.api_key.empty() && !auth::is_loopback_host(server.host())) {
-    std::fprintf(stderr,
-                 "tela serve: warning: listening on %s with no --api-key: anyone able to reach this port can submit renders\n",
-                 server.host().c_str());
+    warn("serve", std::format("listening on {} with no --api-key: anyone able to reach this port can submit renders",
+                              server.host()));
   } else if (!cfg.api_key.empty()) {
-    std::fprintf(stderr, "tela serve: API key required on /v1/* routes\n");
+    log("serve", "API key required on /v1/* routes");
   }
-  std::fflush(stderr);
 
   std::thread loader([&] {
     try {
@@ -358,25 +401,26 @@ int serve(const ServeConfig& cfg) {
       server.set_ready(true);
       const std::string preset = engine::resolved_preset_label(eng);
       if (preset.empty()) {
-        std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(),
-                     since_ms(start_tp) / 1000.0);
+        log("serve", std::format("ready model={} ready_s={:.2f}", loaded_name, since_ms(start_tp) / 1000.0));
       } else {
-        std::fprintf(stderr, "tela serve: ready model=%s preset=%s ready_s=%.2f\n", loaded_name.c_str(), preset.c_str(),
-                     since_ms(start_tp) / 1000.0);
+        log("serve", std::format("ready model={} preset={} ready_s={:.2f}", loaded_name, preset,
+                                 since_ms(start_tp) / 1000.0));
       }
-      std::fflush(stderr);
     } catch (...) {
       load_error = std::current_exception();
       g_stop.store(true, std::memory_order_release);
     }
   });
+  const ScopeGuard join_loader{[&] {
+    g_stop.store(true, std::memory_order_release);
+    if (loader.joinable()) loader.join();
+  }};
 
   server.run(&g_stop);
   if (loader.joinable()) loader.join();
-  { std::lock_guard<std::mutex> rlk(st.render_mu); st.live_engine.store(nullptr, std::memory_order_release); if (st.engine) { tela_close(st.engine); st.engine = nullptr; } }
+  close_engine_now();
   if (load_error) std::rethrow_exception(load_error);
-  std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n", static_cast<unsigned long long>(server.renders()));
-  std::fflush(stderr);
+  log("serve", std::format("shutdown complete (renders={})", static_cast<unsigned long long>(server.renders())));
   return 0;
 }
 
@@ -409,6 +453,7 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "log-format") { cfg.log_format = ascii_lower(cur.need(key, eq)); if (cfg.log_format != "text" && cfg.log_format != "json") usage("--log-format must be text or json"); }
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
+    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));

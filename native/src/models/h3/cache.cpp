@@ -214,7 +214,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
     return piece_ms;
   }
 
-  perf::state().overlap_encode = true;
+  perf::state().set_field("overlap_encode", "ON");
   if (!enc.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
   int dev = 0;
   const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);

@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
@@ -168,9 +169,10 @@ lora_down_multi_kernel(DownArgs args) {
 #pragma unroll
   for (int ni = 0; ni < kN8; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.f;
 
+  if (num_k > 0) load_a_stage(0, 0);
+  kernels::pdl_wait();
   if (num_k > 0) {
     load_x_stage(0, 0);
-    load_a_stage(0, 0);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -731,7 +733,7 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
 
 void run_branch_fast(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                      __nv_bfloat16* y, const linear::Gate* gate, const BranchLayout& l, __nv_bfloat16* mid,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, std::span<const BranchSlice> slices = {}) {
   const bool is_swiglu = (input == linear::Input::swiglu);
   const bool pdl_on = device_supports_pdl();
   const std::size_t x_row_stride = is_swiglu ? (std::size_t(2) * cols) : std::size_t(cols);
@@ -799,8 +801,19 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
         uargs.count = gc;
         const dim3 ugrid(div_up(uargs.N, 128), div_up(m, 128), 1);
         const dim3 ublk(256, 1, 1);
-        if (gate) CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true>, ugrid, ublk, 0, stream, pdl_on, uargs));
-        else CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false>, ugrid, ublk, 0, stream, pdl_on, uargs));
+        if (gate) {
+          CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true>, ugrid, ublk, 0, stream, pdl_on, uargs));
+        } else {
+          auto launch = [&] {
+            CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false>, ugrid, ublk, 0, stream, pdl_on, uargs));
+          };
+          if (slices.empty()) launch();
+          for (const BranchSlice& slice : slices) {
+            uargs.b[0] = batch[0]->lora.b + std::size_t(slice.first) * uargs.rank[0];
+            uargs.y = slice.y + std::size_t(r0) * l.ldy;
+            launch();
+          }
+        }
       }
     }
   });
@@ -896,6 +909,30 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
   const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
   if (l.mid_cols == 0) return 0;
   return l.fast_tc ? l.mid_bytes : (l.act_bytes + l.mid_bytes + detail::k_blas_ws_bytes);
+}
+
+bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept {
+  if (factors.size() != 1 || cols <= 0 || cols % 8 || out_cols <= 0) return false;
+  const Factors& f = factors.front();
+  return f.kind == AdapterKind::lora && !f.dora_scale && f.row_offset == 0 && f.out_rows == out_cols &&
+         f.strength != 0.f && is_active(f) && f.lora.rank % 8 == 0 && f.lora.a && f.lora.b &&
+         kernels::is_aligned16(f.lora.a) && kernels::is_aligned16(f.lora.b);
+}
+
+void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
+                   std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream) {
+  if (rows <= 0 || slices.empty()) return;
+  if (!x || !scratch || !kernels::is_aligned16(x) || !kernels::is_aligned16(scratch) ||
+      width <= 0 || width % 8 || !can_share_down({&factor, 1}, cols, factor.out_rows))
+    throw std::invalid_argument("lora branch_slices: invalid shared projection");
+  for (const BranchSlice& slice : slices)
+    if (!slice.y || !kernels::is_aligned16(slice.y) || slice.first < 0 || slice.first > factor.out_rows - width)
+      throw std::invalid_argument("lora branch_slices: invalid output slice");
+  Factors plane = factor;
+  plane.out_rows = width;
+  const BranchLayout l = plan({&plane, 1}, rows, cols, linear::Input::plain, false, width);
+  run_branch_fast({&plane, 1}, linear::Input::plain, x, rows, cols, nullptr, nullptr, l,
+                  static_cast<__nv_bfloat16*>(scratch), stream, slices);
 }
 
 std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows) {

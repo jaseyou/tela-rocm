@@ -78,14 +78,6 @@ std::optional<lora::Alias> policy_alias(const void*, std::string_view raw_key) {
 bool policy_overlay(const void*, std::string_view name) { return is_h3_overlay_tensor(name); }
 bool policy_external(const void*, std::string_view name) { return is_h3_basis_tensor(name); }
 
-bool eq_sep(std::string_view input, std::string_view dotted, bool under) noexcept {
-  if (!under) return input == dotted;
-  if (input.size() != dotted.size()) return false;
-  for (std::size_t i = 0; i < dotted.size(); ++i)
-    if (input[i] != (dotted[i] == '.' ? '_' : dotted[i])) return false;
-  return true;
-}
-
 }
 
 std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
@@ -99,7 +91,7 @@ std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
     }
   }
   for (const TopAlias& a : k_top_linear_aliases)
-    if (eq_sep(bare, a.diffusers, under)) return lora::Alias{std::string(a.canonical), 0, false};
+    if (lora::eq_sep(bare, a.diffusers, under)) return lora::Alias{std::string(a.canonical), 0, false};
 
   const char sep = under ? '_' : '.';
   const std::string_view blk_pfx = under ? "transformer_blocks_" : "transformer_blocks.";
@@ -119,7 +111,7 @@ std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
   if (dot == std::string_view::npos || dot == 0) return std::nullopt;
   const std::string_view idx = rest.substr(0, dot), tail = rest.substr(dot);
   for (const BlockTailMap& t : k_block_linear_tails) {
-    if (!eq_sep(tail, t.diffusers, under)) continue;
+    if (!lora::eq_sep(tail, t.diffusers, under)) continue;
     std::string target;
     target.reserve(out_prefix.size() + idx.size() + t.canonical.size());
     target.append(out_prefix).append(idx).append(t.canonical);

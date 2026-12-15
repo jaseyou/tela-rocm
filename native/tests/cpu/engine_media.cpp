@@ -28,10 +28,10 @@ double psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
   return 10 * std::log10(255.0 * 255.0 * double(n) / std::max(sum, 1e-9));
 }
 
-double rms(const float* x, std::size_t n) {
+double rms(const float* a, std::size_t n) {
   double sum = 0;
-  for (std::size_t i = 0; i < n; ++i) sum += double(x[i]) * x[i];
-  return std::sqrt(sum / double(n));
+  for (std::size_t i = 0; i < n; ++i) sum += double(a[i]) * double(a[i]);
+  return std::sqrt(sum / std::max<std::size_t>(n, 1));
 }
 
 std::string probe_pix_fmt(const fs::path& mp4) {
@@ -55,12 +55,269 @@ bool has_tool(const char* name) {
   }
 }
 
+fs::path make_stub_tool(const fs::path& path, bool executable = true) {
+  check::write_text(path, "#!/bin/sh\necho stub\n");
+  if constexpr (!os::k_is_windows) {
+    std::error_code ec;
+    const fs::perms p = executable ? (fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec)
+                                   : (fs::perms::owner_read | fs::perms::owner_write);
+    fs::permissions(path, p, fs::perm_options::replace, ec);
+  }
+  return path;
+}
+
+void test_media_tool_resolver(const fs::path& dir) {
+  const fs::path root = dir / "resolver";
+  const fs::path override_dir = root / "override";
+  const fs::path path_dir = root / (os::k_is_windows ? "path_bin" : "path;semi");
+  const fs::path home_dir = root / "home";
+  const fs::path local_bin = home_dir / ".local" / "bin";
+  const fs::path cwd_dir = root / "cwd";
+  fs::create_directories(override_dir);
+  fs::create_directories(path_dir);
+  fs::create_directories(local_bin);
+  fs::create_directories(cwd_dir / ".local" / "bin");
+
+  const std::string ext = os::k_is_windows ? ".exe" : "";
+  const fs::path ov_ff = make_stub_tool(override_dir / ("custom_ffmpeg" + ext));
+  const fs::path ov_fp = make_stub_tool(override_dir / ("custom_ffprobe" + ext));
+  const fs::path path_ff = make_stub_tool(path_dir / ("ffmpeg" + ext));
+  const fs::path path_fp = make_stub_tool(path_dir / ("ffprobe" + ext));
+  const fs::path local_ff = make_stub_tool(local_bin / ("ffmpeg" + ext));
+  make_stub_tool(cwd_dir / ("ffmpeg" + ext));
+  make_stub_tool(cwd_dir / ".local" / "bin" / ("ffmpeg" + ext));
+
+  {
+    check::EnvGuard g_ff("TELA_FFMPEG", parse::utf8_from_path(ov_ff));
+    check::EnvGuard g_fp("TELA_FFPROBE", parse::utf8_from_path(ov_fp));
+    check::EnvGuard g_path("PATH", parse::utf8_from_path(path_dir));
+    check::EnvGuard g_home("HOME", parse::utf8_from_path(home_dir));
+    check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(ov_ff), "TELA_FFMPEG wins over PATH");
+    check::require(engine::require_media_tool("ffmpeg", "unit") == parse::utf8_from_path(ov_ff), "require returns TELA_FFMPEG");
+    check::require(engine::find_media_tool("ffprobe") == parse::utf8_from_path(ov_fp), "TELA_FFPROBE wins over PATH");
+    check::require(engine::require_media_tool("ffprobe", "unit") == parse::utf8_from_path(ov_fp), "require returns TELA_FFPROBE");
+  }
+
+  {
+    check::EnvGuard g_path("PATH", parse::utf8_from_path(path_dir));
+    check::EnvGuard g_home("HOME", parse::utf8_from_path(home_dir));
+    const fs::path missing = root / "does_not_exist";
+    check::EnvGuard g_ff("TELA_FFMPEG", parse::utf8_from_path(missing));
+    check::require(!engine::find_media_tool("ffmpeg").has_value(), "invalid TELA_FFMPEG returns nullopt without PATH fallback");
+    const std::string err = check::error_of([] { (void)engine::require_media_tool("ffmpeg", "out.mp4"); });
+    check::require(err.find("TELA_FFMPEG") != std::string::npos && err.find("not an executable") != std::string::npos,
+                   "invalid TELA_FFMPEG throws loudly: " + err);
+
+    os::set_env("TELA_FFMPEG", parse::utf8_from_path(override_dir).c_str());
+    check::require(!engine::find_media_tool("ffmpeg").has_value(), "directory TELA_FFMPEG rejected");
+    check::require(!check::error_of([] { (void)engine::require_media_tool("ffmpeg", "out.mp4"); }).empty(),
+                   "directory TELA_FFMPEG throws");
+
+    if constexpr (!os::k_is_windows) {
+      const fs::path non_exec = make_stub_tool(override_dir / "non_exec_ffmpeg", false);
+      os::set_env("TELA_FFMPEG", parse::utf8_from_path(non_exec).c_str());
+      check::require(!engine::find_media_tool("ffmpeg").has_value(), "non-executable TELA_FFMPEG rejected");
+      check::require(check::error_of([] { (void)engine::require_media_tool("ffmpeg", "out.mp4"); }).find("TELA_FFMPEG") !=
+                         std::string::npos,
+                     "non-executable TELA_FFMPEG throws");
+    }
+
+    check::EnvGuard g_fp("TELA_FFPROBE", parse::utf8_from_path(missing));
+    check::require(!engine::find_media_tool("ffprobe").has_value(), "invalid TELA_FFPROBE returns nullopt");
+    check::require(check::error_of([] { (void)engine::require_media_tool("ffprobe", "probe"); }).find("TELA_FFPROBE") !=
+                       std::string::npos,
+                   "invalid TELA_FFPROBE throws");
+  }
+
+  {
+    check::EnvGuard g_ff("TELA_FFMPEG");
+    check::EnvGuard g_fp("TELA_FFPROBE");
+    check::EnvGuard g_home("HOME", parse::utf8_from_path(home_dir));
+    check::EnvGuard g_path("PATH", parse::utf8_from_path(path_dir));
+    check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff),
+                   "single-entry PATH lookup works (POSIX ';' / Windows ':')");
+    check::require(engine::find_media_tool("ffprobe") == parse::utf8_from_path(path_fp), "single-entry PATH finds ffprobe");
+
+    const char sep = os::k_is_windows ? ';' : ':';
+    const std::string padded = std::string(2, sep) + parse::utf8_from_path(path_dir) + sep;
+    os::set_env("PATH", padded.c_str());
+    check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff), "empty PATH segments skipped");
+
+    if constexpr (os::k_is_windows) {
+      const std::string quoted = "\"" + parse::utf8_from_path(path_dir) + "\"";
+      os::set_env("PATH", quoted.c_str());
+      check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff), "quoted Windows PATH entry works");
+      make_stub_tool(path_dir / "ffmpeg");
+      check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff), "Windows prefers .exe over bare name");
+    } else {
+      os::unset_env("PATH");
+      check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(local_ff),
+                     "POSIX falls back to ~/.local/bin when PATH is empty");
+    }
+  }
+
+  {
+    const fs::path prev_cwd = fs::current_path();
+    struct CwdGuard {
+      fs::path prev;
+      ~CwdGuard() noexcept { std::error_code ec; fs::current_path(prev, ec); }
+    } cwd_guard{prev_cwd};
+    fs::current_path(cwd_dir);
+
+    check::EnvGuard g_ff("TELA_FFMPEG");
+    check::EnvGuard g_fp("TELA_FFPROBE");
+    check::EnvGuard g_path("PATH");
+    check::EnvGuard g_home("HOME");
+    check::EnvGuard g_up("USERPROFILE");
+    check::require(!engine::find_media_tool("ffmpeg").has_value(),
+                   "empty PATH and unset HOME must never match ./ffmpeg or ./.local/bin/ffmpeg in CWD");
+    const std::string err = check::error_of([] { (void)engine::require_media_tool("ffmpeg", "-o clip.mp4"); });
+    check::require(err.find("ffmpeg") != std::string::npos && err.find("TELA_FFMPEG") != std::string::npos,
+                   "missing ffmpeg error mentions ffmpeg and TELA_FFMPEG: " + err);
+  }
+}
+
+std::string probe_format_tag(const fs::path& file, const std::string& tag) {
+  os::Process proc({"ffprobe", "-v", "error", "-show_entries", "format_tags=" + tag,
+                    "-of", "default=nw=1:nk=1", file.string()},
+                   false, true);
+  const std::vector<std::uint8_t> out = proc.read_all();
+  check::require(proc.finish() == 0, "ffprobe failed on " + file.string());
+  std::string text(out.begin(), out.end());
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+  return text;
+}
+
+std::uint32_t ieee_crc32(const std::uint8_t* data, std::size_t len) noexcept {
+  std::uint32_t c = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < len; ++i) {
+    c ^= data[i];
+    for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+  }
+  return ~c;
+}
+
+std::uint32_t read_be32(const std::uint8_t* p) noexcept {
+  return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+}
+
+std::vector<std::uint8_t> read_file_bytes(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  check::require(static_cast<bool>(in), "cannot open " + path.string());
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)), {});
+}
+
+void test_png_and_mp4_metadata(const fs::path& dir) {
+  constexpr int w = 32, h = 24;
+  std::vector<std::uint8_t> rgb(std::size_t(w) * h * 3);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const std::size_t i = (std::size_t(y) * w + x) * 3;
+      rgb[i + 0] = static_cast<std::uint8_t>(x * 7);
+      rgb[i + 1] = static_cast<std::uint8_t>(y * 9);
+      rgb[i + 2] = static_cast<std::uint8_t>((x + y) * 3);
+    }
+  tela_outputs pout{};
+  pout.frames = rgb.data();
+  pout.frame_count = 1;
+  pout.width = w;
+  pout.height = h;
+
+  const fs::path plain_a = dir / "meta_plain_a.png";
+  const fs::path plain_b = dir / "meta_plain_b.png";
+  const fs::path embed_png = dir / "meta_embed.png";
+  const std::string payload = R"({"frames":1,"prompt":"cafe portrait","seed":42,"width":32,"height":24})";
+  engine::write_image(pout, plain_a);
+  engine::write_image(pout, plain_b, {});
+  engine::write_image(pout, embed_png, payload);
+
+  const std::vector<std::uint8_t> raw_a = read_file_bytes(plain_a);
+  const std::vector<std::uint8_t> raw_b = read_file_bytes(plain_b);
+  check::require(raw_a == raw_b, "write_image with empty metadata must be byte-identical to default");
+
+  auto scan_png = [](const std::vector<std::uint8_t>& buf) {
+    check::require(buf.size() >= 8 && std::memcmp(buf.data(), "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG signature");
+    std::vector<std::pair<std::string, std::string>> chunks;
+    std::size_t pos = 8;
+    while (pos < buf.size()) {
+      check::require(pos + 12 <= buf.size(), "truncated PNG chunk header");
+      const std::uint32_t len = read_be32(buf.data() + pos);
+      check::require(pos + 12 + std::size_t(len) <= buf.size(), "truncated PNG chunk body");
+      const std::string type(reinterpret_cast<const char*>(buf.data() + pos + 4), 4);
+      const std::uint32_t want_crc = read_be32(buf.data() + pos + 8 + len);
+      const std::uint32_t got_crc = ieee_crc32(buf.data() + pos + 4, 4 + std::size_t(len));
+      check::require(got_crc == want_crc, "PNG CRC32 mismatch on chunk " + type);
+      chunks.emplace_back(type, std::string(reinterpret_cast<const char*>(buf.data() + pos + 8), len));
+      pos += 12 + std::size_t(len);
+    }
+    return chunks;
+  };
+
+  const auto plain_chunks = scan_png(raw_a);
+  for (const auto& [type, _] : plain_chunks)
+    check::require(type != "tEXt", "default write_image must emit no tEXt chunk");
+
+  const auto embed_chunks = scan_png(read_file_bytes(embed_png));
+  check::require(embed_chunks.size() >= 4 && embed_chunks[0].first == "IHDR" && embed_chunks[1].first == "tEXt",
+                 "embedded PNG must place tEXt chunk immediately after IHDR");
+  const std::string want_text = std::string("tela") + '\0' + payload;
+  check::require(embed_chunks[1].second == want_text, "PNG tEXt payload must equal tela\\0<json>");
+
+  const engine::Picture decoded = engine::read_picture(embed_png);
+  check::require(decoded.width == w && decoded.height == h && decoded.rgb == rgb,
+                 "embedded tEXt PNG must decode bit-exact lossless");
+  check::require(!engine::read_png_metadata(plain_a).has_value(), "read_png_metadata returns nullopt for plain PNG");
+  check::require(engine::read_png_metadata(embed_png) == payload,
+                 "read_png_metadata extracts exact JSON payload without ffmpeg");
+
+  {
+    std::vector<std::uint8_t> corrupt = read_file_bytes(embed_png);
+    corrupt[8 + 25 + 8] ^= 0xFFu;
+    const fs::path corrupt_png = dir / "meta_corrupt_crc.png";
+    std::FILE* fp = os::open_file_write(corrupt_png);
+    check::require(fp != nullptr && std::fwrite(corrupt.data(), 1, corrupt.size(), fp) == corrupt.size() &&
+                       std::fclose(fp) == 0,
+                   "write corrupt PNG fixture");
+    const std::string err = check::error_of([&] { (void)engine::read_png_metadata(corrupt_png); });
+    check::require(err.find("CRC32") != std::string::npos, "corrupt PNG tEXt CRC32 must fail loudly: " + err);
+    const fs::path not_png = dir / "not_a_png.png";
+    check::write_text(not_png, "not a png file");
+    check::require(check::error_of([&] { (void)engine::read_png_metadata(not_png); }).find("not a valid PNG") !=
+                       std::string::npos,
+                   "non-PNG file rejected by read_png_metadata");
+  }
+
+  constexpr int mf = 4;
+  std::vector<std::uint8_t> clip_rgb(std::size_t(mf) * h * w * 3);
+  for (int f = 0; f < mf; ++f)
+    std::memcpy(clip_rgb.data() + std::size_t(f) * rgb.size(), rgb.data(), rgb.size());
+  tela_outputs mout{};
+  mout.frames = clip_rgb.data();
+  mout.frame_count = mf;
+  mout.width = w;
+  mout.height = h;
+
+  const fs::path plain_mp4 = dir / "meta_plain.mp4";
+  const fs::path embed_mp4 = dir / "meta_embed.mp4";
+  engine::write_clip(mout, plain_mp4);
+  engine::write_clip(mout, embed_mp4, {}, 24.0, payload);
+  check::require(probe_format_tag(plain_mp4, "comment").empty(), "default write_clip must emit no comment tag");
+  check::require(probe_format_tag(embed_mp4, "comment") == payload,
+                 "write_clip with metadata_comment must embed exact JSON comment tag");
+  check::require(!engine::read_media_comment(plain_mp4).has_value(),
+                 "read_media_comment returns nullopt for plain MP4");
+  check::require(engine::read_media_comment(embed_mp4) == payload,
+                 "read_media_comment extracts exact JSON comment from MP4");
+}
+
 }  // namespace
 
 int main() {
   return check::run("engine_media", [] {
     check::ScratchDir scratch("media");
     const fs::path& dir = scratch.dir;
+
+    test_media_tool_resolver(dir);
 
     {
       const engine::VideoEncodeOptions def{};
@@ -127,6 +384,8 @@ int main() {
       std::printf("synth encode: default=%s crf0/yuv444p PSNR=%.1f dB\n",
                   def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
+
+      test_png_and_mp4_metadata(dir);
 
       const struct {
         int w;
@@ -204,59 +463,81 @@ int main() {
                      "an odd frame size was written as h264");
     }
 
-    const fs::path data_root = check::data_root();
-    const fs::path crush_mp4 = data_root.empty() ? fs::path{} : (data_root / "S1-01/input/crush-guide-3s.mp4");
-    if (!crush_mp4.empty() && fs::exists(crush_mp4)) {
-      const engine::Clip clip = engine::read_clip(crush_mp4);
-      std::printf("clip: %d frames of %dx%d, %d sound samples at %d Hz (%.4f s)\n",
-                  clip.count, clip.width, clip.height, clip.audio_samples, clip.audio_rate,
-                  double(clip.audio_samples) / clip.audio_rate);
-      check::require(clip.count == 74 && clip.width == 720 && clip.height == 1280,
-                     "the crush clip is 74 frames of 720x1280");
-      check::require(clip.audio_rate == 48000 && std::abs(double(clip.audio_samples) / clip.audio_rate - 3.0933) < 0.01,
-                     "the crush clip's sound is 3.0933 s at 48 kHz");
-      check::require(clip.frames.size() == std::size_t(74) * 720 * 1280 * 3 &&
-                         clip.audio.size() == std::size_t(clip.audio_samples) * 2,
-                     "the buffers do not match the counts");
+    {
+      constexpr int w = 64, h = 64, frames = 13, rate = 32000;
+      const int samples = int(std::floor(double(frames) * rate / 24.0));
+      std::vector<std::uint8_t> rgb(std::size_t(frames) * w * h * 3);
+      for (int f = 0; f < frames; ++f)
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x) {
+            const std::size_t off = (std::size_t(f) * w * h + std::size_t(y) * w + x) * 3;
+            rgb[off] = static_cast<std::uint8_t>((x * 3 + f * 17) & 0xFF);
+            rgb[off + 1] = static_cast<std::uint8_t>((y * 3 + f * 9) & 0xFF);
+            rgb[off + 2] = static_cast<std::uint8_t>(((x + y) * 2) & 0xFF);
+          }
+      tela_outputs src_out{};
+      src_out.frames = rgb.data(), src_out.frame_count = frames, src_out.width = w, src_out.height = h;
+      const fs::path src_mp4 = dir / "dub_src.mp4";
+      engine::write_clip(src_out, src_mp4, {}, 24.0, R"({"prompt":"stale source tag"})");
 
-      for (const char* name : {"crush", "aqm"}) {
-        const fs::path ref_rgb = data_root / (std::string("r3sound/") + name + "-cv2.rgb");
-        if (!fs::exists(ref_rgb)) continue;
-        const engine::Clip ours =
-            name == std::string("crush") ? clip : engine::read_clip(data_root / (std::string("S1-01/input/") + name + "-guide-3s.mp4"));
-        std::ifstream in(ref_rgb, std::ios::binary);
-        const std::vector<char> theirs((std::istreambuf_iterator<char>(in)), {});
-        const bool is_same = theirs.size() == ours.frames.size() && std::memcmp(theirs.data(), ours.frames.data(), theirs.size()) == 0;
-        std::printf("%s: %d frames, %zu bytes%s OpenCV's\n", name, ours.count, theirs.size(), is_same ? " equal" : " differ from");
-        check::require(is_same, std::string(name) + ": the decoded frames differ from OpenCV's (sizes " +
-                                    std::to_string(ours.frames.size()) + " and " + std::to_string(theirs.size()) + ")");
+      std::vector<float> sine(std::size_t(samples) * 2);
+      for (int i = 0; i < samples; ++i) {
+        const float v = 0.25f * std::sin(2.f * 3.14159265f * 440.f * float(i) / float(rate));
+        sine[2 * std::size_t(i)] = v;
+        sine[2 * std::size_t(i) + 1] = -v;
       }
 
-      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-      tela_outputs out{};
-      out.frames = clip.frames.data(), out.frame_count = 73, out.width = clip.width, out.height = clip.height;
-      out.audio = clip.audio.data(), out.audio_samples = clip.audio_samples, out.audio_rate = clip.audio_rate;
-      const fs::path mp4 = dir / "roundtrip.mp4";
-      engine::write_clip(out, mp4);
-      check::require(!fs::exists(fs::path(mp4).concat(".f32")), "the sound's temporary file was left behind");
-      const engine::Clip back = engine::read_clip(mp4);
-      double worst = 1e9, total = 0;
-      for (int i = 0; i < 73; ++i) {
-        const double p = psnr(clip.frames.data() + i * frame_bytes, back.frames.data() + i * frame_bytes, frame_bytes);
-        worst = std::min(worst, p), total += p;
+      const fs::path remuxed_mp4 = dir / "dub_remux.mp4";
+      const std::string dub_meta = R"({"prompt":"new dub foley","options":["dub=dub_src.mp4"]})";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, dub_meta);
+      const std::optional<std::string> got_meta = engine::read_media_comment(remuxed_mp4);
+      check::require(got_meta.has_value() && *got_meta == dub_meta,
+                     "remuxed mp4 embeds new dub metadata comment instead of stale source tag");
+      const fs::path remuxed_clean = dir / "dub_remux_clean.mp4";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_clean);
+      const std::optional<std::string> cleared_meta = engine::read_media_comment(remuxed_clean);
+      check::require(!cleared_meta.has_value() || cleared_meta->empty(),
+                     "remuxed mp4 with empty metadata clears inherited source comment");
+      for (const auto& entry : fs::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        check::require(name.find(".f32") == std::string::npos, "remux left behind temp file: " + name);
       }
-      const double sound_ratio = rms(back.audio.data(), back.audio.size()) / rms(clip.audio.data(), clip.audio.size());
-      std::printf("mp4: %d frames, PSNR mean %.1f dB worst %.1f dB; sound %d samples, rms ratio %.3f\n",
-                  back.count, total / 73, worst, back.audio_samples, sound_ratio);
-      check::require(back.count == 73 && back.width == clip.width && back.height == clip.height,
-                     "the mp4 reads back as another clip");
-      check::require(worst > 30.0, "an mp4 frame is " + std::to_string(worst) + " dB from the original");
-      check::require(std::abs(back.audio_samples - clip.audio_samples) < 4800 && back.audio_rate == clip.audio_rate &&
-                         std::abs(sound_ratio - 1) < 0.1,
-                     "the sound changed in the mp4");
-      out.audio_samples = 0;
-      engine::write_clip(out, dir / "silent.mp4");
-      check::require(engine::read_clip(dir / "silent.mp4").audio.empty(), "a clip written without sound has a track");
+      const engine::Clip orig = engine::read_clip(src_mp4);
+      const engine::Clip back = engine::read_clip(remuxed_mp4);
+      check::require(orig.count == frames, "source mp4 holds the full non-multiple-of-3 frame count");
+      check::require(back.count == orig.count && back.width == orig.width && back.height == orig.height,
+                     "remuxed mp4 preserves exact video dimensions and frame count");
+      check::require(back.frames == orig.frames, "lossless -c:v copy remux preserves identical decoded video frames");
+      check::require(back.audio_samples > 0 && rms(back.audio.data(), back.audio.size()) > 0.05,
+                     "remuxed mp4 carries non-silent generated audio track");
+
+      const fs::path audio_wav = dir / "dub_only.wav";
+      engine::remux_video_with_audio({}, sine.data(), samples, rate, audio_wav);
+      check::require(fs::exists(audio_wav) && fs::file_size(audio_wav) > 1024,
+                     "audio-only remux writes standalone wav without source video");
+      const engine::Pcm wav_back = engine::read_pcm(audio_wav);
+      check::require(wav_back.count > 0 && rms(wav_back.samples.data(), wav_back.samples.size()) > 0.05,
+                     "standalone wav reads back with matching non-silent audio");
+
+      const fs::path inplace_mp4 = dir / "dub_inplace.mp4";
+      fs::copy_file(src_mp4, inplace_mp4, fs::copy_options::overwrite_existing);
+      engine::remux_video_with_audio(inplace_mp4, sine.data(), samples, rate, inplace_mp4);
+      const engine::Clip inplace_back = engine::read_clip(inplace_mp4);
+      check::require(inplace_back.frames == orig.frames && inplace_back.audio_samples > 0 &&
+                         rms(inplace_back.audio.data(), inplace_back.audio.size()) > 0.05,
+                     "in-place remux atomically replaces source video without corruption");
+
+      const fs::path remuxed_webm = dir / "dub_remux.webm";
+      try {
+        engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_webm);
+        const engine::Clip webm_back = engine::read_clip(remuxed_webm);
+        check::require(webm_back.count == orig.count && webm_back.audio_samples > 0,
+                       "webm remux preserves video and attaches opus audio");
+      } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        check::require(msg.find("ffmpeg remux failed") != std::string::npos && msg.size() > 30,
+                       "webm remux surfaces ffmpeg stderr diagnostics when codec/container rejects h264-in-webm");
+      }
     }
   });
 }

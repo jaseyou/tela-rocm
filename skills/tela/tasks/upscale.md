@@ -57,6 +57,51 @@ tela render \
   --prompt @prompt.txt --upscaler relayvsr:x2 -o out_2x.mp4
 ```
 
+## 3. Latent upscaler (`--latent-upscaler`): lifting latents instead of pixels
+
+`--upscaler` above resamples decoded pixels at the end of the run. `--latent-upscaler` instead lifts
+the **video latents** between two sampling stages, so stage 2 keeps generating at the larger size.
+Accepted by `render` but not listed in `tela render --help`; bare filenames resolve inside
+`latent_upscale_models/` under the model roots.
+
+Use it when you need new detail at the target resolution, not just a resampled frame. Cost is
+2-4x a plain run, so cheap stills and thumbnail passes belong on `--upscaler`.
+
+```bash
+# Split mode: 6 steps at --size, latent lift, 2 steps at the lifted size
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --spark-warmup 0 \
+  --size 960x544 --frames 362 --steps 8 --audio generate --seed 777 \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:6+2:size=1920x1088 \
+  --prompt @prompt.txt -o out_1920x1088.mp4
+
+# Refine mode: reuse the finished latents, denoise them at the lifted size (works with windowing)
+tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:size=1920x1088
+
+# Upscale-only: lift the latents, no second denoise pass
+tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:size=1920x1088
+```
+
+Modifiers are shared with `docs/cli.md` section 10e: `:<S1>+<S2>`, `:split=<sigma>`, `:size=<WxH>`,
+`:x<scale>`, `:denoise=<d>`, `off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count),
+and `:size` needs both edges on multiples of 32.
+
+**Choosing a path for long clips.** Split mode holds stage 1 at step `S1` through an internal
+`--stop-after-step`, and the windowed sampler rejects that, so **split cannot run with
+`--window-frames > 0`**. Refine and upscale-only do window (stage 2 windows like stage 1); windowed
+clips also need `--cfg 1.0`.
+
+Measured on RTX 4080 SUPER 32 GB, INT8 base, `--steps 8`, 362 f @ 960x544, `--audio generate`, seed 777:
+
+| path | extra work | total | notes |
+|---|---|---|---|
+| plain 960x544 | - | 111.5 s | windowed (`--window-frames 209 --window-overlap 39`); 114.9 s unwindowed |
+| split `:6+2` to 1920x1088 | 4.8 s lift + 2 high-res steps | 310.9 s | peak 31278 MiB, needs unwindowed |
+| split `:7+1` to 1920x1088 | 4.8 s lift + 1 high-res step | 229.5 s | peak 31198 MiB |
+| refine `:denoise=0.5` to 1920x1088 | 4 high-res steps | 455.0 s | windows fine, peak 27619 MiB |
+| pixel `--upscaler ...:x2` after 960x544 | 15.9 s upscale stage | 134.3 s | windows fine, no new sampling detail |
+
 ## Modifiers (`--upscaler <name|path|off>[:<modifier>...]`)
 
 - **Scale:** `:x2` (default `x2` if omitted; `:x1`, `:x2`, `:x4` supported per model).

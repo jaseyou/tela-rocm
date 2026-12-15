@@ -75,16 +75,22 @@ struct Fp4Smem {
 };
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
-constexpr int fp4_smem_bytes =
+constexpr int fp4_smem_base =
     Fp4Smem<PvMode, Stages>::kv_bytes > (Warps * 16 * (k_row_bytes + 12) + 128)
         ? Fp4Smem<PvMode, Stages>::kv_bytes
         : (Warps * 16 * (k_row_bytes + 12) + 128);
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
+constexpr int fp4_smem_bytes = fp4_smem_base<PvMode, Warps, Stages> + 16;
+
+template <Fp4PvMode PvMode, int Warps, int Stages>
 constexpr int fp4_min_ctas =
     (PvMode == Fp4PvMode::fp8 && 2 * (fp4_smem_bytes<PvMode, Warps, Stages> + 1024) <= 100 * 1024 && Warps <= 8)
         ? 2
-        : ((2 * (fp4_smem_bytes<PvMode, Warps, Stages> + 1024) <= 100 * 1024 && 2 * Warps <= 8) ? 2 : 1);
+        : ((PvMode == Fp4PvMode::fp4 && Warps == 4 && Stages == 3 &&
+            3 * (fp4_smem_bytes<PvMode, Warps, Stages> + 1024) <= 100 * 1024)
+               ? 3
+               : ((2 * (fp4_smem_bytes<PvMode, Warps, Stages> + 1024) <= 100 * 1024 && 2 * Warps <= 8) ? 2 : 1));
 
 __device__ __forceinline__ void load_v_row(const Source& src, int e, int h, int lane, float (&v)[4]) {
   unpack_bf16x4(l2::load_u32x2_cs(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
@@ -255,8 +261,10 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
     const std::uint16_t q4 = (r < rows) ? quantize_row_128(rk[i], k_s2, sf0, sf1) : 0u;
     store_row_64(k_dst_tile + slot * k_row_bytes, q4, lane);
     if (lane == 0) {
-      ks_dst_tile[slot] = (r < rows) ? sf0 : 0u;
-      ks_dst_tile[tile + slot] = (r < rows) ? sf1 : 0u;
+      const int ni2 = slot >> 4, half8 = (slot >> 3) & 1, sfb_l = slot & 7;
+      const int ks_base = (ni2 * 8 + sfb_l) * 4;
+      ks_dst_tile[ks_base + half8] = (r < rows) ? sf0 : 0u;
+      ks_dst_tile[ks_base + 2 + half8] = (r < rows) ? sf1 : 0u;
     }
   }
   __syncthreads();
@@ -318,7 +326,14 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
     }
     if (half_v) sf_hi_s[ch_v] = sf_half;
     __syncthreads();
-    if (!half_v) ops.v_sf[(std::size_t(h) * tiles + t) * head_dim + ch_v] = sf_half | (sf_hi_s[ch_v] << 16);
+    if (!half_v) sf_hi_s[ch_v] = sf_half | (sf_hi_s[ch_v] << 16);
+    __syncthreads();
+    if (tid < 32) {
+      const int p = tid >> 3, sfb_l = tid & 7;
+      const int c0 = p * 32 + sfb_l;
+      reinterpret_cast<uint4*>(ops.v_sf + (std::size_t(h) * tiles + t) * head_dim)[tid] =
+          make_uint4(sf_hi_s[c0], sf_hi_s[c0 + 8], sf_hi_s[c0 + 16], sf_hi_s[c0 + 24]);
+    }
 #pragma unroll
     for (int g = 0; g < 4; ++g) smem.vt4[ch_v * k_vt4_stride + half_v * 4 + g] = vq[g];
     __syncthreads();
@@ -337,9 +352,13 @@ struct Fp4Params {
   int rows, kv_rows, tiles, heads, out_heads;
   __nv_bfloat16* out;
   float pv_tau;
+  std::uint32_t* tile_counter;
+  int q_blocks;
+  int total_tiles;
+  tela::kernels::FastDiv q_blocks_div;
 };
 
-__device__ __forceinline__ void scores_nvfp4(std::uint32_t kt, const std::uint32_t* ks0, const std::uint32_t* ks1,
+__device__ __forceinline__ void scores_nvfp4(std::uint32_t kt, const uint4* ks4,
                                              const std::uint32_t (&qa)[2][4], const std::uint32_t (&sfa)[2], int lane,
                                              float (&t)[8][4]) {
   const int sfb_l = sf_b_row(lane);
@@ -352,24 +371,24 @@ __device__ __forceinline__ void scores_nvfp4(std::uint32_t kt, const std::uint32
     const int n0 = 2 * ni2, n1 = n0 + 1;
     t[n0][0] = t[n0][1] = t[n0][2] = t[n0][3] = 0.f;
     t[n1][0] = t[n1][1] = t[n1][2] = t[n1][3] = 0.f;
-    const std::uint32_t sfb0_0 = ks0[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1_0 = ks0[ni2 * 16 + 8 + sfb_l];
-    const std::uint32_t sfb0_1 = ks1[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1_1 = ks1[ni2 * 16 + 8 + sfb_l];
-    mma_nvfp4(t[n0], qa[0], kb0[0], kb0[1], sfa[0], sfb0_0);
-    mma_nvfp4(t[n1], qa[0], kb0[2], kb0[3], sfa[0], sfb1_0);
-    mma_nvfp4(t[n0], qa[1], kb1[0], kb1[1], sfa[1], sfb0_1);
-    mma_nvfp4(t[n1], qa[1], kb1[2], kb1[3], sfa[1], sfb1_1);
+    const uint4 sfb = ks4[ni2 * 8 + sfb_l];
+    mma_nvfp4(t[n0], qa[0], kb0[0], kb0[1], sfa[0], sfb.x);
+    mma_nvfp4(t[n1], qa[0], kb0[2], kb0[3], sfa[0], sfb.y);
     if (ni2 + 1 < 4) {
       const std::uint32_t nxt = k_off0 + std::uint32_t((ni2 + 1) * 16 * k_row_bytes);
       ldsm4(kb0, kt + nxt);
+    }
+    mma_nvfp4(t[n0], qa[1], kb1[0], kb1[1], sfa[1], sfb.z);
+    mma_nvfp4(t[n1], qa[1], kb1[2], kb1[3], sfa[1], sfb.w);
+    if (ni2 + 1 < 4) {
+      const std::uint32_t nxt = k_off0 + std::uint32_t((ni2 + 1) * 16 * k_row_bytes);
       ldsm4(kb1, kt + (nxt ^ 32u));
     }
   }
 }
 
 __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const float (&q_eff)[2], unsigned live_q,
-                                                   float pv_tau, std::uint32_t v, const std::uint32_t* vsf, int lane,
+                                                   float pv_tau, std::uint32_t v, const uint4* vsf4, int lane,
                                                    float (&m)[2], float (&l)[2], float (&o)[16][4]) {
   float b0_lo = fmaxf(fmaxf(fmaxf(t[0][0], t[0][1]), fmaxf(t[1][0], t[1][1])),
                       fmaxf(fmaxf(t[2][0], t[2][1]), fmaxf(t[3][0], t[3][1])));
@@ -444,7 +463,20 @@ __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const
   l[0] += sum0;
   l[1] += sum1;
 
-  accumulate_pv_fp4(a, vb, v, v_off0, vsf, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o);
+  const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
+
+  const int sfb_l = sf_b_row(lane);
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint4 sfb = vsf4[p * 8 + sfb_l];
+    const int ni0 = 2 * p, ni1 = ni0 + 1;
+    ldsm4(vb[1], v + v_off0 + std::uint32_t(ni1 * 16 * k_vt_row_bytes));
+    mma_nvfp4(o[2 * ni0], a, vb[0][0], vb[0][1], sfa_p, sfb.x);
+    mma_nvfp4(o[2 * ni0 + 1], a, vb[0][2], vb[0][3], sfa_p, sfb.y);
+    if (p + 1 < 4) ldsm4(vb[0], v + v_off0 + std::uint32_t((ni1 + 1) * 16 * k_vt_row_bytes));
+    mma_nvfp4(o[2 * ni1], a, vb[1][0], vb[1][1], sfa_p, sfb.z);
+    mma_nvfp4(o[2 * ni1 + 1], a, vb[1][2], vb[1][3], sfa_p, sfb.w);
+  }
 }
 
 __device__ __forceinline__ void softmax_and_pv_fp8_o16(const float (&t)[8][4], const float (&q_eff)[2],
@@ -538,257 +570,292 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   extern __shared__ __align__(128) unsigned char smem[];
   tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
-  const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
   const std::uint32_t base = to_smem(smem);
-
-  std::uint32_t qa[2][4];
-  std::uint32_t sfa[2];
-  float qs[2];
-  bool any_query = false;
-  {
-    unsigned char* q_all = smem;
-    unsigned char* q_warp = q_all + warp * 16 * k_row_bytes;
-    auto* q_sf_all = reinterpret_cast<std::uint32_t*>(smem + block_rows * k_row_bytes);
-    auto* q_sf0 = q_sf_all + warp * 32;
-    auto* q_sf1 = q_sf0 + 16;
-    auto* q_s2 = reinterpret_cast<float*>(q_sf_all + block_rows * 2) + warp * 16;
-    if (p.ops.q) {
-      for (int i = 0; i < 16; ++i) {
-        const int r = row0 + i;
-        std::uint32_t word = 0u;
-        std::uint32_t sf0 = 0u, sf1 = 0u;
-        float qs_i = -1.f;
-        if (r < p.rows) {
-          qs_i = p.ops.q_scale[std::size_t(h) * p.rows + r];
-          if (qs_i >= 0.f) {
-            any_query = true;
-            if ((lane & 1) == 0) {
-              word = *reinterpret_cast<const std::uint32_t*>(
-                  reinterpret_cast<const std::uint8_t*>(p.ops.q) + (std::size_t(h) * p.rows + r) * head_dim + 2 * lane);
-            }
-            if (lane == 0) {
-              const uint2 sf2 = *reinterpret_cast<const uint2*>(
-                  reinterpret_cast<const std::uint8_t*>(p.ops.q) + (std::size_t(h) * p.rows + r) * head_dim +
-                  k_row_bytes);
-              sf0 = sf2.x;
-              sf1 = sf2.y;
-            }
-          }
-        }
-        if ((lane & 1) == 0) {
-          *reinterpret_cast<std::uint32_t*>(q_warp + swizzle64(i, lane >> 3) + 4 * ((lane >> 1) & 3)) = word;
-        }
-        if (lane == 0) {
-          q_sf0[i] = sf0;
-          q_sf1[i] = sf1;
-          q_s2[i] = qs_i;
-        }
-      }
-    } else {
-      for (int i = 0; i < 16; ++i) {
-        const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
-        float x[4] = {0.f, 0.f, 0.f, 0.f};
-        const bool live = e >= 0 && e < p.src.queries;
-        if (live) {
-          any_query = true;
-          load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
-          rotate(x, lane);
-        }
-        const float amax = warp_absmax4(x);
-        const float s2 = amax > 0.f ? fmaxf(amax / k_s2_denom, 1e-12f) : 0.f;
-        std::uint32_t sf0 = 0u, sf1 = 0u;
-        const std::uint16_t q4 = live ? quantize_row_128(x, s2, sf0, sf1) : 0u;
-        const std::uint32_t hi = __shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1);
-        if ((lane & 1) == 0) {
-          *reinterpret_cast<std::uint32_t*>(q_warp + swizzle64(i, lane >> 3) + 4 * ((lane >> 1) & 3)) =
-              std::uint32_t(q4) | (hi << 16);
-        }
-        if (lane == 0) {
-          q_sf0[i] = live ? sf0 : 0u;
-          q_sf1[i] = live ? sf1 : 0u;
-          q_s2[i] = live ? (s2 * k_scale_log2) : -1.f;
-        }
-      }
-    }
-    __syncwarp();
-    const std::uint32_t q_off0 = swizzle64(lane & 15, lane >> 4);
-    ldsm4(qa[0], to_smem(q_warp) + q_off0);
-    ldsm4(qa[1], to_smem(q_warp) + (q_off0 ^ 32u));
-    const int sfa_l = sf_a_row(lane);
-    sfa[0] = q_sf0[sfa_l];
-    sfa[1] = q_sf1[sfa_l];
-    qs[0] = q_s2[gid];
-    qs[1] = q_s2[gid + 8];
-  }
-  const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
-  qs[0] = fmaxf(qs[0], 0.f);
-  qs[1] = fmaxf(qs[1], 0.f);
-  if (!__syncthreads_or(any_query)) return;
-
-  const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
-  const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
-  const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
-  const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
-                                : nullptr;
-  const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
 
   static_assert(threads % 128 == 0, "copy offsets assume multiple of 128 threads");
   const std::uint32_t kdst = swizzle64(tid >> 2, tid & 3);
   const std::uint32_t vdst = T::k_bytes + T::v_dst(tid);
 
-  auto issue = [&](int slot, int tile_idx) {
-    constexpr int kc = T::k_bytes / 16, vc = T::v_bytes / 16;
-    const std::uint32_t st = base + slot * S::stage;
-    const char* ksrc = kg + std::size_t(tile_idx) * (tile * head_dim) + 16 * tid;
-    const char* vsrc = vg + std::size_t(tile_idx) * T::v_bytes + 16 * tid;
-#pragma unroll
-    for (int n = 0; n < (kc + threads - 1) / threads; ++n)
-      if (kc % threads == 0 || tid + n * threads < kc)
-        cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
-#pragma unroll
-    for (int n = 0; n < (vc + threads - 1) / threads; ++n)
-      if (vc % threads == 0 || tid + n * threads < vc)
-        cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
-    if (tid < 32) {
-      cp_async16(base + S::scales + slot * S::per_stage + 16 * tid,
-                 ksg + std::size_t(tile_idx) * T::ks_bytes + 16 * tid);
+  int* meta = reinterpret_cast<int*>(smem + fp4_smem_base<PvMode, Warps, Stages>);
+  if (tid == 0) meta[0] = int(blockIdx.x);
+  __syncthreads();
+
+  while (meta[0] < p.total_tiles) {
+    if (tid == 0) {
+      std::uint32_t h_u = 0u, qb_u = 0u;
+      p.q_blocks_div.divmod(std::uint32_t(meta[0]), h_u, qb_u);
+      meta[1] = int(h_u);
+      meta[2] = int(qb_u) * block_rows;
     }
-    if constexpr (T::has_v_sf) {
-      if (tid >= 32 && tid < 64) {
-        cp_async16(base + S::scales + slot * S::per_stage + T::ks_bytes + 16 * (tid - 32),
-                   vsg + std::size_t(tile_idx) * T::vs_bytes + 16 * (tid - 32));
-      }
-    }
-  };
+    __syncthreads();
+    const int h = meta[1], row0 = meta[2] + warp * 16;
 
-  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  // Fixed reverse KV scan keeps online softmax bit-identical across CTA shapes and locks concurrent CTAs onto shared L2 tiles.
-  auto kv_tile_of = [&](int j) { return p.tiles - 1 - j; };
-
-#pragma unroll
-  for (int j = 0; j < Stages - 1; ++j) {
-    if (j < p.tiles) issue(j, kv_tile_of(j));
-    cp_commit();
-  }
-
-  const int tail_rem = p.kv_rows - (p.tiles - 1) * tile;
-  if constexpr (PvMode == Fp4PvMode::fp4) {
-    float o[16][4];
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
-    int slot = 0, next = Stages - 1;
-    for (int j = 0; j < p.tiles; ++j) {
-      const int tile_idx = kv_tile_of(j);
-      cp_wait<Stages - 2>();
-      __syncthreads();
-      if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
-      cp_commit();
-      next = next + 1 == Stages ? 0 : next + 1;
-
-      const unsigned char* sc_ptr = smem + S::scales + slot * S::per_stage;
-      const auto* ks0 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
-      const auto* ks1 = ks0 + tile;
-      const auto* vsf = reinterpret_cast<const std::uint32_t*>(sc_ptr + T::ks_bytes);
-
-      float t[8][4];
-      scores_nvfp4(base + slot * S::stage, ks0, ks1, qa, sfa, lane, t);
-
-      const float k_s2 = __ldg(ks2_h + tile_idx);
-      float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
-      if (tile_idx == p.tiles - 1 && tail_rem < tile) {
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-          const int s0 = nt * 8 + 2 * t4;
-          const bool v0 = T::unmap_slot(s0) < tail_rem;
-          const bool v1 = T::unmap_slot(s0 + 1) < tail_rem;
-          t[nt][0] = v0 ? (t[nt][0] * q_eff[0]) : -3e38f;
-          t[nt][1] = v1 ? (t[nt][1] * q_eff[0]) : -3e38f;
-          t[nt][2] = v0 ? (t[nt][2] * q_eff[1]) : -3e38f;
-          t[nt][3] = v1 ? (t[nt][3] * q_eff[1]) : -3e38f;
+    std::uint32_t qa[2][4];
+    std::uint32_t sfa[2];
+    float qs[2];
+    bool any_query = false;
+    {
+      unsigned char* q_all = smem;
+      unsigned char* q_warp = q_all + warp * 16 * k_row_bytes;
+      auto* q_sf_all = reinterpret_cast<std::uint32_t*>(smem + block_rows * k_row_bytes);
+      auto* q_sf0 = q_sf_all + warp * 32;
+      auto* q_sf1 = q_sf0 + 16;
+      auto* q_s2 = reinterpret_cast<float*>(q_sf_all + block_rows * 2) + warp * 16;
+      if (p.ops.q) {
+#pragma unroll 1
+        for (int i = 0; i < 16; ++i) {
+          const int r = row0 + i;
+          std::uint32_t word = 0u;
+          std::uint32_t sf0 = 0u, sf1 = 0u;
+          float qs_i = -1.f;
+          if (r < p.rows) {
+            qs_i = p.ops.q_scale[std::size_t(h) * p.rows + r];
+            if (qs_i >= 0.f) {
+              any_query = true;
+              if ((lane & 1) == 0) {
+                word = *reinterpret_cast<const std::uint32_t*>(
+                    reinterpret_cast<const std::uint8_t*>(p.ops.q) + (std::size_t(h) * p.rows + r) * head_dim + 2 * lane);
+              }
+              if (lane == 0) {
+                const uint2 sf2 = *reinterpret_cast<const uint2*>(
+                    reinterpret_cast<const std::uint8_t*>(p.ops.q) + (std::size_t(h) * p.rows + r) * head_dim +
+                    k_row_bytes);
+                sf0 = sf2.x;
+                sf1 = sf2.y;
+              }
+            }
+          }
+          if ((lane & 1) == 0) {
+            *reinterpret_cast<std::uint32_t*>(q_warp + swizzle64(i, lane >> 3) + 4 * ((lane >> 1) & 3)) = word;
+          }
+          if (lane == 0) {
+            q_sf0[i] = sf0;
+            q_sf1[i] = sf1;
+            q_s2[i] = qs_i;
+          }
         }
-        q_eff[0] = 1.f;
-        q_eff[1] = 1.f;
-      }
-      softmax_and_pv_fp4(t, q_eff, live_q, p.pv_tau, base + slot * S::stage + T::k_bytes, vsf, lane, m, l, o);
-      slot = slot + 1 == Stages ? 0 : slot + 1;
-    }
-    cp_wait<0>();
-    tela::kernels::pdl_launch_dependents();
-    store_dense_output<true, true>(
-        o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-        [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + d); }, p.ops.v_mean);
-  } else {
-    std::uint32_t o16[16][2];
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
-    int slot = 0, next = Stages - 1;
-    for (int j = 0; j < p.tiles; ++j) {
-      const int tile_idx = kv_tile_of(j);
-      cp_wait<Stages - 2>();
-      __syncthreads();
-      if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
-      cp_commit();
-      next = next + 1 == Stages ? 0 : next + 1;
-
-      const unsigned char* sc_ptr = smem + S::scales + slot * S::per_stage;
-      const auto* ks0 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
-      const auto* ks1 = ks0 + tile;
-
-      float t[8][4];
-      scores_nvfp4(base + slot * S::stage, ks0, ks1, qa, sfa, lane, t);
-
-      const float k_s2 = __ldg(ks2_h + tile_idx);
-      float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
-      if (tile_idx == p.tiles - 1 && tail_rem < tile) {
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-          const int s0 = nt * 8 + 2 * t4;
-          const bool v0 = T::unmap_slot(s0) < tail_rem;
-          const bool v1 = T::unmap_slot(s0 + 1) < tail_rem;
-          t[nt][0] = v0 ? (t[nt][0] * q_eff[0]) : -3e38f;
-          t[nt][1] = v1 ? (t[nt][1] * q_eff[0]) : -3e38f;
-          t[nt][2] = v0 ? (t[nt][2] * q_eff[1]) : -3e38f;
-          t[nt][3] = v1 ? (t[nt][3] * q_eff[1]) : -3e38f;
+      } else {
+#pragma unroll 1
+        for (int i = 0; i < 16; ++i) {
+          const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
+          float x[4] = {0.f, 0.f, 0.f, 0.f};
+          const bool live = e >= 0 && e < p.src.queries;
+          if (live) {
+            any_query = true;
+            load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
+            rotate(x, lane);
+          }
+          const float amax = warp_absmax4(x);
+          const float s2 = amax > 0.f ? fmaxf(amax / k_s2_denom, 1e-12f) : 0.f;
+          std::uint32_t sf0 = 0u, sf1 = 0u;
+          const std::uint16_t q4 = live ? quantize_row_128(x, s2, sf0, sf1) : 0u;
+          const std::uint32_t hi = __shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1);
+          if ((lane & 1) == 0) {
+            *reinterpret_cast<std::uint32_t*>(q_warp + swizzle64(i, lane >> 3) + 4 * ((lane >> 1) & 3)) =
+                std::uint32_t(q4) | (hi << 16);
+          }
+          if (lane == 0) {
+            q_sf0[i] = live ? sf0 : 0u;
+            q_sf1[i] = live ? sf1 : 0u;
+            q_s2[i] = live ? (s2 * k_scale_log2) : -1.f;
+          }
         }
-        q_eff[0] = 1.f;
-        q_eff[1] = 1.f;
       }
-      softmax_and_pv_fp8_o16(t, q_eff, live_q, p.pv_tau, base + slot * S::stage + T::k_bytes, lane, m, l, o16);
-      slot = slot + 1 == Stages ? 0 : slot + 1;
+      __syncwarp();
+      const std::uint32_t q_off0 = swizzle64(lane & 15, lane >> 4);
+      ldsm4(qa[0], to_smem(q_warp) + q_off0);
+      ldsm4(qa[1], to_smem(q_warp) + (q_off0 ^ 32u));
+      const int sfa_l = sf_a_row(lane);
+      sfa[0] = q_sf0[sfa_l];
+      sfa[1] = q_sf1[sfa_l];
+      qs[0] = q_s2[gid];
+      qs[1] = q_s2[gid + 8];
     }
-    cp_wait<0>();
-    tela::kernels::pdl_launch_dependents();
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
-      l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+    const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
+    qs[0] = fmaxf(qs[0], 0.f);
+    qs[1] = fmaxf(qs[1], 0.f);
+    if (!__syncthreads_or(any_query)) {
+      const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+      if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
+      continue;
     }
+
+    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
+    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
+    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
+    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
+                                  : nullptr;
+    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
+
+    auto issue = [&](int slot, int tile_idx) {
+      constexpr int kc = T::k_bytes / 16, vc = T::v_bytes / 16;
+      const std::uint32_t st = base + slot * S::stage;
+      const char* ksrc = kg + std::size_t(tile_idx) * (tile * head_dim) + 16 * tid;
+      const char* vsrc = vg + std::size_t(tile_idx) * T::v_bytes + 16 * tid;
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      const int row = row0 + gid + 8 * r;
-      if (row >= p.rows) continue;
-      const int e = p.order ? p.order[std::size_t(h) * p.rows + row] : row;
-      if (e >= p.src.queries) continue;
-      const float inv = l[r] > 0.f ? (1.f / l[r]) : 0.f;
-      __nv_bfloat16* dst = p.out + (std::size_t(e) * p.out_heads + h) * head_dim;
+      for (int n = 0; n < (kc + threads - 1) / threads; ++n)
+        if (kc % threads == 0 || tid + n * threads < kc)
+          cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
 #pragma unroll
-      for (int nt = 0; nt < 16; ++nt) {
-        const int dim = 8 * nt + 2 * t4;
-        const float2 vs = *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + dim);
-        const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][r]));
-        *reinterpret_cast<__nv_bfloat162*>(dst + dim) = __floats2bfloat162_rn(ov.x * inv * vs.x, ov.y * inv * vs.y);
+      for (int n = 0; n < (vc + threads - 1) / threads; ++n)
+        if (vc % threads == 0 || tid + n * threads < vc)
+          cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
+      if (tid < 32) {
+        cp_async16(base + S::scales + slot * S::per_stage + 16 * tid,
+                   ksg + std::size_t(tile_idx) * T::ks_bytes + 16 * tid);
       }
+      if constexpr (T::has_v_sf) {
+        if (tid >= 32 && tid < 64) {
+          cp_async16(base + S::scales + slot * S::per_stage + T::ks_bytes + 16 * (tid - 32),
+                     vsg + std::size_t(tile_idx) * T::vs_bytes + 16 * (tid - 32));
+        }
+      }
+    };
+
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    // Fixed reverse KV scan keeps online softmax bit-identical across CTA shapes and locks concurrent CTAs onto shared L2 tiles.
+    auto kv_tile_of = [&](int j) { return p.tiles - 1 - j; };
+
+#pragma unroll
+    for (int j = 0; j < Stages - 1; ++j) {
+      if (j < p.tiles) issue(j, kv_tile_of(j));
+      cp_commit();
+    }
+
+    const int tail_rem = p.kv_rows - (p.tiles - 1) * tile;
+    if constexpr (PvMode == Fp4PvMode::fp4) {
+      float o[16][4];
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+      int slot = 0, next = Stages - 1;
+      for (int j = 0; j < p.tiles; ++j) {
+        const int tile_idx = kv_tile_of(j);
+        cp_wait<Stages - 2>();
+        __syncthreads();
+        if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
+        cp_commit();
+        next = next + 1 == Stages ? 0 : next + 1;
+
+        const unsigned char* sc_ptr = smem + S::scales + slot * S::per_stage;
+        const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
+        const auto* vsf4 = reinterpret_cast<const uint4*>(sc_ptr + T::ks_bytes);
+
+        float t[8][4];
+        scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
+
+        const float k_s2 = __ldg(ks2_h + tile_idx);
+        float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
+        if (j == 0 && tail_rem < tile) {
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const int s0 = nt * 8 + 2 * t4;
+            const bool v0 = T::unmap_slot(s0) < tail_rem;
+            const bool v1 = T::unmap_slot(s0 + 1) < tail_rem;
+            t[nt][0] = v0 ? (t[nt][0] * q_eff[0]) : -3e38f;
+            t[nt][1] = v1 ? (t[nt][1] * q_eff[0]) : -3e38f;
+            t[nt][2] = v0 ? (t[nt][2] * q_eff[1]) : -3e38f;
+            t[nt][3] = v1 ? (t[nt][3] * q_eff[1]) : -3e38f;
+          }
+          q_eff[0] = 1.f;
+          q_eff[1] = 1.f;
+        }
+        softmax_and_pv_fp4(t, q_eff, live_q, p.pv_tau, base + slot * S::stage + T::k_bytes, vsf4, lane, m, l, o);
+        slot = slot + 1 == Stages ? 0 : slot + 1;
+      }
+      cp_wait<0>();
+      const int h_ep = meta[1], row0_ep = meta[2] + warp * 16;
+      const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+      if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
+      store_dense_output<true, true>(
+          o, l, row0_ep, gid, t4, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+          [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); }, p.ops.v_mean);
+      if (next_tile < p.total_tiles) __syncthreads();
+    } else {
+      std::uint32_t o16[16][2];
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
+      int slot = 0, next = Stages - 1;
+      for (int j = 0; j < p.tiles; ++j) {
+        const int tile_idx = kv_tile_of(j);
+        cp_wait<Stages - 2>();
+        __syncthreads();
+        if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
+        cp_commit();
+        next = next + 1 == Stages ? 0 : next + 1;
+
+        const unsigned char* sc_ptr = smem + S::scales + slot * S::per_stage;
+        const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
+
+        float t[8][4];
+        scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
+
+        const float k_s2 = __ldg(ks2_h + tile_idx);
+        float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
+        if (j == 0 && tail_rem < tile) {
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const int s0 = nt * 8 + 2 * t4;
+            const bool v0 = T::unmap_slot(s0) < tail_rem;
+            const bool v1 = T::unmap_slot(s0 + 1) < tail_rem;
+            t[nt][0] = v0 ? (t[nt][0] * q_eff[0]) : -3e38f;
+            t[nt][1] = v1 ? (t[nt][1] * q_eff[0]) : -3e38f;
+            t[nt][2] = v0 ? (t[nt][2] * q_eff[1]) : -3e38f;
+            t[nt][3] = v1 ? (t[nt][3] * q_eff[1]) : -3e38f;
+          }
+          q_eff[0] = 1.f;
+          q_eff[1] = 1.f;
+        }
+        softmax_and_pv_fp8_o16(t, q_eff, live_q, p.pv_tau, base + slot * S::stage + T::k_bytes, lane, m, l, o16);
+        slot = slot + 1 == Stages ? 0 : slot + 1;
+      }
+      cp_wait<0>();
+      const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+      if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
+        l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int row = row0 + gid + 8 * r;
+        if (row >= p.rows) continue;
+        const int e = p.order ? p.order[std::size_t(h) * p.rows + row] : row;
+        if (e >= p.src.queries) continue;
+        const float inv = l[r] > 0.f ? (1.f / l[r]) : 0.f;
+        __nv_bfloat16* dst = p.out + (std::size_t(e) * p.out_heads + h) * head_dim;
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+          const int dim = 8 * nt + 2 * t4;
+          const float2 vs = *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + dim);
+          const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][r]));
+          *reinterpret_cast<__nv_bfloat162*>(dst + dim) = __floats2bfloat162_rn(ov.x * inv * vs.x, ov.y * inv * vs.y);
+        }
+      }
+      if (next_tile < p.total_tiles) __syncthreads();
     }
   }
 }
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
-void launch_fp4(const Fp4Params& p, cudaStream_t stream) {
+void launch_fp4(Fp4Params p, cudaStream_t stream) {
   constexpr int bytes = fp4_smem_bytes<PvMode, Warps, Stages>;
-  configure_smem<attend_dense_fp4_kernel<PvMode, Warps, Stages>>(bytes);
-  const dim3 grid((p.rows + Warps * 16 - 1) / (Warps * 16), p.heads);
-  attend_dense_fp4_kernel<PvMode, Warps, Stages><<<grid, Warps * 32, bytes, stream>>>(p);
-  CUDA_CHECK(cudaGetLastError());
+  configure_smem<attend_dense_fp4_kernel<PvMode, Warps, Stages>, true>(bytes);
+  p.q_blocks = div_up(p.rows, Warps * 16);
+  p.total_tiles = p.q_blocks * p.heads;
+  p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
+  if (p.total_tiles <= 0) return;
+  const int max_ctas = tela::kernels::device_sm_count() * fp4_min_ctas<PvMode, Warps, Stages>;
+  dim3 grid(std::uint32_t(p.total_tiles));
+  if (p.ops.k_sum != nullptr && p.total_tiles > max_ctas) {
+    p.tile_counter = reinterpret_cast<std::uint32_t*>(p.ops.k_sum);
+    CUDA_CHECK(cudaMemsetAsync(p.tile_counter, 0, sizeof(std::uint32_t), stream));
+    grid = dim3(std::uint32_t(max_ctas));
+  } else {
+    p.tile_counter = nullptr;
+  }
+  CUDA_CHECK(tela::kernels::pdl_launch(attend_dense_fp4_kernel<PvMode, Warps, Stages>, grid, dim3(Warps * 32), bytes,
+                                       stream, tela::kernels::device_supports_pdl(), p));
 }
 
 template <Fp4PvMode PvMode>
@@ -816,6 +883,7 @@ void dispatch_fp4(const Fp4Params& p, Shape shape, cudaStream_t stream) {
 
 Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode) {
   if (pv_mode == Fp4PvMode::fp4) {
+    if (device.smem_per_sm >= 3 * (fp4_smem_bytes<Fp4PvMode::fp4, 4, 3> + 1024)) return Shape{4, 3};
     return device.smem_per_sm >= fp4_smem_bytes<Fp4PvMode::fp4, 12, 3> + 1024 ? Shape{12, 3} : Shape{8, 3};
   }
   if (device.smem_per_sm >= 2 * (fp4_smem_bytes<Fp4PvMode::fp8, 8, 2> + 1024)) return Shape{8, 2};
@@ -828,21 +896,22 @@ void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int ro
   const int tiles = div_up(rows, tile);
   const int k_stride = tiles > k_sample_target ? std::max(1, tiles / k_sample_target) : 1;
   const dim3 grid(heads, tiles);
+  const bool pdl = tela::kernels::device_supports_pdl();
   float* v_sum_tiles = pv_mode == Fp4PvMode::fp4 ? static_cast<float*>(ops.v) : nullptr;
-  sum_kv_fp4_kernel<<<grid, k_prep_threads, 0, stream>>>(src, order, rows, tiles, k_stride, ops, v_sum_tiles);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(tela::kernels::pdl_launch(sum_kv_fp4_kernel, grid, dim3(k_prep_threads), 0, stream, pdl, src, order, rows,
+                                       tiles, k_stride, ops, v_sum_tiles));
   if (pv_mode == Fp4PvMode::fp4) {
-    reduce_kv_fp4_kernel<Fp4PvMode::fp4><<<heads, head_dim, 0, stream>>>(
-        rows, tiles, k_stride, src.input == Input::centred, ops, v_sum_tiles);
-    CUDA_CHECK(cudaGetLastError());
-    quantize_kv_fp4_kernel<Fp4PvMode::fp4><<<grid, k_prep_threads, 0, stream>>>(src, order, rows, tiles, ops);
+    CUDA_CHECK(tela::kernels::pdl_launch(reduce_kv_fp4_kernel<Fp4PvMode::fp4>, dim3(heads), dim3(head_dim), 0, stream,
+                                         pdl, rows, tiles, k_stride, src.input == Input::centred, ops, v_sum_tiles));
+    CUDA_CHECK(tela::kernels::pdl_launch(quantize_kv_fp4_kernel<Fp4PvMode::fp4>, grid, dim3(k_prep_threads), 0, stream,
+                                         pdl, src, order, rows, tiles, ops));
   } else {
-    reduce_kv_fp4_kernel<Fp4PvMode::fp8><<<heads, head_dim, 0, stream>>>(
-        rows, tiles, k_stride, src.input == Input::centred, ops, nullptr);
-    CUDA_CHECK(cudaGetLastError());
-    quantize_kv_fp4_kernel<Fp4PvMode::fp8><<<grid, k_prep_threads, 0, stream>>>(src, order, rows, tiles, ops);
+    CUDA_CHECK(tela::kernels::pdl_launch(reduce_kv_fp4_kernel<Fp4PvMode::fp8>, dim3(heads), dim3(head_dim), 0, stream,
+                                         pdl, rows, tiles, k_stride, src.input == Input::centred, ops,
+                                         static_cast<const float*>(nullptr)));
+    CUDA_CHECK(tela::kernels::pdl_launch(quantize_kv_fp4_kernel<Fp4PvMode::fp8>, grid, dim3(k_prep_threads), 0, stream,
+                                         pdl, src, order, rows, tiles, ops));
   }
-  CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void __launch_bounds__(k_prep_threads)
@@ -912,8 +981,10 @@ __global__ void __launch_bounds__(k_prep_threads)
     const std::uint16_t q4 = (key < len) ? quantize_row_128(x, k_s2, sf0, sf1) : 0u;
     store_row_64(dst_u8 + slot * k_row_bytes, q4, lane);
     if (lane == 0) {
-      ks_dst[slot] = (key < len) ? sf0 : 0u;
-      ks_dst[tile + slot] = (key < len) ? sf1 : 0u;
+      const int ni2 = slot >> 4, half8 = (slot >> 3) & 1, sfb_l = slot & 7;
+      const int ks_base = (ni2 * 8 + sfb_l) * 4;
+      ks_dst[ks_base + half8] = (key < len) ? sf0 : 0u;
+      ks_dst[ks_base + 2 + half8] = (key < len) ? sf1 : 0u;
     }
   }
 }
@@ -934,7 +1005,8 @@ void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, 
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
-  const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau};
+  const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau,
+                         nullptr, 0, 0, {}};
   if (pv_mode == Fp4PvMode::fp4) dispatch_fp4<Fp4PvMode::fp4>(params, shape, stream);
   else dispatch_fp4<Fp4PvMode::fp8>(params, shape, stream);
 }

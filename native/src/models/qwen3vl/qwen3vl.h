@@ -117,6 +117,7 @@ struct OpenOptions {
   std::filesystem::path plato_key;
   int target_hidden = 0;
   std::size_t peer_host_need_bytes = 0;
+  bool allow_vram_cache = false;
 };
 
 inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
@@ -146,6 +147,7 @@ struct Host {
   int nvfp4_hadamard = 0;
   bool nvfp4_scales_packed = true;
   bool nvfp4_has_pre_scale = false;
+  const char* unpinned_reason = nullptr;
   std::vector<__nv_bfloat16> final_norm;
 
   bool is_pinned() const { return (region && region->is_pinned()) || store.is_pinned(); }
@@ -321,6 +323,13 @@ struct TokenBatch {
   bool apply_final_norm = true;
 };
 
+struct TapBatch {
+  std::span<const std::int32_t> ids;
+  std::span<const float> positions = {};
+  std::span<const int> tap_layers;
+  bool apply_final_norm_on_last = false;
+};
+
 struct Encoder;
 struct Close {
   void operator()(Encoder* encoder) const;
@@ -335,7 +344,10 @@ const Config& config(const Encoder& encoder) noexcept;
 const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
+void set_vram_cache(Encoder& encoder, bool enable);
+void release_vram(Encoder& encoder) noexcept;
 void release_scratch(Encoder& encoder);
+std::size_t vram_bytes(const Encoder& encoder) noexcept;
 std::size_t host_allocated_bytes(const Encoder& encoder) noexcept;
 std::size_t host_spill_bytes(const Encoder& encoder) noexcept;
 os::HostTier host_tier(const Encoder& encoder) noexcept;
@@ -345,6 +357,7 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
                                 const Config& cfg = Config::qwen3vl_32b());
 
 std::vector<__nv_bfloat16> encode(Encoder& encoder, const TokenBatch& batch, cudaStream_t stream);
+std::vector<__nv_bfloat16> encode_taps(Encoder& encoder, const TapBatch& batch, cudaStream_t stream);
 
 Batch encode(Encoder& encoder, const Tokens& head_tokens, std::span<const Picture> sheets,
              std::span<const Tokens> clip_tokens, std::span<const Clip> clips, std::optional<Prefix> cached,
@@ -436,6 +449,7 @@ inline __nv_bfloat16 f32_to_bf16(float f) noexcept {
 
 struct EmbedMeta {
   Dtype dtype = Dtype::bf16;
+  bool convrot_256 = false;
   std::filesystem::path shard_path;
   std::size_t offset_bytes = 0;
   std::size_t vocab_rows = 0;
@@ -445,7 +459,7 @@ struct EmbedMeta {
 
 EmbedMeta read_embed_meta(const Safetensors& checkpoint);
 float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols);
-void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols);
+void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols, bool convrot_256 = false);
 bool is_comfy_nvfp4_checkpoint(const Safetensors& checkpoint);
 void swap_fp4_nibbles(const std::uint8_t* src, std::uint8_t* dst, std::size_t bytes);
 void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_t* dst_packed_k64n, int src_rows,

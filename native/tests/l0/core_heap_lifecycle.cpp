@@ -107,7 +107,7 @@ void test_graph_cache_blas_and_overlap() {
   check::require(cache.entries.empty() && cache.warmed_shapes.empty() && !cache.is_warmed(s1) && cache.clock == 0,
                  "DitGraphCache::clear must clear entries and warmed_shapes");
   cache.mark_warmed(s1);
-  static_cast<model::GraphCache<model::GraphKey, model::GraphPerfSnapshot, model::k_max_graph_entries,
+  static_cast<model::GraphCache<model::GraphKey, perf::FusionList, model::k_max_graph_entries,
                                 model::WarmShapeKey>&>(cache)
       .clear();
   check::require(cache.warmed_shapes.empty() && !cache.is_warmed(s1), "base GraphCache::clear must clear warmed_shapes");

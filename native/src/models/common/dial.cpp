@@ -66,9 +66,7 @@ Spec parse_spec(std::string_view raw, std::string_view key) {
   const std::string_view text = parse::trim(raw);
   const std::string low = parse::ascii_lower(text);
   if (low.empty() || low == "off" || low == "none" || low == "0" || low == "false") return {.clear = true};
-  const std::size_t slash = text.find_last_of("/\\");
-  std::size_t start = slash == std::string_view::npos ? 0 : slash + 1;
-  if (start == 0 && parse::has_drive_prefix(text)) start = 2;
+  const std::size_t start = parse::path_modifier_start(text, true);
   const std::size_t colon = text.find(':', start);
   const std::string_view path_sv = colon == std::string_view::npos ? text : text.substr(0, colon);
   if (path_sv.empty()) parse::fail(key, raw, "wanted <name|path>[:strength[:hold]]");
@@ -87,8 +85,11 @@ Spec parse_spec(std::string_view raw, std::string_view key) {
 
 std::filesystem::path resolve_path(const std::filesystem::path& spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
   namespace fs = std::filesystem;
-  if (spec.empty() || !parse::is_bare_filename(spec)) {
-    if (!spec.empty() && emit_log) log("model", "dial=" + parse::utf8_from_path(spec) + " [path]");
+  if (spec.empty()) return spec;
+  const std::string raw = parse::utf8_from_path(spec);
+  if (fetch::is_url(raw)) return fetch::resolve_url(raw, "dials", roots, "dial", emit_log);
+  if (!parse::is_bare_filename(spec)) {
+    if (emit_log) log("model", "dial=" + raw + " [path]");
     return spec;
   }
   std::string tried;

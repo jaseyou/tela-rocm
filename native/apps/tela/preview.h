@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/cuda_raii.h"
+#include "core/log.h"
 #include "core/ring.h"
 #include "tela/engine.h"
 
@@ -102,7 +104,12 @@ class PreviewHud {
 
  private:
   struct BlockTick { PreviewHud* hud; int step, steps, block, blocks; };
-  struct StepReady { PreviewHud* hud; int buf_idx, step, steps, num_frames, video_h, video_w; double step_ms, dit_ms, step_tflops; };
+  struct StepReady {
+    PreviewHud* hud;
+    int buf_idx, step, steps, num_frames, video_h, video_w;
+    double step_ms, dit_ms, step_tflops;
+    std::uint64_t seq;
+  };
 
   void on_event(const tela_progress_event& ev);
   void apply_common_locked(const tela_progress_event& ev);
@@ -118,6 +125,7 @@ class PreviewHud {
   void reset_grid_locked(int video_w, int video_h);
   void ensure_buffers(int video_h, int video_w, int num_frames = k_max_preview_frames);
   float* pinned_ptr(int idx) const {
+    if (idx < 0 || idx >= 2) return nullptr;
     const auto& buf = pinned_z0_[std::size_t(idx)];
     return buf ? reinterpret_cast<float*>(buf->data()) : nullptr;
   }
@@ -138,22 +146,34 @@ class PreviewHud {
   std::FILE* tty_ = nullptr;
   bool has_grid_ = false, has_stream_work_ = false;
   void* last_stream_ = nullptr;
+  int stream_device_ = -1;
 
   HudSnapshot snap_;
   const float scale_;
   PreviewGrid grid_;
   std::uint64_t grid_gen_ = 0;
-  std::chrono::steady_clock::time_point render_t0_{}, stage_t0_{}, last_anim_t_{};
+  std::chrono::steady_clock::time_point render_t0_{}, stage_t0_{}, last_anim_t_{}, last_step_t_{};
 
   std::array<std::unique_ptr<Pinned>, 2> pinned_z0_;
+  std::array<gpu::Event, 2> slot_dma_done_;
+  std::array<bool, 2> slot_dma_pending_{false, false};
+  std::array<bool, 2> slot_busy_{false, false};
+  std::array<std::uint64_t, 2> slot_seq_{0, 0};
+  std::uint64_t next_slot_seq_ = 0;
   std::size_t pinned_floats_ = 0;
-  int active_buf_ = 0, next_write_buf_ = 1, latent_h_ = 0, latent_w_ = 0, latent_frames_ = 0;
+  int active_buf_ = -1, next_write_buf_ = 0, latent_h_ = 0, latent_w_ = 0, latent_frames_ = 0;
   bool has_latent_ = false, latent_dirty_ = false, has_decoded_rgb_ = false, kitty_enabled_ = false;
 
   std::vector<std::uint8_t> preview_rgb_, decoded_preview_rgb_;
   std::string kitty_apc_;
   std::vector<std::vector<std::uint8_t>> preview_frames_;
   std::size_t anim_idx_ = 0;
+
+  static constexpr std::size_t k_max_buffered_logs = 256;
+  std::mutex log_mu_;
+  std::vector<std::string> buffered_logs_;
+  std::size_t dropped_logs_ = 0;
+  std::unique_ptr<ScopedLogSink> log_sink_;
 };
 
 }

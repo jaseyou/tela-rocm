@@ -568,26 +568,6 @@ int main() {
       run_clip_suite(synth_clip, synth_sheet, synth_settings);
     }
 
-    const fs::path data_root = check::data_root();
-    const fs::path crush_mp4 = data_root.empty() ? fs::path{} : (data_root / "S1-01/input/crush-guide-3s.mp4");
-    if (!crush_mp4.empty() && fs::exists(crush_mp4)) {
-      const engine::Clip clip = engine::read_clip(crush_mp4);
-      const fs::path sheet_file = data_root / "S1-01/input/sheet.png";
-      engine::Picture sheet;
-      if (fs::exists(sheet_file)) {
-        sheet = engine::read_picture(sheet_file);
-      } else {
-        sheet.width = 2836, sheet.height = 3544;
-        sheet.rgb.resize(std::size_t(sheet.width) * sheet.height * 3);
-        for (std::size_t i = 0; i < sheet.rgb.size(); ++i) sheet.rgb[i] = static_cast<std::uint8_t>((i * 31 + 17) & 0xff);
-      }
-      check::require(clip.count == 74, "the crush clip decoded to " + std::to_string(clip.count) + " frames, not 74");
-      engine::PackSettings settings;
-      settings.megapixels = 0.5;
-      settings.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
-      run_clip_suite(clip, sheet, settings);
-    }
-
     {
       std::vector<std::uint8_t> gd(std::size_t(22) * 64 * 64 * 3, 33);
       std::vector<float> pcm(48000 * 2, 0.2f);

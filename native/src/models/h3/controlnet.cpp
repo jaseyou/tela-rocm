@@ -258,6 +258,10 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   if (!model.controlnet) throw std::runtime_error("controlnet: the request carries a control latent but no --controlnet is loaded");
   if (!model.weights.has_audio)
     throw std::runtime_error("controlnet: Fun ControlNet-Union is a video model; the loaded checkpoint is image-only");
+  if (model.weights.adaln_unpruned)
+    throw std::runtime_error(
+        "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
+        "adaln_basis; use a pruned checkpoint or convert via `tela quantize`");
   if (request.control_latent.size() != request.video.size())
     throw std::runtime_error(std::format("controlnet: control latent has {} values, the video latent {}",
                                          request.control_latent.size(), request.video.size()));

@@ -93,6 +93,39 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
 }
 
 void check_canvas_options(const model::Options& opts) {
+  if (opts.pack.is_lock_video || !opts.dub.empty()) {
+    if (!opts.canvas.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --canvas", "dub");
+    if (!opts.guide_clips.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --extend", "dub");
+    if (opts.dub.empty())
+      throw engine::ValidationError("dub: --dub requires a video file", "dub");
+    if (engine::inpaint::is_image_path(opts.dub))
+      throw engine::ValidationError("dub: --dub requires a video file, not a still image", "dub");
+    if (is_latent_canvas_path(opts.dub))
+      throw engine::ValidationError("dub: --dub requires a video file, not a latent .safetensors", "dub");
+    if (!opts.dwd_adapter.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --dwd-adapter", "dub");
+    if (opts.latent_upscaler.active())
+      throw engine::ValidationError("dub: --dub cannot be combined with --latent-upscaler", "dub");
+    if (opts.upscaler.has_value())
+      throw engine::ValidationError("dub: --dub cannot be combined with --upscaler", "dub");
+    if (!opts.mask.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --mask", "dub");
+    if (opts.pack.is_facefix)
+      throw engine::ValidationError("dub: --dub cannot be combined with --facefix", "dub");
+    if (opts.pack.denoise < 1.f - 1e-6f)
+      throw engine::ValidationError("dub: --dub cannot be combined with --denoise < 1.0", "dub");
+    if (opts.pack.audio_mode == engine::AudioMode::none)
+      throw engine::ValidationError("dub: --dub cannot be combined with --audio none", "dub");
+    if (opts.has_explicit_audio_mode && opts.pack.audio_mode == engine::AudioMode::forced &&
+        !opts.pack.has_audio_window())
+      throw engine::ValidationError(
+          "dub: --dub cannot be combined with full --audio forced; use --audio generate or --audio <path>:START-END",
+          "dub");
+    engine::check_file(opts.dub, "dub");
+    return;
+  }
   if (opts.canvas.empty()) {
     if (!opts.mask.empty() || opts.pack.is_facefix)
       throw engine::ValidationError("inpaint: --mask and --facefix require --canvas <image|video>",
@@ -119,12 +152,12 @@ void check_canvas_options(const model::Options& opts) {
 
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm) {
-  if (opts.canvas.empty()) {
-    check_canvas_options(opts);
-    return;
-  }
-  if (is_latent_canvas_path(opts.canvas)) {
-    check_canvas_options(opts);
+  check_canvas_options(opts);
+  const std::filesystem::path& media_path = pack.is_lock_video ? opts.dub : opts.canvas;
+  if (media_path.empty()) return;
+  if (pack.is_lock_video && eff.frames == 1)
+    throw engine::ValidationError("dub: --dub requires a multi-frame video (--frames >= 5)", "dub");
+  if (!pack.is_lock_video && is_latent_canvas_path(media_path)) {
     CanvasState next = read_latent_canvas(opts, eff);
     log("inpaint", std::format("mode=canvas_latent shape={}x{}x{}x{} size={}x{} frames={} denoise={:.2f}",
                                model::latent_channels, next.encoded.t, next.encoded.h, next.encoded.w,
@@ -135,15 +168,17 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
     return;
   }
   const int max_frames = eff.frames > 0 ? engine::round_up_frames(eff.frames) : 0;
-  cm = engine::inpaint::load_canvas(opts.canvas, max_frames);
+  cm = engine::inpaint::load_canvas(media_path, max_frames);
   int full_frames = 1;
   if (eff.frames > 1) full_frames = engine::round_up_frames(eff.frames);
   else if (eff.frames == 0 && cm.count >= 5) full_frames = ((cm.count - 5) / 17) * 17 + 5;
   else if (eff.frames == 0 && cm.count != 1)
-    throw std::runtime_error("inpaint: canvas video needs at least 5 frames (or pass --frames 1)");
+    throw std::runtime_error(pack.is_lock_video
+                                 ? "dub: --dub video needs at least 5 frames"
+                                 : "inpaint: canvas video needs at least 5 frames (or pass --frames 1)");
   if (cm.count < full_frames)
-    throw std::runtime_error("inpaint: canvas has " + std::to_string(cm.count) + " frames, " +
-                             std::to_string(full_frames) + " needed");
+    throw std::runtime_error((pack.is_lock_video ? "dub: --dub video has " : "inpaint: canvas has ") +
+                             std::to_string(cm.count) + " frames, " + std::to_string(full_frames) + " needed");
 
   const double scale = opts.has_explicit_megapixels
                            ? std::sqrt(pack.megapixels * 1024.0 * 1024.0 / (double(cm.width) * cm.height))
@@ -175,8 +210,9 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
                                pack.denoise));
   } else {
     eff.width = full_w, eff.height = full_h, eff.frames = full_frames;
-    log("inpaint", std::format("mode=canvas size={}x{} frames={} mask={} denoise={:.2f}",
-                               full_w, full_h, full_frames, canvas.orig_mask.empty() ? "none" : "yes", pack.denoise));
+    log(pack.is_lock_video ? "dub" : "inpaint",
+        std::format("mode={} size={}x{} frames={} mask={} denoise={:.2f}", pack.is_lock_video ? "dub" : "canvas",
+                    full_w, full_h, full_frames, canvas.orig_mask.empty() ? "none" : "yes", pack.denoise));
   }
 }
 

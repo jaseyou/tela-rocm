@@ -292,6 +292,8 @@ const Family* probe_family_or_throw(const fs::path& path) {
 fs::path resolve_quantize_input(const Options& opts) {
   const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
   if (opts.checkpoint.empty()) return resolve_checkpoint(opts, nullptr);
+  if (fetch::is_url(parse::utf8_from_path(opts.checkpoint)))
+    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
   if (!parse::is_bare_filename(opts.checkpoint)) return opts.checkpoint;
   try {
     return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
@@ -326,6 +328,8 @@ const Family* probe_family_path(const fs::path& path) {
 
 fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
   if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
+  if (fetch::is_url(parse::utf8_from_path(spec)))
+    return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
   if (!parse::is_bare_filename(spec)) return spec;
   std::error_code ec;
   for (const char* folder : {"diffusion_models", "upscale_models"}) {
@@ -540,8 +544,6 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     e.pipeline->set_cancel_flag(nullptr);
     e.needs_reconfigure = false;
   }
-  perf::state().reset();
-  perf::state().gpu_limit = e.options.gpu_limit;
   gpu::DutyScope duty_scope(e.options.gpu_limit);
 
   e.cancelled.store(false, std::memory_order_release);
@@ -554,9 +556,15 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     }
   } cancel_reset{e};
 
-  RenderResult base = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
-  const RenderMeta base_meta = e.pipeline->meta();
-  const ModelSpec ms = e.pipeline->spec();
+  RenderResult base;
+  RenderMeta base_meta;
+  ModelSpec ms;
+  {
+    perf::RunScope perf_stage1;
+    base = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
+    base_meta = e.pipeline->meta();
+    ms = e.pipeline->spec();
+  }
   if (ms.is_upscaler) {
     if (base.audio.empty() && in.audio && in.audio_samples > 0 && in.audio_channels == 2 && in.audio_rate > 0) {
       base.audio.assign(in.audio, in.audio + std::size_t(in.audio_samples) * 2);
@@ -631,40 +639,42 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
 
     if (e.cancelled.load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
 
-    perf::state().reset();
-    perf::state().gpu_limit = e.options.gpu_limit;
-    if (xfer.spilled_frames.bytes > 0) {
-      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+    RenderResult hr;
+    {
+      perf::RunScope perf_stage2;
+      if (xfer.spilled_frames.bytes > 0) {
+        perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+      }
+
+      auto up = e.upscaler_family->create();
+      up->set_cancel_flag(&e.cancelled);
+      ScopeGuard up_guard([&] {
+        gpu::NothrowDeviceGuard dg(dev);
+        up->set_cancel_flag(nullptr);
+        up->release_vram(e.stream);
+        gpu::drain_teardown(e.stream);
+      });
+      up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
+
+      xfer.materialize_frames();
+      tela_inputs up_in{};
+      up_in.width = 0;
+      up_in.height = 0;
+      up_in.seed = in.seed;
+      if (xfer.frame_count <= 1) {
+        up_in.sheet = xfer.frames.data();
+        up_in.sheet_width = xfer.width;
+        up_in.sheet_height = xfer.height;
+      } else {
+        up_in.guide = xfer.frames.data();
+        up_in.guide_frames = xfer.frame_count;
+        up_in.guide_width = xfer.width;
+        up_in.guide_height = xfer.height;
+        up_in.guide_fps = xfer.fps;
+      }
+
+      hr = up->render(up_in, e.stream, e.progress_fn, e.progress_ctx);
     }
-
-    auto up = e.upscaler_family->create();
-    up->set_cancel_flag(&e.cancelled);
-    ScopeGuard up_guard([&] {
-      gpu::NothrowDeviceGuard dg(dev);
-      up->set_cancel_flag(nullptr);
-      up->release_vram(e.stream);
-      gpu::drain_teardown(e.stream);
-    });
-    up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
-
-    xfer.materialize_frames();
-    tela_inputs up_in{};
-    up_in.width = 0;
-    up_in.height = 0;
-    up_in.seed = in.seed;
-    if (xfer.frame_count <= 1) {
-      up_in.sheet = xfer.frames.data();
-      up_in.sheet_width = xfer.width;
-      up_in.sheet_height = xfer.height;
-    } else {
-      up_in.guide = xfer.frames.data();
-      up_in.guide_frames = xfer.frame_count;
-      up_in.guide_width = xfer.width;
-      up_in.guide_height = xfer.height;
-      up_in.guide_fps = xfer.fps;
-    }
-
-    RenderResult hr = up->render(up_in, e.stream, e.progress_fn, e.progress_ctx);
     hr.audio = std::move(xfer.audio);
     hr.audio_rate = xfer.audio_rate;
     if (hr.fps <= 0.f) hr.fps = xfer.fps;

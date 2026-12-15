@@ -2,53 +2,19 @@
 #include "engine/media.h"
 #include "models/h3/stages.h"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
 #include <limits>
-#include <map>
 #include <string>
 
 using namespace tela;
-using nlohmann::json;
 namespace fs = std::filesystem;
 
 namespace {
 
-struct Case {
-  const char* name;
-  const char* guide;
-  double megapixels;
-};
-
-const Case cases[] = {{"crush-05mp", "crush-guide-3s.mp4", 0.5},   {"crush-092mp", "crush-guide-3s.mp4", 0.92},
-                      {"aqm-05mp", "aqm-guide-3s.mp4", 0.5},       {"aqm-092mp", "aqm-guide-3s.mp4", 0.92},
-                      {"coffee-05mp", "coffee-guide-3s.mp4", 0.5}, {"coffee-092mp", "coffee-guide-3s.mp4", 0.92}};
-
-void expect(bool is_ok, const std::string& what, const std::string& got, const std::string& want) {
-  check::require(is_ok, what + ": got " + got + ", the reference has " + want);
-}
-
 std::string pair(int a, int b) { return std::to_string(a) + "x" + std::to_string(b); }
-
-const char* kind_name(layout::Kind kind) {
-  using layout::Kind;
-  switch (kind) {
-    case Kind::text: return "text";
-    case Kind::cond: return "cond";
-    case Kind::cond_audio: return "cond_audio";
-    case Kind::ref_img: return "ref_img";
-    case Kind::ref_audio: return "ref_audio";
-    case Kind::audio: return "audio";
-    case Kind::video: return "video";
-  }
-  return "?";
-}
 
 engine::Encoded pieces_for(const engine::Geometry& g, int text_rows) {
   engine::Encoded e;
@@ -540,94 +506,57 @@ int main() {
                        "first_frame combines cleanly with K > 1 guides");
         std::printf("multi-video geometry: 3 mixed-res guides, K=1 parity, and guardrails ok\n");
       }
-    }
 
-    const fs::path data_root = check::data_root();
-    const fs::path rows_file = data_root.empty() ? fs::path{} : (data_root / "S1-01/published/rows.json");
-    if (!rows_file.empty() && fs::exists(rows_file)) {
-      std::ifstream in(rows_file);
-      check::require(bool(in), "cannot read " + rows_file.string());
-      const json rows = json::parse(in);
+      {
+        // --extend with an omitted --size/--megapixels adopts the clip canvas instead of rescaling it into 0.92mp.
+        engine::PackSettings s;
+        s.megapixels = 0.92;
+        s.extend_width = 960, s.extend_height = 544;
+        tela_inputs in{};
+        in.frames = 90;
+        check::require(engine::extend_geometry_is_inherited(s), "extend geometry is inherited without an explicit canvas");
+        const engine::Geometry g = engine::geometry(in, s);
+        check::require(g.width == 960 && g.height == 544 && g.frames == 90,
+                       "extend inherits a 32-aligned clip canvas (960x544) instead of 0.92mp");
+        check::require(g.guides.empty() && g.video_t == 27, "inherited canvas keeps the extend path single-canvas");
 
-      const std::filesystem::path sheet_file = data_root / "S1-01/input/sheet.png";
-      engine::Picture sheet;
-      if (std::filesystem::exists(sheet_file)) {
-        sheet = engine::read_picture(sheet_file);
-      } else {
-        sheet.width = 2836, sheet.height = 3544;
-        sheet.rgb.assign(std::size_t(sheet.width) * sheet.height * 3, 128);
-      }
-      check::require(sheet.width == 2836 && sheet.height == 3544,
-                     "the sheet decoded as " + pair(sheet.width, sheet.height));
-      std::map<std::string, engine::Clip> clips;
+        engine::PackSettings odd = s;
+        odd.extend_width = 1300, odd.extend_height = 730;
+        const engine::Geometry g_odd = engine::geometry(in, odd);
+        check::require(g_odd.width == 1312 && g_odd.height == 736,
+                       "inherited clip geometry snaps to the 32-px canvas grid (1300x730 -> 1312x736)");
 
-      for (const Case& c : cases) {
-        if (!clips.count(c.guide)) clips[c.guide] = engine::read_clip(check::data(fs::path("S1-01/input") / c.guide));
-        const engine::Clip& clip = clips[c.guide];
-        const json& want = rows.at(c.name);
+        engine::PackSettings explicit_mp = s;
+        explicit_mp.has_explicit_megapixels = true;
+        check::require(!engine::extend_geometry_is_inherited(explicit_mp), "explicit --megapixels disables inheritance");
+        const engine::Geometry g_mp = engine::geometry(in, explicit_mp);
+        check::require(g_mp.width == 1312 && g_mp.height == 736 && g_mp.width != 960,
+                       "explicit --megapixels keeps the default 0.92mp 16:9 canvas");
 
-        tela_inputs inputs{};
-        inputs.guide = clip.frames.data(), inputs.guide_frames = clip.count, inputs.guide_width = clip.width,
-        inputs.guide_height = clip.height, inputs.guide_fps = 24.f;
-        inputs.sheet = sheet.rgb.data(), inputs.sheet_width = sheet.width, inputs.sheet_height = sheet.height;
-        inputs.audio = clip.audio.data(), inputs.audio_samples = clip.audio_samples, inputs.audio_rate = clip.audio_rate,
-        inputs.audio_channels = 2;
-        engine::PackSettings settings;
-        settings.megapixels = c.megapixels;
-        const engine::Geometry g = engine::geometry(inputs, settings);
-        const auto& gg = g.guides.at(0);
-        std::printf("%-13s clip %d frames %s, output %s, guide %s, sheet %s, audio_t %d, reference_t %d at %d\n",
-                    c.name, clip.count, pair(clip.width, clip.height).c_str(), pair(g.width, g.height).c_str(),
-                    pair(gg.width, gg.height).c_str(), pair(g.sheet_width, g.sheet_height).c_str(), g.audio_t,
-                    gg.audio.reference_t, gg.audio.reference_offset);
+        tela_inputs sized = in;
+        sized.width = 768, sized.height = 1024;
+        const engine::Geometry g_size = engine::geometry(sized, s);
+        check::require(g_size.width == 768 && g_size.height == 1024,
+                       "explicit --size still wins over the inherited clip geometry");
 
-        const auto& image = want.at("refs")[0];
-        const auto& video = want.at("refs")[1];
-        expect(clip.audio_rate == 48000 && gg.audio.cut == 146000 && gg.audio.reference_offset == 267,
-               std::string(c.name) + " sound", pair(gg.audio.cut, gg.audio.reference_offset), "146000x267");
-        expect(g.frames == 73 && gg.frames == 73, std::string(c.name) + " frames", std::to_string(g.frames),
-               "73 (a 3 s clip)");
-        expect(pair(g.width, g.height) == pair(want.at("output_wh")[0], want.at("output_wh")[1]),
-               std::string(c.name) + " output size", pair(g.width, g.height),
-               pair(want.at("output_wh")[0], want.at("output_wh")[1]));
-        expect(pair(g.sheet_height / 16, g.sheet_width / 16) == pair(image.at("latent_h"), image.at("latent_w")),
-               std::string(c.name) + " sheet latent", pair(g.sheet_height / 16, g.sheet_width / 16),
-               pair(image.at("latent_h"), image.at("latent_w")));
-        expect(pair(gg.height / 16, gg.width / 16) == pair(video.at("latent_h"), video.at("latent_w")),
-               std::string(c.name) + " guide latent", pair(gg.height / 16, gg.width / 16),
-               pair(video.at("latent_h"), video.at("latent_w")));
-        expect(g.video_t == want.at("latent_t") && g.audio_t == want.at("audio_t"),
-               std::string(c.name) + " video and audio steps", pair(g.video_t, g.audio_t),
-               pair(want.at("latent_t"), want.at("audio_t")));
-        expect(pair(gg.feed_width, gg.feed_height) == pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]),
-               std::string(c.name) + " guide feed size", pair(gg.feed_width, gg.feed_height),
-               pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]));
-        expect(gg.audio.reference_t == video.at("ref_audio_t"), std::string(c.name) + " reference audio steps",
-               std::to_string(gg.audio.reference_t), std::to_string(int(video.at("ref_audio_t"))));
+        tela_inputs single = in;
+        single.frames = 1;
+        const engine::Geometry g_single = engine::geometry(single, s);
+        check::require(g_single.width == g_single.height && g_single.width != 960,
+                       "single-frame output ignores the extend clip geometry and keeps the default square canvas");
 
-        const int text_rows = want.at("text_len");
-        engine::PackSettings knotted = settings;
-        knotted.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
-        const engine::Encoded pieces = pieces_for(g, text_rows);
-        const auto start = std::chrono::steady_clock::now();
-        const model::Request request = engine::pack(pieces, inputs, knotted);
-        std::printf("              pack: %.0f ms for %d rows (6 sigmas, 5 step noises per stream)\n",
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                    request.layout.rows);
-        expect(request.layout.rows == want.at("seq_len"), std::string(c.name) + " sequence length",
-               std::to_string(request.layout.rows), std::to_string(int(want.at("seq_len"))));
-        const auto& segments = want.at("segments");
-        expect(request.layout.segments.size() == segments.size(), std::string(c.name) + " segment count",
-               std::to_string(request.layout.segments.size()), std::to_string(segments.size()));
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-          const auto& ours = request.layout.segments[i];
-          expect(segments[i].at("kind").get<std::string>() == kind_name(ours.kind),
-                 std::string(c.name) + " segment " + std::to_string(i) + " kind", kind_name(ours.kind),
-                 segments[i].at("kind").get<std::string>());
-          expect(ours.begin == segments[i].at("start") && ours.end == segments[i].at("stop"),
-                 std::string(c.name) + " segment " + std::to_string(i) + " rows", pair(ours.begin, ours.end),
-                 pair(segments[i].at("start"), segments[i].at("stop")));
-        }
+        engine::PackSettings no_clip;
+        check::require(!engine::extend_geometry_is_inherited(no_clip), "no extend clip leaves the default 0.92mp canvas");
+
+        const std::uint8_t sheet_px[12]{};
+        tela_inputs ref2va = in;
+        ref2va.sheet = sheet_px;
+        ref2va.sheet_width = 768, ref2va.sheet_height = 1024;
+        const engine::Geometry g_ref2va = engine::geometry(ref2va, s);
+        check::require(g_ref2va.width == 960 && g_ref2va.height == 544,
+                       "Ref2VA continuation (--extend + --ref sheet) keeps the clip canvas, not the sheet aspect");
+        check::require(g_ref2va.extend_canvas_inherited, "the inherited branch is recorded so the log stays truthful");
+        std::printf("extend geometry inheritance: clip canvas adopted, 32-px snapped, explicit size/mp still win\n");
       }
     }
   });

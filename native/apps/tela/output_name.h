@@ -188,6 +188,7 @@ inline bool is_image_ext(std::string_view ext) {
 inline bool is_media_ext(std::string_view ext) {
   const std::string l = parse::ascii_lower(ext);
   return is_image_ext(l) || l == ".mp4" || l == ".mov" || l == ".mkv" || l == ".webm" || l == ".avi" ||
+         l == ".wav" || l == ".flac" || l == ".mp3" || l == ".aac" || l == ".m4a" || l == ".ogg" ||
          l == ".safetensors";
 }
 inline std::pair<std::string_view, std::string_view> split_media_ext(std::string_view comp) {

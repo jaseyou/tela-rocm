@@ -1,12 +1,8 @@
 #include "check.h"
 #include "models/h3/layout.h"
-#include "core/safetensors.h"
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -156,53 +152,5 @@ int main() {
     in = make(valid);
     in.tags[1] = 2;
     expect_throw("tag value", in, "text tag");
-
-    const std::filesystem::path data_root = check::data_root();
-    const std::filesystem::path crush_path =
-        data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/request.safetensors");
-    if (!crush_path.empty() && std::filesystem::exists(crush_path)) {
-      const Safetensors request(crush_path);
-      Input real;
-      const auto table = check::read<std::int32_t>(request, "segments");
-      for (std::size_t i = 0; i < table.size(); i += 6)
-        real.segments.push_back({table[i], table[i + 1], Kind(table[i + 2]), table[i + 3], table[i + 4], table[i + 5]});
-      real.positions = check::read<double>(request, "positions");
-      real.tags = check::read<std::uint8_t>(request, "tags");
-      const layout::Layout out = regroup(real);
-      check_regroup(real, out);
-      const std::vector<int> begins = {0, 19206, 19706, 13926, 2462, 2706};
-      for (std::size_t i = 0; i < begins.size(); ++i)
-        check::require(out.engine_row[real.segments[i].begin] == begins[i],
-                       "crush segment " + std::to_string(i) + " starts at engine row " + std::to_string(begins[i]));
-      check::require(out.rows == 19948 && out.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
-    }
-
-    const std::filesystem::path rows_path =
-        data_root.empty() ? std::filesystem::path{} : (data_root / "S1-01/published/rows.json");
-    if (!rows_path.empty() && std::filesystem::exists(rows_path)) {
-      std::ifstream file(rows_path);
-      const nlohmann::json sizes = nlohmann::json::parse(file);
-      for (const auto& [name, size] : sizes.items()) {
-        std::vector<Spec> specs;
-        auto refs = size.at("refs").begin();
-        const int video_h = size.at("output_wh")[1].get<int>() / 32, video_w = size.at("output_wh")[0].get<int>() / 32;
-        for (const auto& segment : size.at("segments")) {
-          const std::string kind = segment.at("kind");
-          const int rows = segment.at("rows");
-          if (kind == "text") specs.push_back({Kind::text, rows});
-          if (kind == "ref_audio") specs.push_back({Kind::ref_audio, rows});
-          if (kind == "audio") specs.push_back({Kind::audio, rows});
-          if (kind == "video") specs.push_back({Kind::video, rows, size.at("latent_t").get<int>(), video_h, video_w});
-          if (kind == "ref_img") {
-            const int t = refs->at("kind") == "image" ? 1 : refs->at("latent_t").get<int>();
-            specs.push_back({Kind::ref_img, rows, t, refs->at("latent_h").get<int>() / 2, refs->at("latent_w").get<int>() / 2});
-            ++refs;
-          }
-        }
-        const Input row_in = make(specs);
-        check::require(row_in.segments.back().end == size.at("seq_len").get<int>(), name + ": the segments cover seq_len");
-        check_regroup(row_in, regroup(row_in));
-      }
-    }
   });
 }

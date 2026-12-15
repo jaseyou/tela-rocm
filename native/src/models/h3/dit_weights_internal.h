@@ -7,6 +7,7 @@
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -27,7 +28,7 @@
 
 namespace tela::model::detail {
 
-inline constexpr std::string_view root = "model.diffusion_model.";
+inline constexpr std::string_view root = k_h3_default_root;
 
 struct Load {
   const std::filesystem::path& path;
@@ -37,6 +38,7 @@ struct Load {
   cudaStream_t stream;
   ::tela::PinnedUploader* uploader = nullptr;
   std::shared_ptr<const Safetensors> checkpoint_owner{};
+  std::shared_ptr<const UnprunedAdaln> unpruned_adaln{};
   std::string_view root = detail::root;
   const std::filesystem::path* overlay_path = nullptr;
   const Safetensors* overlay = nullptr;
@@ -89,7 +91,12 @@ void swap_row_halves(T* data, int rows, std::size_t row_elems) {
   std::rotate(data, data + half, data + 2 * half);
 }
 
-std::string_view detect_root(const Safetensors& file);
+inline std::string_view detect_root(const Safetensors& file) noexcept { return detect_h3_root(file); }
+inline void validate_unpruned_adaln(const Load& l, std::string_view rel, int rows) {
+  validate_unpruned_adaln_layer(l.file, l.path, std::string(l.root) + std::string(rel), rows);
+}
+void load_adaln_linear(const Load& l, std::string_view rel_prefix, int rows, const __nv_bfloat16*& dst_w,
+                       const float*& dst_b);
 std::string_view detect_overlay_root(const Safetensors& file);
 std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std::string_view overlay_root,
                                                  std::string_view rel_name);
@@ -285,8 +292,8 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
 
 inline bool has_non_block_tensors(const Safetensors& file) {
   const std::string r(detect_root(file));
-  return file.has(r + "adaln_t_table") && file.has(r + "token_refiner.final_norm.weight") &&
-         file.has(r + "condition_proj.weight");
+  const bool has_time = file.has(r + "adaln_t_table") || file.has(r + "time_embedder.proj_in.weight");
+  return has_time && file.has(r + "token_refiner.final_norm.weight") && file.has(r + "condition_proj.weight");
 }
 
 struct ExportBiasSpec {
@@ -295,10 +302,16 @@ struct ExportBiasSpec {
   Dtype out_dtype = Dtype::f32;
 };
 
+struct ExportProjectedAdaln {
+  std::string rel_prefix;
+  int rows = 0;
+};
+
 struct ExportPrefix {
   std::vector<ResolvedTensor> verbatim;
   std::vector<ExportBiasSpec> folded_biases;
   std::vector<lora::Linear> bf16_linears;
+  std::vector<ExportProjectedAdaln> projected_adalns;
   std::vector<TensorSpec> specs;
   std::size_t max_value_bytes = 0;
   std::size_t max_stage_bytes = 0;

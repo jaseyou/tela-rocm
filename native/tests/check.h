@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -7,12 +8,20 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -135,6 +144,43 @@ inline void write_text(const std::filesystem::path& path, std::string_view conte
   require(content.empty() || std::fwrite(content.data(), 1, content.size(), fp) == content.size(),
           "fwrite failed: " + path.string());
   require(std::fclose(fp) == 0, "fclose failed: " + path.string());
+}
+
+template <class Fn>
+inline std::string capture_stderr(const std::filesystem::path& log_file, Fn&& fn) {
+  if (!log_file.parent_path().empty()) std::filesystem::create_directories(log_file.parent_path());
+#ifdef _WIN32
+  auto fd_dup = _dup;
+  auto fd_dup2 = _dup2;
+  auto fd_close = _close;
+  auto fd_fileno = _fileno;
+#else
+  auto fd_dup = ::dup;
+  auto fd_dup2 = ::dup2;
+  auto fd_close = ::close;
+  auto fd_fileno = ::fileno;
+#endif
+  const tela::ScopeGuard remove_file{[&] {
+    std::error_code ec;
+    std::filesystem::remove(log_file, ec);
+  }};
+  {
+    std::fflush(stderr);
+    const int saved = fd_dup(2);
+    require(saved >= 0, "stderr dup(2) failed");
+    const tela::ScopeGuard close_saved{[&] { fd_close(saved); }};
+    std::FILE* out = tela::os::open_file_write(log_file);
+    require(out != nullptr, "stderr capture open: " + log_file.string());
+    const tela::ScopeGuard close_out{[&] { std::fclose(out); }};
+    require(fd_dup2(fd_fileno(out), 2) >= 0, "stderr dup2 failed");
+    const tela::ScopeGuard restore_fd{[&] {
+      std::fflush(stderr);
+      fd_dup2(saved, 2);
+    }};
+    fn();
+  }
+  std::ifstream in(log_file, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), {});
 }
 
 inline std::filesystem::path scratch(const std::string& name) {

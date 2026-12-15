@@ -250,40 +250,42 @@ void test_perf_and_log_stress() {
   run_parallel(k_threads, [&](int t) {
     for (int i = 0; i < k_iters; ++i) {
       auto& st = perf::state();
-      st.qkv_chunk.hit((i & 1) == 0, "rows<=32k", false);
-      st.quant_norm.hit(true);
-      st.attn_gate.hit((t & 1) == 0, "gate_off", (i & 3) == 0);
-      st.swiglu_quant.hit(false, "fallback", true);
-      st.mlp_gate.hit(true);
-      st.cuda_graph.record_capture();
-      st.cuda_graph.record_replay();
-      if ((i & 7) == 0) st.cuda_graph.record_off("partial_reason", false);
+      st.record_fusion("qkv_chunk", (i & 1) == 0, perf::OffReason{"rows<=32k", false});
+      st.record_fusion("quant_norm", true);
+      st.record_fusion("attn_gate", (t & 1) == 0, perf::OffReason{"gate_off", (i & 3) == 0});
+      st.record_fusion("swiglu_quant", false, perf::k_off_fallback);
+      st.record_fusion("mlp_gate", true);
+      st.record_graph_capture(128);
+      st.record_graph_replay(128);
+      if ((i & 7) == 0) st.record_graph_off(perf::OffReason{"partial_reason", false});
+      st.pdl.record_launch();
+      if ((i & 7) == 0) st.finalize_pdl(89);
       st.record_heap_park("vram_cap");
-      st.text_evictions.fetch_add(1, std::memory_order_relaxed);
-      st.overlap_encode.store((t & 1) == 0, std::memory_order_release);
-      st.gpu_limit.store(50 + (t % 50), std::memory_order_release);
-      st.set_ref_cache({.active = true, .steps = "1..4", .ref_pct = 25 + (t % 50)});
+      st.record_text_eviction();
+      st.set_field("overlap_encode", (t & 1) == 0 ? "ON" : "OFF");
+      st.set_field("ref_cache", "ON(steps=1..4,ref=" + std::to_string(25 + (t % 50)) + "%)");
       const std::string dyn_tag = "tag_" + std::to_string(t % 4);
       st.note(dyn_tag.c_str(), "tsan_stress");
       (void)st.cuda_graph_summary();
-      (void)st.ref_cache_summary();
+      (void)st.pdl_summary();
     }
   });
 
-  const auto& st = perf::state();
-  require(st.heap_parks.load() == k_threads * k_iters, "perf heap_parks exact total");
-  require(st.text_evictions.load() == k_threads * k_iters, "perf text_evictions exact total");
-  require(st.cuda_graph.captures.load() == k_threads * k_iters, "perf cuda_graph captures exact total");
-  require(st.cuda_graph.replays.load() == k_threads * k_iters, "perf cuda_graph replays exact total");
-  require(st.heap_park_reason.load() != nullptr && std::string_view(st.heap_park_reason.load()) == "vram_cap",
+  const perf::Snapshot snap = perf::state().snapshot();
+  require(snap.heap_parks == k_threads * k_iters, "perf heap_parks exact total");
+  require(snap.text_evictions == k_threads * k_iters, "perf text_evictions exact total");
+  require(snap.graph.captures == k_threads * k_iters, "perf cuda_graph captures exact total");
+  require(snap.graph.replays == k_threads * k_iters, "perf cuda_graph replays exact total");
+  require(snap.graph.nodes == 128, "perf cuda_graph nodes preserved");
+  require(snap.pdl_launches == std::size_t(k_threads * k_iters), "perf pdl launches exact total");
+  require(snap.heap_park_reason != nullptr && std::string_view(snap.heap_park_reason) == "vram_cap",
           "perf heap_park_reason preserved");
   {
-    std::lock_guard<std::mutex> lk(st.notes_mu);
     std::size_t sum = 0;
     for (int g = 0; g < 4; ++g) {
-      const auto it = st.notes.find("tag_" + std::to_string(g));
-      require(it != st.notes.end() && it->second.first == std::size_t(4 * k_iters), "perf notes bucket count");
-      sum += it->second.first;
+      const std::size_t c = snap.note_count("tag_" + std::to_string(g));
+      require(c == std::size_t(4 * k_iters), "perf notes bucket count");
+      sum += c;
     }
     require(sum == std::size_t(k_threads * k_iters), "perf notes total count");
   }
@@ -294,17 +296,71 @@ void test_perf_and_log_stress() {
         perf::state().reset();
       } else if (t == 1 && (i & 3) == 0) {
         (void)perf::state().cuda_graph_summary();
-        (void)perf::state().ref_cache_summary();
+        (void)perf::state().pdl_summary();
+        (void)perf::state().format_summary({.total_blocks = 50, .cc = 89});
+        (void)perf::state().format_warnings();
       } else {
-        perf::state().qkv_chunk.hit((i & 1) == 0, "mixed", true);
-        perf::state().record_heap_park("mixed_park");
-        perf::state().set_ref_cache({.active = (i & 1) == 0, .steps = "0..2", .ref_pct = 40});
-        perf::state().note("mixed_note", "reason");
+        auto& st = perf::state();
+        st.record_fusion("qkv_chunk", (i & 1) == 0, perf::OffReason{"mixed", true});
+        if ((i & 1) == 0) {
+          st.record_graph_capture(64);
+          st.record_graph_replay(64);
+          st.pdl.record_launch();
+        } else {
+          st.record_graph_off((t & 1) == 0 ? perf::k_off_user : perf::k_off_capture_failed);
+          st.finalize_pdl((t & 1) == 0 ? 89 : 120);
+        }
+        st.record_heap_park("mixed_park");
+        st.set_field("ref_cache", (i & 1) == 0 ? "ON(steps=0..2,ref=40%)" : "OFF");
+        st.note("mixed_note", "reason");
         if ((i & 7) == 0) log("tsan_log", "t=" + std::to_string(t) + " i=" + std::to_string(i));
       }
     }
   });
   perf::state().reset();
+}
+
+void test_scoped_log_sink_stress() {
+  const TempDir tmp("tela_log_sink_tsan");
+  std::atomic<std::uint64_t> total_hits{0};
+  (void)check::capture_stderr(tmp.dir / "stderr.log", [&] {
+    run_parallel(16, [&](int t) {
+      if (t < 8) {
+        for (int i = 0; i < 64; ++i) {
+          int canary_a = 0x1000 + t * 100 + i;
+          int canary_b = 0x2000 + t * 100 + i;
+          auto sa = std::make_unique<ScopedLogSink>([&, expected = canary_a](LogLevel, std::string_view, std::string_view) {
+            require(canary_a == expected, "ScopedLogSink drained before stack frame invalidated");
+            if ((total_hits.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u) log("reenter", "nested");
+          });
+          auto sb = std::make_unique<ScopedLogSink>([&, expected = canary_b](LogLevel, std::string_view, std::string_view) {
+            require(canary_b == expected, "ScopedLogSink non-LIFO canary intact");
+            total_hits.fetch_add(1, std::memory_order_relaxed);
+          });
+          notice("churn notice");
+          if ((i & 1) == 0) {
+            sa.reset();
+            canary_a = -1;
+            warn("churn", "after non-lifo pop");
+            sb.reset();
+            canary_b = -1;
+          } else {
+            sb.reset();
+            canary_b = -1;
+            sa.reset();
+            canary_a = -1;
+          }
+        }
+      } else {
+        for (int i = 0; i < 256; ++i) {
+          if ((i % 3) == 0) log("writer", "msg");
+          else if ((i % 3) == 1) notice("[tela:perf] iter");
+          else warn("writer", "careful");
+        }
+      }
+    });
+  });
+  require(total_hits.load(std::memory_order_relaxed) > 0, "ScopedLogSink stress exercised active callbacks");
 }
 
 void test_c_api_tls_and_registry_stress() {
@@ -607,7 +663,6 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
     st.free_calls.fetch_add(1, std::memory_order_relaxed);
     return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
   };
-  backend.warn_sink = [](std::string_view) {};
   backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
@@ -1074,6 +1129,7 @@ void test_ring_feeder_stress() {
 int main() {
   return check::run("concurrency", [] {
     test_perf_and_log_stress();
+    test_scoped_log_sink_stress();
     test_c_api_tls_and_registry_stress();
     test_pin_budget_and_ring_window_stress();
     test_async_prefaulter_and_mapped_file_stress();

@@ -1,0 +1,464 @@
+#include "models/ideogram4/options.h"
+
+#include "core/os.h"
+#include "core/parse.h"
+#include "models/common/quantize.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <numbers>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace tela::models::ideogram4 {
+namespace {
+
+namespace fs = std::filesystem;
+using parse::ascii_lower;
+using parse::fail;
+using parse::split_pair;
+using parse::toggle;
+
+std::optional<std::string> detect_prefix(const Safetensors& st) {
+  for (const char* pfx : {"", "model.diffusion_model.", "diffusion_model."}) {
+    const std::string p(pfx);
+    if (st.has(p + "embed_image_indicator.weight") && st.has(p + "input_proj.weight")) return p;
+  }
+  return std::nullopt;
+}
+
+[[noreturn]] void bad_ckpt(const Safetensors& st, const std::string& msg) {
+  throw parse::ValidationError(st.path().string() + ": " + msg, "checkpoint");
+}
+
+text_encoder::WeightPrecision parse_text_precision(std::string_view value) {
+  const std::string low = ascii_lower(value);
+  if (low == "auto" || low == "int8") return text_encoder::WeightPrecision::int8;
+  if (low == "bf16") return text_encoder::WeightPrecision::bf16;
+  if (low == "int4") return text_encoder::WeightPrecision::int4;
+  if (low == "w4a8") return text_encoder::WeightPrecision::w4a8;
+  if (low == "nvfp4") return text_encoder::WeightPrecision::nvfp4;
+  if (low == "nvfp4a8") return text_encoder::WeightPrecision::nvfp4a8;
+  fail("quant", value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8 bf16");
+}
+
+bool is_tokenizer_dir(const fs::path& dir) noexcept {
+  std::error_code ec;
+  return fs::is_directory(dir, ec) && !ec &&
+         (fs::is_regular_file(dir / "tokenizer.json", ec) ||
+          (fs::is_regular_file(dir / "vocab.json", ec) && fs::is_regular_file(dir / "merges.txt", ec)));
+}
+
+}
+
+std::span<const engine::OptionDef> option_defs() noexcept {
+  using engine::HttpPolicy;
+  using engine::OptionDef;
+  using engine::OptionKind;
+  static constexpr OptionDef k_defs[] = {
+      {.key = "vae", .kind = OptionKind::model_asset, .http = HttpPolicy::deny, .model_subdir = "vae"},
+      {.key = "snapback", .kind = OptionKind::flag, .http = HttpPolicy::allow},
+  };
+  return k_defs;
+}
+
+std::optional<ArchConfig> probe_arch(const Safetensors& st) {
+  const std::optional<std::string> pfx_opt = detect_prefix(st);
+  if (!pfx_opt) return std::nullopt;
+  const std::string& pfx = *pfx_opt;
+
+  ArchConfig cfg;
+  cfg.prefix = pfx;
+
+  const TensorView& ind_w = quant::require_tensor(st, pfx + "embed_image_indicator.weight", "checkpoint");
+  const TensorView& in_w = quant::require_tensor(st, pfx + "input_proj.weight", "checkpoint");
+  const TensorView& llm_w = quant::require_tensor(st, pfx + "llm_cond_proj.weight", "checkpoint");
+  const TensorView& adaln_w = quant::require_tensor(st, pfx + "adaln_proj.weight", "checkpoint");
+  const TensorView& fin_w = quant::require_tensor(st, pfx + "final_layer.linear.weight", "checkpoint");
+
+  if (ind_w.shape.size() != 2 || ind_w.shape[0] != 2 || ind_w.shape[1] <= 0)
+    bad_ckpt(st, "embed_image_indicator.weight must have shape [2, emb_dim]");
+  cfg.emb_dim = static_cast<int>(ind_w.shape[1]);
+
+  if (in_w.shape.size() != 2 || in_w.shape[0] != cfg.emb_dim || in_w.shape[1] <= 0 ||
+      (in_w.shape[1] % (k_patch_size * k_patch_size)) != 0)
+    bad_ckpt(st, "input_proj.weight must have shape [emb_dim, in_channels]");
+  cfg.in_channels = static_cast<int>(in_w.shape[1]);
+
+  if (fin_w.shape.size() != 2 || fin_w.shape[1] != cfg.emb_dim || fin_w.shape[0] != cfg.in_channels)
+    bad_ckpt(st, "final_layer.linear.weight must have shape [in_channels, emb_dim]");
+  cfg.out_channels = static_cast<int>(fin_w.shape[0]);
+
+  if (llm_w.shape.size() != 2 || llm_w.shape[0] != cfg.emb_dim || llm_w.shape[1] <= 0)
+    bad_ckpt(st, "llm_cond_proj.weight must have shape [emb_dim, llm_features_dim]");
+  cfg.llm_features_dim = static_cast<int>(llm_w.shape[1]);
+
+  if (adaln_w.shape.size() != 2 || adaln_w.shape[1] != cfg.emb_dim || adaln_w.shape[0] <= 0)
+    bad_ckpt(st, "adaln_proj.weight must have shape [adaln_dim, emb_dim]");
+  cfg.adaln_dim = static_cast<int>(adaln_w.shape[0]);
+
+  while (st.has(pfx + "layers." + std::to_string(cfg.num_layers) + ".attention_norm1.weight")) ++cfg.num_layers;
+  if (cfg.num_layers <= 0) bad_ckpt(st, "no contiguous layers.<i>.attention_norm1.weight found");
+
+  const std::string l0 = pfx + "layers.0.";
+  const bool has_fused = st.has(l0 + "attention.qkv.weight");
+  const bool has_split = st.has(l0 + "attention.to_q.weight") && st.has(l0 + "attention.to_k.weight") &&
+                         st.has(l0 + "attention.to_v.weight");
+  if (!has_fused && !has_split) bad_ckpt(st, "missing layers.0.attention.qkv or to_q/to_k/to_v");
+  cfg.split_qkv = !has_fused;
+
+  const TensorView& nq0 = quant::require_tensor(st, l0 + "attention.norm_q.weight", "checkpoint");
+  if (nq0.shape.size() != 1 || nq0.shape[0] <= 0) bad_ckpt(st, "invalid attention.norm_q.weight shape");
+  cfg.head_dim = static_cast<int>(nq0.shape[0]);
+  if (cfg.head_dim != 256 || (cfg.emb_dim % cfg.head_dim) != 0)
+    bad_ckpt(st, "Ideogram 4.6 requires head_dim == 256 dividing emb_dim");
+  cfg.num_heads = cfg.emb_dim / cfg.head_dim;
+
+  const TensorView& w1 = quant::require_tensor(st, l0 + "feed_forward.w1.weight", "checkpoint");
+  if (w1.shape.size() != 2 || w1.shape[1] != cfg.emb_dim || w1.shape[0] <= 0)
+    bad_ckpt(st, "invalid layers.0.feed_forward.w1.weight shape");
+  cfg.intermediate_size = static_cast<int>(w1.shape[0]);
+
+  const bool has_ref_proj = st.has(pfx + "ref_latent_proj.weight");
+  const bool has_ref_ind = st.has(pfx + "reference_latent_indicator.weight");
+  cfg.has_ref_cond = has_ref_proj && has_ref_ind;
+  if (has_ref_proj) {
+    const TensorView& rp = st.at(pfx + "ref_latent_proj.weight");
+    if (rp.shape.size() != 2 || rp.shape[0] != cfg.emb_dim || rp.shape[1] <= 0)
+      bad_ckpt(st, "invalid ref_latent_proj.weight shape");
+    cfg.ref_in_channels = static_cast<int>(rp.shape[1]);
+  } else {
+    cfg.ref_in_channels = cfg.ae_channels() * k_ref_patch_size * k_ref_patch_size;
+  }
+
+  const TensorView& qkv0 = st.at(l0 + (cfg.split_qkv ? "attention.to_q.weight" : "attention.qkv.weight"));
+  if (qkv0.dtype == Dtype::i8) {
+    if (cfg.split_qkv) bad_ckpt(st, "quantized INT8 checkpoints must use fused attention.qkv layout");
+    cfg.ckpt_format = linear::Format::int8;
+    try {
+      quant::verify_convrot_256(st, l0 + "attention.qkv", cfg.emb_dim);
+    } catch (const std::exception& e) {
+      throw parse::ValidationError(e.what(), "checkpoint");
+    }
+  } else if (qkv0.dtype == Dtype::bf16 || qkv0.dtype == Dtype::f16 || qkv0.dtype == Dtype::f32) {
+    cfg.ckpt_format = linear::Format::bf16;
+  } else {
+    bad_ckpt(st, "unsupported weight dtype " + std::string(dtype_name(qkv0.dtype)));
+  }
+
+  return cfg;
+}
+
+std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
+  const auto arch = probe_arch(st);
+  if (!arch) return std::nullopt;
+  engine::ModelSpec ms{};
+  ms.family = "ideogram4";
+  ms.total_blocks = arch->num_layers;
+  ms.spatial_multiple = k_spatial_multiple;
+  ms.latent_channels = arch->ae_channels();
+  ms.default_fps = 0.f;
+  ms.supports_video = false;
+  ms.supports_audio = false;
+  ms.requires_prompt = true;
+  ms.is_upscaler = false;
+  ms.supports_image = true;
+  ms.supports_controlnet = false;
+  ms.supports_dials = false;
+  ms.min_vram_bytes = k_min_vram_bytes;
+  return ms;
+}
+
+Options parse(const engine::Options& base) {
+  Options opts{};
+  if (base.steps > 0) opts.steps = base.steps;
+  if (base.overrides.weights) opts.dit_quant = *base.overrides.weights;
+  if (base.has_explicit_text_quant && !base.text_quant.empty()) {
+    opts.text_precision = parse_text_precision(base.text_quant);
+    opts.has_explicit_text_precision = (ascii_lower(base.text_quant) != "auto");
+  }
+  for (const std::string& raw : base.extra) {
+    const parse::OptionPair pair = split_pair(raw);
+    const std::string_view key = pair.key;
+    const std::string_view value = pair.value;
+    if (key == "vae") {
+      if (value.empty()) fail("vae", value, "path must not be empty");
+      opts.vae = parse::path_from_utf8(value);
+    } else if (key == "snapback") {
+      opts.snapback = toggle("snapback", value);
+    } else {
+      fail(key, value, "unsupported Ideogram 4.6 option (allowed: vae, snapback)");
+    }
+  }
+  return opts;
+}
+
+linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts) {
+  if (!opts.dit_quant) return arch.ckpt_format;
+  const linear::Format req = *opts.dit_quant;
+  if (req != linear::Format::bf16 && req != linear::Format::int8) {
+    throw parse::ValidationError("ideogram4: --quant dit supports only bf16 or int8", "quant");
+  }
+  if (arch.ckpt_format == linear::Format::int8 && req == linear::Format::bf16) {
+    throw parse::ValidationError("ideogram4: checkpoint is pre-quantized INT8; --quant dit=bf16 requires BF16 weights",
+                                 "quant");
+  }
+  if (req == linear::Format::int8 &&
+      ((arch.emb_dim % 256) != 0 || (arch.intermediate_size % 256) != 0 || (arch.adaln_dim % 256) != 0)) {
+    throw parse::ValidationError(
+        "ideogram4: INT8 requires emb_dim, intermediate_size, and adaln_dim divisible by 256", "quant");
+  }
+  return req;
+}
+
+fs::path resolve_vae_path(const engine::Options& base, const Options& opts, bool emit_log) {
+  const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
+  static constexpr std::string_view k_pref[] = {
+      "flux2-vae.safetensors",
+      "flux2_vae.safetensors",
+      "diffusion_pytorch_model.safetensors",
+  };
+  return quant::resolve_vae_asset(opts.vae, base.checkpoint, roots, "ideogram4 vae", k_pref, "flux2", "vae", "vae",
+                                  emit_log);
+}
+
+fs::path resolve_text_encoder_path(const engine::Options& base, const Options& opts, bool emit_log) {
+  const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
+  if (!base.text_encoder.empty())
+    return parse::resolve_model(base.text_encoder, "text_encoders", roots, "text-encoder", true, emit_log);
+  std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
+  static constexpr std::string_view k_folders[] = {"text_encoders", "text_encoder", "."};
+  if (opts.has_explicit_text_precision && opts.text_precision == text_encoder::WeightPrecision::bf16) {
+    static constexpr std::string_view k_pref_bf16[] = {
+        "qwen3vl_8b_bf16.safetensors",
+        "qwen_3_vl_8b_bf16.safetensors",
+    };
+    const fs::path found = quant::find_matching_safetensors(search, k_folders, k_pref_bf16, "qwen3", "8b", "int8", "fp8");
+    if (!found.empty()) return found;
+  }
+  static constexpr std::string_view k_pref_i8[] = {
+      "qwen3vl_8b_int8_convrot.safetensors",
+      "qwen_3_vl_8b_int8_convrot.safetensors",
+      "qwen3vl_8b_bf16.safetensors",
+  };
+  return quant::find_matching_safetensors(search, k_folders, k_pref_i8, "qwen3", "8b", "fp8", "32b");
+}
+
+fs::path resolve_tokenizer_path(const engine::Options& base) {
+  if (!base.tokenizer.empty()) {
+    if (is_tokenizer_dir(base.tokenizer)) return base.tokenizer;
+    throw parse::ValidationError("ideogram4: tokenizer directory invalid: " + base.tokenizer.string(), "tokenizer");
+  }
+  std::vector<fs::path> cands;
+  if (!base.text_encoder.empty()) {
+    const fs::path te_dir = base.text_encoder.parent_path();
+    cands.push_back(te_dir / "tokenizer");
+    cands.push_back(te_dir / "qwen2-tokenizer");
+  }
+  if (!base.checkpoint.empty()) {
+    const fs::path root = base.checkpoint.parent_path().parent_path();
+    cands.push_back(root / "tokenizer");
+  }
+  if (const fs::path exe_dir = os::executable_dir(); !exe_dir.empty()) {
+    for (const char* rel : {"assets/qwen2-tokenizer", "../assets/qwen2-tokenizer", "../../assets/qwen2-tokenizer",
+                            "../../../assets/qwen2-tokenizer"}) {
+      cands.push_back(exe_dir / rel);
+    }
+  }
+  for (const parse::ModelRoot& rt : parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{})) {
+    cands.push_back(rt.dir / "text_encoders" / "qwen2-tokenizer");
+    cands.push_back(rt.dir / "qwen2-tokenizer");
+  }
+#ifdef TELA_ASSETS_DIR
+  cands.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / "qwen2-tokenizer");
+#endif
+  cands.push_back("native/assets/qwen2-tokenizer");
+  cands.push_back("assets/qwen2-tokenizer");
+  for (const fs::path& c : cands) {
+    if (is_tokenizer_dir(c)) return c;
+  }
+  throw parse::ValidationError("ideogram4: Qwen tokenizer not found (pass --tokenizer <dir>)", "tokenizer");
+}
+
+void validate(const engine::Options& base) {
+  if (base.has_explicit_cfg && base.cfg_scale > 1.0f) {
+    throw parse::ValidationError("ideogram4: model is CFG-free (--cfg > 1 is not supported)", "cfg");
+  }
+  if (!base.prompt_neg.empty()) {
+    throw parse::ValidationError("ideogram4: model is CFG-free (--prompt-neg is not supported)", "prompt-neg");
+  }
+  if (base.has_explicit_sampler && !base.sampler_name.empty() && ascii_lower(base.sampler_name) != "euler") {
+    throw parse::ValidationError("ideogram4: only --sampler euler is supported (got '" + base.sampler_name + "')",
+                                 "sampler");
+  }
+  if (base.steps < 0) {
+    throw parse::ValidationError("ideogram4: --steps must be >= 1", "steps");
+  }
+  if (base.overrides.weights && *base.overrides.weights != linear::Format::bf16 &&
+      *base.overrides.weights != linear::Format::int8) {
+    throw parse::ValidationError("ideogram4: --quant dit supports only bf16 or int8", "quant");
+  }
+  const Options opts = parse(base);
+  if (opts.steps < 1) {
+    throw parse::ValidationError("ideogram4: --steps must be >= 1", "steps");
+  }
+  if (!base.checkpoint.empty()) {
+    const fs::path vae_path = resolve_vae_path(base, opts, false);
+    if (vae_path.empty()) {
+      throw parse::ValidationError("ideogram4: Flux.2 VAE not found (place flux2-vae.safetensors in vae/ or pass --vae <path>)",
+                                   "vae");
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(vae_path, ec) || ec) {
+      throw parse::ValidationError("ideogram4: VAE file not found: " + vae_path.string(), "vae");
+    }
+  }
+}
+
+double ndtri(double p) noexcept {
+  constexpr double k_a1 = -3.969683028665376e+01;
+  constexpr double k_a2 = 2.209460984245205e+02;
+  constexpr double k_a3 = -2.759285104469687e+02;
+  constexpr double k_a4 = 1.383577518672690e+02;
+  constexpr double k_a5 = -3.066479806614716e+01;
+  constexpr double k_a6 = 2.506628277459239e+00;
+
+  constexpr double k_b1 = -5.447609879822406e+01;
+  constexpr double k_b2 = 1.615858368580409e+02;
+  constexpr double k_b3 = -1.556989798598866e+02;
+  constexpr double k_b4 = 6.680131188771972e+01;
+  constexpr double k_b5 = -1.328068155288572e+01;
+
+  constexpr double k_c1 = -7.784894002430293e-03;
+  constexpr double k_c2 = -3.223964580411365e-01;
+  constexpr double k_c3 = -2.400758277161838e+00;
+  constexpr double k_c4 = -2.549732539343734e+00;
+  constexpr double k_c5 = 4.374664141464968e+00;
+  constexpr double k_c6 = 2.938163982698783e+00;
+
+  constexpr double k_d1 = 7.784695709041462e-03;
+  constexpr double k_d2 = 3.224671290700398e-01;
+  constexpr double k_d3 = 2.445134137142996e+00;
+  constexpr double k_d4 = 3.754408661907416e+00;
+
+  constexpr double k_p_low = 0.02425;
+  constexpr double k_p_high = 1.0 - k_p_low;
+
+  double x = 0.0;
+  if (p < k_p_low) {
+    const double q = std::sqrt(-2.0 * std::log(p));
+    x = (((((k_c1 * q + k_c2) * q + k_c3) * q + k_c4) * q + k_c5) * q + k_c6) /
+        ((((k_d1 * q + k_d2) * q + k_d3) * q + k_d4) * q + 1.0);
+  } else if (p <= k_p_high) {
+    const double q = p - 0.5;
+    const double r = q * q;
+    x = (((((k_a1 * r + k_a2) * r + k_a3) * r + k_a4) * r + k_a5) * r + k_a6) * q /
+        (((((k_b1 * r + k_b2) * r + k_b3) * r + k_b4) * r + k_b5) * r + 1.0);
+  } else {
+    const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+    x = -(((((k_c1 * q + k_c2) * q + k_c3) * q + k_c4) * q + k_c5) * q + k_c6) /
+        ((((k_d1 * q + k_d2) * q + k_d3) * q + k_d4) * q + 1.0);
+  }
+
+  const double e = 0.5 * std::erfc(-x * (0.5 * std::numbers::sqrt2)) - p;
+  const double u = e * std::sqrt(2.0 * std::numbers::pi) * std::exp(0.5 * x * x);
+  x -= u / (1.0 + 0.5 * x * u);
+  return x;
+}
+
+std::vector<float> logit_normal_schedule(int height, int width, int steps, double mu, double std, double alpha) {
+  if (steps < 1 || height <= 0 || width <= 0) {
+    throw parse::ValidationError("ideogram4: invalid schedule parameters", "steps");
+  }
+  const double mean = mu + alpha * std::log((double(height) * double(width)) / k_known_pixels);
+  const double t_min = 1.0 / (1.0 + std::exp(0.5 * k_logsnr_max));
+  const double t_max = 1.0 / (1.0 + std::exp(0.5 * k_logsnr_min));
+
+  std::vector<float> ts(static_cast<std::size_t>(steps + 1));
+  for (int i = 0; i <= steps; ++i) {
+    const float u_f32 = static_cast<float>(double(i) / double(steps));
+    if (u_f32 <= 0.0f) {
+      ts[static_cast<std::size_t>(i)] = static_cast<float>(t_max);
+    } else if (u_f32 >= 1.0f) {
+      ts[static_cast<std::size_t>(i)] = static_cast<float>(t_min);
+    } else {
+      const double y = mean + std * ndtri(static_cast<double>(u_f32));
+      const double t_val = (y > 700.0) ? 0.0 : ((y < -700.0) ? 1.0 : (1.0 / (1.0 + std::exp(y))));
+      ts[static_cast<std::size_t>(i)] = static_cast<float>(std::clamp(t_val, t_min, t_max));
+    }
+  }
+  return ts;
+}
+
+float bf16_round_f32(float x) noexcept {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &x, sizeof(u));
+  if ((u & 0x7fffffffu) <= 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+  u &= 0xffff0000u;
+  float out = 0.0f;
+  std::memcpy(&out, &u, sizeof(out));
+  return out;
+}
+
+std::vector<__nv_bfloat16> build_sinusoidal_embeddings(std::span<const float> t_values, int emb_dim) {
+  if (emb_dim <= 0 || (emb_dim % 2) != 0) {
+    throw std::invalid_argument("ideogram4: emb_dim must be positive and even");
+  }
+  const int half = emb_dim / 2;
+  const float log_scale = std::log(1e4f) / static_cast<float>(half - 1);
+  std::vector<float> freqs(static_cast<std::size_t>(half));
+  for (int j = 0; j < half; ++j) freqs[static_cast<std::size_t>(j)] = std::exp(-log_scale * static_cast<float>(j));
+
+  std::vector<__nv_bfloat16> out(t_values.size() * static_cast<std::size_t>(emb_dim));
+  for (std::size_t s = 0; s < t_values.size(); ++s) {
+    const float scaled = 1e4f * bf16_round_f32(t_values[s]);
+    __nv_bfloat16* row = out.data() + s * static_cast<std::size_t>(emb_dim);
+    for (int j = 0; j < half; ++j) {
+      const float arg = scaled * freqs[static_cast<std::size_t>(j)];
+      row[j] = __float2bfloat16_rn(std::sin(arg));
+      row[half + j] = __float2bfloat16_rn(std::cos(arg));
+    }
+  }
+  return out;
+}
+
+std::pair<int, int> snap_reference_size(int width, int height) {
+  if (width <= 0 || height <= 0) {
+    throw parse::ValidationError("ideogram4: reference image dimensions must be positive");
+  }
+  const double pixels = double(width) * double(height);
+  const double scale = std::min(1.0, std::sqrt(double(k_max_image_pixels) / pixels));
+  const int nw = std::max(k_ref_spatial_multiple,
+                          (static_cast<int>(double(width) * scale) / k_ref_spatial_multiple) * k_ref_spatial_multiple);
+  const int nh = std::max(k_ref_spatial_multiple,
+                          (static_cast<int>(double(height) * scale) / k_ref_spatial_multiple) * k_ref_spatial_multiple);
+  return {nw, nh};
+}
+
+void check_image_size(std::string_view name, int width, int height) {
+  const int lo = std::min(width, height);
+  const int hi = std::max(width, height);
+  const std::int64_t area = static_cast<std::int64_t>(width) * static_cast<std::int64_t>(height);
+  if (lo < k_min_image_side || hi > k_max_image_side || area > k_max_image_pixels ||
+      double(hi) > k_max_aspect_ratio * double(lo)) {
+    throw parse::ValidationError(
+        std::format("ideogram4: {} is {}x{}, outside supported bounds (sides {}..{}, max {} px, max {}:1 aspect)", name,
+                    width, height, k_min_image_side, k_max_image_side, k_max_image_pixels, k_max_aspect_ratio));
+  }
+}
+
+std::string format_prompt(std::string_view prompt, bool has_refs) {
+  std::string out;
+  out.reserve(prompt.size() + 64);
+  out.append("<|im_start|>user\n");
+  out.append(prompt);
+  out.append("<|im_end|>\n");
+  if (!has_refs) out.append("<|im_start|>assistant\n");
+  return out;
+}
+
+}

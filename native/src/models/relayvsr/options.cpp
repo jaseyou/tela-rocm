@@ -312,10 +312,7 @@ fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot>
 
 fs::path resolve_vae_path(const engine::Options& base, const Options& opts, int upscale_factor, bool emit_log) {
   const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
-  if (!opts.vae.empty()) {
-    if (!parse::is_bare_filename(opts.vae)) return opts.vae;
-    return parse::resolve_model(opts.vae, "vae", roots, "relayvsr vae", true, emit_log);
-  }
+  if (!opts.vae.empty()) return parse::resolve_model(opts.vae, "vae", roots, "relayvsr vae", true, emit_log);
 
   const std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
   static constexpr std::string_view k_folders[] = {"vae", "."};

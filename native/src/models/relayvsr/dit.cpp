@@ -47,7 +47,7 @@ nn::Linear make_block_linear(const std::byte* base, const LinearOffsets& off, in
 
 RelayDit::~RelayDit() noexcept { release_vram(); }
 
-void RelayDit::free_vram(cudaStream_t stream) {
+bool RelayDit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
   scratch_.release();
@@ -58,7 +58,11 @@ void RelayDit::free_vram(cudaStream_t stream) {
   rope_k_ = rope_hp_ = rope_wp_ = 0;
   rope_dev_ = nullptr;
   kv_hp_ = kv_wp_ = 0;
-  if (loaded_ && !heap_.is_parked()) heap_.park(stream, HostPin::unpinned);
+  if (loaded_ && !heap_.is_parked()) {
+    heap_.park(stream, HostPin::unpinned);
+    return true;
+  }
+  return false;
 }
 
 void RelayDit::release_vram() noexcept {
@@ -82,6 +86,8 @@ void RelayDit::release_vram() noexcept {
   kv_hp_ = kv_wp_ = 0;
   context_ready_ = false;
   loaded_ = false;
+  host_pin_degraded_ = false;
+  single_ring_slot_ = false;
 }
 
 void RelayDit::ensure_restored(cudaStream_t stream) {
@@ -541,6 +547,12 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   }
 
   const bool all_resident = (resident_blocks_ == arch_.depth);
+  if (!all_resident) {
+    if (single_ring_slot_)
+      perf::state().note("relayvsr_ring_slots", "RelayVSR DiT using 1-slot streaming ring under tight VRAM budget");
+    if (host_pin_degraded_)
+      perf::state().note("relayvsr_host_pin_degraded", "RelayVSR DiT streaming tail running pageable under host RAM cap");
+  }
   stage_all_resident_mods(stream);
 
   const bool can_graph = !multi_chunk && all_resident && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
@@ -556,6 +568,7 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
                 w_lat, mlp_chunk, true, false, stream, nullptr, nullptr);
       graph_cache_.mark_warmed(shape_key);
+      perf::state().record_graph_off(perf::k_off_single_step);
       if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);
       return;
     }
@@ -581,8 +594,7 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
                 w_lat, mlp_chunk, true, false, stream, nullptr, nullptr);
     });
     if (cap.status == model::GraphReplay::fallback) {
-      const std::string reason = std::string("OFF(") + (cap.error ? cap.error : "capture_failed") + ")";
-      perf::state().note("cuda_graph", reason.c_str());
+      if (cap.error) perf::state().note("cuda_graph_error", cap.error);
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
                 w_lat, mlp_chunk, true, false, stream, on_block, on_block_ctx);
       return;
@@ -591,9 +603,10 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
     return;
   }
 
-  if (!all_resident && graph_mode == plan::CudaGraph::on) {
-    perf::state().note("cuda_graph", "OFF(streamed_blocks)");
-  }
+  if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
+  else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
+  else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
+  else if (multi_chunk) perf::state().record_graph_off(perf::k_off_dynamic_layout);
 
   for (int start = 0; start < k_frames; start += chunk) {
     throw_if_cancelled(cancel_flag_);

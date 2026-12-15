@@ -388,16 +388,26 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     run_block(c, d_h.ptr);
     const auto out_h = d_h.download(stream);
     require(c.total_bytes() == ws_bytes, label + ": Ctx::over peak != Ctx::measure peak");
-    const perf::Fusion& sq = perf::state().swiglu_quant;
-    const char* sq_reason = sq.reason.load();
+    const perf::Snapshot snap = perf::state().snapshot();
+    const perf::Fusion sq = snap.fusion("swiglu_quant");
+    const char* sq_reason = sq.off.reason;
     const bool sq_hw = linear::swiglu_quant_supported(fmt, path, w_fc2.group_size);
     const char* sq_hw_tag = linear::swiglu_quant_gate_tag(linear::swiglu_quant_gate(fmt, path, w_fc2.group_size));
-    const bool sq_user_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == "user";
-    const bool sq_hw_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == sq_hw_tag;
-    if (linear::is_quantized(fmt))
-      require(sq.seen.load() && (swiglu_quant ? (sq_hw ? !sq.off.load() : sq_hw_off && !sq.warn_off.load())
-                                              : sq_user_off && !sq.warn_off.load()),
+    const bool sq_user_off = sq_reason != nullptr && std::string_view(sq_reason) == "user";
+    const bool sq_hw_off = sq_reason != nullptr && std::string_view(sq_reason) == sq_hw_tag;
+    if (linear::is_quantized(fmt)) {
+      require(sq.seen && (swiglu_quant ? (sq_hw ? sq_reason == nullptr : sq_hw_off && !sq.off.warn)
+                                       : sq_user_off && !sq.off.warn),
               label + ": swiglu_quant perf mismatch");
+    } else {
+      const perf::Fusion qn = snap.fusion("quant_norm");
+      require(qn.seen && qn.off.reason != nullptr && std::string_view(qn.off.reason) == "bf16" && !qn.off.warn,
+              label + ": BF16 quant_norm must report OFF(bf16) without warning");
+      require(sq.seen && sq_reason != nullptr && std::string_view(sq_reason) == "bf16" && !sq.off.warn,
+              label + ": BF16 swiglu_quant must report OFF(bf16) without warning");
+      require(perf::state().format_warnings().empty(),
+              label + ": BF16 must emit zero warnings, got " + perf::state().format_warnings());
+    }
     const auto ref = block_ref_f64(h_host, R, H, F, wn_host, eps, tbl_host, ranges_host, ref_w1, ref_fc1, ref_fc2);
     const auto p = compare_parity(out_h.data(), ref.data(), ref.size(), true);
     require(p.rel_l2 <= rel_bar && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,

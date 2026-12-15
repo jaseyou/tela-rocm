@@ -62,6 +62,7 @@ struct Options : engine::Options {
   std::vector<refmod::Spec> refmods;
   std::vector<float> dial_condition_bias;
   std::string dial_bias_key;
+  bool force_host_refiner = false;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
@@ -75,7 +76,9 @@ struct Options : engine::Options {
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
+  std::vector<engine::GuideClipSpec> guide_clips;
   std::filesystem::path canvas;
+  std::filesystem::path dub;
   engine::MaskSpec mask;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;

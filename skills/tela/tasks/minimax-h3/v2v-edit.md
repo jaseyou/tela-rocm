@@ -1,8 +1,8 @@
-# MiniMax-H3 Task: Video Editing, Localized Inpainting & Video `--facefix` (`v2v-edit`)
+# MiniMax-H3 Task: Video Editing, Inpainting, `--facefix` & Lossless `--dub` (`v2v-edit`)
 
 > Prompt format, checkpoint catalog & official edit knots: read [`../../models/minimax-h3.md`](../../models/minimax-h3.md).
 
-**When to use:** Edit objects or backgrounds across a clip using 1–2 edited keyframes (`Viggle Remake Edit`), repaint only a masked region of a video while locking untouched pixels (`--canvas` + `--mask`), or repair/sharpen a face across frames via crop-and-paste (`--facefix`).
+**When to use:** Edit objects or backgrounds across a clip using 1–2 edited keyframes (`Viggle Remake Edit`), repaint only a masked region of a video while locking untouched pixels (`--canvas` + `--mask`), repair/sharpen a face across frames via crop-and-paste (`--facefix`), or generate a new synchronized soundtrack on an existing video with lossless `-c:v copy` remux (`--dub`).
 
 ## Pick your mode
 
@@ -11,6 +11,7 @@
 | **Object removal / replacement via 1–2 edited keyframes** | `Viggle Remake Edit` | `--preset viggle-remake --checkpoint viggle-remake-edit-int4.safetensors` + edit `--knots` + `--pins` |
 | **Localized video inpainting (locked outside mask)** | Latent canvas + mask | `--canvas scene.mp4 --mask mask.mp4:grow=8:feather=12 --denoise 0.85 --audio scene.mp4` |
 | **High-detail face/hand repair across a video** | Video `--facefix` crop-and-paste | `--canvas clip.mp4 --mask face_mask.mp4:feather=12 --facefix --denoise 0.65 --audio clip.mp4` |
+| **Lossless video-to-audio dubbing (new soundtrack, untouched video)** | Locked video + `-c:v copy` remux | `--dub clip.mp4` (skips Video VAE decode; defaults to `--audio generate`) |
 
 ## Exact `--mask` contract
 
@@ -69,6 +70,21 @@ tela render \
   -o /abs/base_swap_facefix.mp4
 ```
 
+### 4. Lossless video-to-audio dubbing (`--dub`)
+
+`--dub <video>` locks 100% of the source video latents (`mask_video = 0`), defaults to `--audio generate`, skips both the DiT video final head and Video VAE decode, decodes only BigVGAN audio, and remuxes `-c:v copy` so the source video bitstream stays untouched. Pass an audio-only extension (`-o /abs/dubbed.wav`) to write generated audio directly, or `--dub off` / `--dub none` to clear it when remixing with `--from`.
+
+```bash
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
+  --sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0 --cfg 1.0 \
+  --dub /abs/silent_clip.mp4 --seed 42 \
+  --prompt "Steady rain on cobblestones, distant traffic hum, soft leather footsteps." \
+  -o /abs/dubbed.mp4
+```
+
 ## Concrete examples
 
 - **Inpaint background while protecting the foreground person (`:invert:grow=4:feather=10`):**
@@ -104,4 +120,5 @@ tela render \
   2. Pass 2 (`-o /abs/final.mp4`): pass `--canvas /abs/step1.mp4 --audio /abs/original_clip.mp4` so the original clip's audio is read and encoded once (`aac 192k`).
 - **Canvas FPS, geometry, mask length & `--denoise` schedule:** Input canvas/mask videos resample to 24 fps; if a video `--mask` has fewer frames than `--canvas`, `tela` clamps/repeats the last mask frame. Omitting `--size` inherits `--canvas` dimensions rounded to the nearest multiple of 32 (`fit_cover` center-crop); omitting `--frames` clips `--canvas` **down** to `17k + 5` (requesting `--frames` longer than `--canvas` fails fast). `--denoise` (range `(0, 1]`, default `1.0`) rescales a shifted schedule across `[denoise, 0.0]` using `max(min(base_steps, 4), ceil(base_steps * denoise))` steps (e.g., 4 shifted steps at `--denoise 0.65` on a 6-step ladder). Use `0.55–0.75` for `--facefix` or structure-preserving tweaks, and `0.85–1.0` for garment/object/background swaps.
 - **Mask `:grow`/`:feather` & `--facefix` tips:** Use `:grow=0` on loose pre-padded masks, `:grow=8` for tight hard-edged masks on 720p/1080p video, or `:grow=12..16` on high-res stills; use `:feather=8..12` (omit if pre-feathered). Large subject travel widens the `--facefix` union bbox — pass `--size 0.50mp` if a wide crop needs extra detail. Passing `--ref face_sheet.png:0.92mp` keeps full sheet detail instead of downscaling to the `0.26 MP` crop area.
+- **`--dub` hard guards:** Requires a video file (`>= 5` frames) and an audio-capable checkpoint. Rejects `--canvas`, `--mask`, `--facefix`, `--denoise < 1.0`, `--extend`, `--controlnet`, `--dwd-adapter`, `--upscaler`, `--latent-upscaler`, `--shots`, `--frames 1`, `--audio none`, and full `--audio forced` (partial `--audio <path>:START-END` is allowed).
 - **Model, VRAM & flag compatibility:** `minimax-h3-ref2va-int4.safetensors` + Pika `:branch` is the fastest 50/50 resident choice on 24 GB GPUs (switch to INT8 + `:fold` + `--quant dit=int8 --quant text=int8` only when exact INT8 parity is needed). `--canvas`/`--mask`/`--facefix` also work on `FL2VA` and `AnyFlow 2.0`, run single-pass (respecting `--vram-budget` block streaming), support `--ref-cache auto` with `--ref`, and let `--spark on` fall back harmlessly to dense below `12,288` rows on small crops. `Viggle Remake Edit` MUST override `--knots` (`1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0`) rather than keeping `--preset viggle-remake`'s swap knots.

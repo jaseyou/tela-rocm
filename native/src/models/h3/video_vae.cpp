@@ -31,6 +31,7 @@
 #include <array>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -606,10 +607,9 @@ struct DecodeChoice {
   std::size_t bytes = 0;
 };
 
-std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) noexcept {
-  if (vram_budget == 0) return 0;
-  try { return vram::usable_bytes(-1, owned_bytes, vram_budget); } catch (...) {}
-  return vram::budget_from_raw(vram::sat_sub(vram_budget, vram::k_ctx_overhead_bytes));
+std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
+  if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
+  return vram::usable_bytes_or_fallback(-1, owned_bytes, vram_budget);
 }
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
@@ -617,9 +617,8 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   const bool is_int4 = (precision == DecodePrecision::int4);
   const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice);
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, precision, need_f32);
-  if (limit_bytes == 0 || full_bytes <= limit_bytes) return {full, true, full_bytes};
+  if (full_bytes <= limit_bytes) return {full, true, full_bytes};
 
-  const std::size_t cap_bytes = limit_bytes;
   std::vector<DecodeChoice> choices;
   std::vector<vram::Option> opts;
   auto add_cfg = [&](bool resident, int b_lim, int ff_lim, bool blend_per_batch) {
@@ -646,7 +645,7 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   } else {
     add_cfg(false, 1, 1, false);
   }
-  const vram::Pick picked = vram::pick(cap_bytes, {}, opts, 22.0, 1.0);
+  const vram::Pick picked = vram::pick(limit_bytes, {}, opts, 22.0, 1.0);
   return choices[picked.index >= 0 ? std::size_t(picked.index) : (choices.size() - 1)];
 }
 
@@ -687,7 +686,7 @@ class D2hStager {
   };
   void flush(int idx) {
     if (!slots_[idx].active) return;
-    slots_[idx].ev.sync();
+    gpu::sync_download(slots_[idx].ev);
     std::memcpy(slots_[idx].dst, slots_[idx].src, slots_[idx].bytes);
     slots_[idx].active = false;
   }
@@ -1021,8 +1020,7 @@ std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
                                cudaStream_t stream) const {
   const DecodePlan p = make_decode_plan(t, h, w, true);
-  const std::size_t limit_bytes =
-      impl_->vram_budget_bytes > 0 ? std::min(usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes), scratch_bytes) : scratch_bytes;
+  const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
   const bool resident =
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->precision, false);
   impl_->ensure_gpu_ready(resident);
@@ -1059,8 +1057,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                                           std::size_t scratch_bytes, cudaStream_t stream,
                                           std::vector<float>* frames_f32) const {
   const bool need_f32 = (frames_f32 != nullptr);
-  const std::size_t limit_bytes =
-      impl_->vram_budget_bytes > 0 ? std::min(usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes), scratch_bytes) : scratch_bytes;
+  const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
   DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
                                              limit_bytes, need_f32);
   const DecodePlan& p = choice.plan;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <span>
 #include <vector>
 
 namespace tela::engine {
@@ -79,7 +80,8 @@ constexpr bool window_tokens_fit_int(const WindowTokenEstimate& est, int text_to
   return text <= k_max && est.media_tokens <= k_max - text && est.ref_video_tokens <= k_max;
 }
 
-WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t);
+WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t,
+                                            std::span<const engine::GuideClipSpec> guide_clips = {});
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, WindowFitFn fit_fn = {});
@@ -110,6 +112,8 @@ struct RenderCompat {
   WindowBlend window_blend{};
   int steps = 0;
   int stop_after_step = 0;
+  bool has_guidance = false;
+  std::span<const engine::GuideClipSpec> guide_clips = {};
 };
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c);
@@ -117,6 +121,10 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
 WindowPackContext pack_windows(const Encoded& encoded, const tela_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts = {});
+
+int snap_guide_frames(int raw_frames);
+int resolve_guide_frame_index(int frame_index, int total_frames, int guide_frames);
+void validate_mask_bridge_span(int resolved_frame_index, int guide_frames, int total_frames, bool has_audio);
 
 layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
 

@@ -4,6 +4,7 @@
 #include "core/perf.h"
 #endif
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <type_traits>

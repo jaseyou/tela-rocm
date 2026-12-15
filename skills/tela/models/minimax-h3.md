@@ -200,6 +200,7 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
   - Universal 11.8 GB INT4/W4A8 (`sm_86`/`sm_89`/`sm_120`/`sm_121`): `minimax-h3-ref2va-int4.safetensors`, `minimax-h3-fl2va-int4.safetensors`, `minimax-h3-image-int4.safetensors`, `viggle-remake-swap-int4.safetensors`, `viggle-remake-edit-int4.safetensors`.
   - Blackwell-only 12.83 GB NVFP4 (`sm_120`/`sm_121`): same names with `-nvfp4.safetensors`.
   - Optional 21 GB INT8 oracles: `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`, `minimax_h3_fl2va_pruned_int8_convrot.safetensors`, `fasth3_omniref_8step_pruned_int8_convrot.safetensors`, `viggle_remake_swap_pruned_int8_convrot.safetensors`, `viggle_remake_edit_pruned_int8_convrot.safetensors`.
+  - Unpruned Comfy-Org H3 checkpoints (`minimax_h3_{fl2va,ref2va}_{bf16,int8_convrot}.safetensors`) also load directly via on-the-fly rank-8 AdaLN projection at load time with zero extra runtime VRAM or latency (`--controlnet` and AdaLN-targeting LoRAs still require a pruned checkpoint or `tela quantize`).
 - **`text_encoders/`:** `qwen3vl_32b_minimax_h3_int4.safetensors` (universal 14.73 GB W4A8), `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` (Blackwell 15.69 GB), or `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (27.14 GB INT8 oracle).
 - **`vae/`:** `minimax_h3_video_vae_int8_convrot.safetensors` (includes full FP16/FP32 encoder), `minimax_h3_audio_vae_fp32.safetensors` (BigVGAN 32 kHz stereo), `ostris_h3_image_vae_fp16.safetensors` (recommended 2D Image VAE; falls back to `minimax_h3_image_vae_fp16.safetensors`).
 - **`loras/`:** `pika_h3_flex_ref2va_v1_bf16.safetensors` (6-step Ref2VA), `anyflow2_h3_ref2va_33b_4step_bf16.safetensors` (4-step Ref2VA), `anyflow2_h3_t2va_33b_4step_bf16.safetensors` (4-step T2VA/FL2VA), `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (8-step FL2VA), `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` / `pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors` (`pi-H3 1.5`), `codecopsd_minimax_h3_ref2va.safetensors` (`--ref-tokens codec`).
@@ -222,6 +223,15 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --controlnet minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors:1.0:0.0:1.0 \
     --control /abs/depth.mp4 --ref /abs/sheet.png --frames 73 --size 640x1120 \
     --prompt @/abs/prompt.txt -o /abs/out_controlnet.mp4
+  ```
+- **Composable guidance (`--guidance` & `--slg`):** Single-pass guidance stages for undistilled base H3 (rejected on windowed renders). `--guidance` requires `--cfg > 1.0` and reduces video and audio streams independently — pass comma-separated stages `zero-star[:zero-init]` or `apg[:eta[:norm_thresh[:momentum]]]`, `tcfg`, and `norm=<strength>[:pre|:post]` (`off`/`linear` resets). `--slg` skips DiT blocks `0..49` (`<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]`, defaults `scale=3.0`, `range=0.01..0.15`, `rescale=0.0`; `off`/`none` disables; incompatible with `--controlnet`):
+  ```bash
+  tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 --spark on --lora none \
+    --sampler euler --steps 25 --shift 6/3 --cfg 4.5 \
+    --guidance zero-star,tcfg,norm=1.0 --slg 7,8,9:scale=2.5:range=0.1..0.5 \
+    --size 1280x704 --frames 73 --audio generate --seed 42 \
+    --prompt @/abs/t2v_prompt.txt -o /abs/t2v_guided.mp4
   ```
 
 ### Hardware precision matrix

@@ -146,7 +146,7 @@ class SeedVr2Dit {
   void load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& arch, linear::Format target_format,
             std::size_t vram_budget_bytes, const std::filesystem::path& spill_dir, cudaStream_t stream);
   void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream);
-  void free_vram(cudaStream_t stream);
+  bool free_vram(cudaStream_t stream);
   void release_vram() noexcept;
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -165,7 +165,8 @@ class SeedVr2Dit {
   void forward(const float* x_cthw_dev, const float* cond_cthw_dev, float* v_out_cthw_dev, int t_lat, int h_lat,
                int w_lat, float timestep, bool negative_cond, plan::CudaGraph graph_mode,
                std::size_t vram_budget_bytes, cudaStream_t stream,
-               void (*on_block)(void* ctx, int block, int total) = nullptr, void* on_block_ctx = nullptr);
+               void (*on_block)(void* ctx, int block, int total) = nullptr, void* on_block_ctx = nullptr,
+               int total_calls = 1);
 
   void clear_graph_cache() noexcept { graph_cache_.clear(); }
 
@@ -210,6 +211,8 @@ class SeedVr2Dit {
   Arena scratch_;
 
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
+  bool host_pin_degraded_ = false;
+  bool single_ring_slot_ = false;
 };
 
 }

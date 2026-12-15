@@ -208,7 +208,36 @@ void test_inpaint_embed() {
     const double want = (i % 3 == 0) ? oh[i] : ((i % 3 == 1) ? oz[i] : of[i]);
     require(std::abs(om[i] - want) <= 1e-5, "feathered velocity scaling matches sigma*m");
   }
-  std::printf("inpaint_embed (per-row head_adaln + feathered denoise) ok\n");
+
+  constexpr int k_at = 9;
+  constexpr std::size_t k_alat = std::size_t(32) * 2 * k_at;
+  std::vector<float> harows(k_alat), halat(k_alat), hamask(k_alat);
+  for (std::size_t i = 0; i < k_alat; ++i) {
+    harows[i] = std::sin(float(i) * 0.019f);
+    halat[i] = std::cos(float(i) * 0.013f);
+    hamask[i] = (i % 3 == 0) ? 0.5f : ((i % 3 == 1) ? 0.f : 1.f);
+  }
+  DeviceBuf<float> darows(k_alat), dalat(k_alat), damask(k_alat), daout(k_alat);
+  CUDA_CHECK(cudaMemcpy(darows.ptr, harows.data(), k_alat * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dalat.ptr, halat.data(), k_alat * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(damask.ptr, hamask.data(), k_alat * sizeof(float), cudaMemcpyHostToDevice));
+  constexpr float k_sig_v = 0.625f, k_sig_a = 0.45f, k_a_scale = 2.0f;
+  embed::denoise_audio(darows.ptr, k_at, dalat.ptr, k_sig_v, k_sig_a, k_a_scale, daout.ptr, nullptr, damask.ptr);
+  const auto oam = download_f64(daout, unused);
+  const auto rbf16 = [](float v) { return __bfloat162float(__float2bfloat16(v)); };
+  const float carry = k_sig_a / k_sig_v;
+  const float vel_scale = rbf16(1.f + (k_a_scale - 1.f) * k_sig_a);
+  for (std::size_t i = 0; i < k_alat; ++i) {
+    const int step = int(i % k_at), pair = int((i / k_at) % 2), c = int(i / (std::size_t(k_at) * 2));
+    const std::size_t row = std::size_t(pair) * k_at + step;
+    const float raw_out = -rbf16(harows[row * 32 + c]);
+    const float masked_raw = raw_out * std::max(hamask[i], 0.f);
+    const float x_real = rbf16(rbf16(halat[i]) * rbf16(carry));
+    const float vel = (1.f - k_a_scale) * x_real + vel_scale * masked_raw;
+    const double want = double(halat[i] - k_sig_v * vel);
+    require(std::abs(oam[i] - want) <= 1e-5, "denoise_audio vel_mask scales raw_out before audio_scale unscaling");
+  }
+  std::printf("inpaint_embed (per-row head_adaln + feathered denoise + masked denoise_audio) ok\n");
 }
 
 void test_synthetic_oracles() {

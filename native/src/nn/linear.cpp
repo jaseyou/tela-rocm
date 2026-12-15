@@ -140,12 +140,12 @@ PreparedInput prep_linear_in(const Linear& lin, Ctx& c, NormMode norm_mode,
                              Tensor<__nv_bfloat16> norm_tmp, Workspace ws, int tap_slot) {
   if (norm_mode == NormMode::ada) {
     if (c.record_perf) {
-      const char* reason = !linear::is_quantized(lin.format) ? "bf16"
-                           : !ada->can_fuse_quant()          ? "norm"
-                           : c.tap.active()                  ? "hessian_capture"
-                           : lin.has_branch()                ? "branch_lora"
-                                                             : "post_input";
-      perf::state().quant_norm.hit(fuse_qnorm, reason, !linear::is_quantized(lin.format));
+      const perf::OffReason reason = !linear::is_quantized(lin.format) ? k_off_bf16
+                                     : !ada->can_fuse_quant()          ? k_off_norm_unsupported
+                                     : c.tap.active()                  ? k_off_hessian_capture
+                                     : lin.has_branch()                ? k_off_branch_lora
+                                                                       : k_off_post_input;
+      perf::state().record_fusion("quant_norm", fuse_qnorm, reason);
     }
     if (fuse_qnorm) {
       const bool emit_plain = lin.has_branch() && can_emit_qnorm(lin.format, lin.path, lin.w);

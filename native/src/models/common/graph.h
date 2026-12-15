@@ -17,7 +17,6 @@ namespace tela::model {
 
 inline constexpr std::size_t k_max_graph_entries = 4;
 inline constexpr std::size_t k_max_warm_shapes = 16;
-inline constexpr int k_auto_max_tokens = 16384;
 
 enum class GraphReplay : std::uint8_t { hit, captured, fallback };
 
@@ -75,6 +74,8 @@ struct GraphCacheEntry {
   Key key{};
   cudaGraphExec_t exec = nullptr;
   Payload payload{};
+  int node_count = 0;
+  std::size_t pdl_launches = 0;
   std::uint64_t last_use = 0;
 };
 
@@ -104,14 +105,15 @@ struct GraphCache {
     return nullptr;
   }
 
-  GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec, Payload payload = {}) {
+  GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec, Payload payload = {},
+                                        int node_count = 0, std::size_t pdl_launches = 0) {
     if (entries.size() >= MaxEntries) {
       auto victim = std::min_element(entries.begin(), entries.end(),
                                      [](const auto& a, const auto& b) { return a.last_use < b.last_use; });
       if (victim->exec) cudaGraphExecDestroy(victim->exec);
       entries.erase(victim);
     }
-    entries.push_back(GraphCacheEntry<Key, Payload>{key, exec, std::move(payload), ++clock});
+    entries.push_back(GraphCacheEntry<Key, Payload>{key, exec, std::move(payload), node_count, pdl_launches, ++clock});
     return entries.back();
   }
 
@@ -155,17 +157,24 @@ template <class Key, class Payload, std::size_t MaxEntries, class WarmKey, std::
 GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKey, MaxWarmShapes>& cache,
                                      const Key& key, cudaStream_t stream, RunFn&& run_capture,
                                      MakePayloadFn&& make_payload,
-                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr,
+                                     bool record_cuda_graph = true) {
   if (auto* hit = cache.find(key)) {
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
+    if (hit->pdl_launches > 0) perf::state().pdl.record_launch(hit->pdl_launches);
+    if (record_cuda_graph) perf::state().record_graph_replay(hit->node_count);
     if (out_entry) *out_entry = hit;
     return {GraphReplay::hit, nullptr};
   }
   const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
   if (begin_err != cudaSuccess) {
     (void)cudaGetLastError();
+    if (record_cuda_graph) perf::state().record_graph_off(perf::k_off_capture_failed);
     return {GraphReplay::fallback, cudaGetErrorName(begin_err)};
   }
+
+  const std::size_t pdl_before = perf::state().pdl.launches.load(std::memory_order_acquire);
+  ScopeGuard pdl_rollback([pdl_before] { perf::state().pdl.launches.store(pdl_before, std::memory_order_release); });
 
   detail::GraphHandle captured;
   cudaError_t end_err = cudaSuccess;
@@ -182,6 +191,7 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKe
       end_err = cudaStreamEndCapture(stream, &discarded);
       if (discarded) cudaGraphDestroy(discarded);
       (void)cudaGetLastError();
+      if (record_cuda_graph) perf::state().record_graph_off(perf::k_off_capture_failed);
       return {GraphReplay::fallback, end_err != cudaSuccess ? cudaGetErrorName(end_err) : "capture_error"};
     }
     cap_guard.disarm();
@@ -189,27 +199,41 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKe
   }
   if (end_err != cudaSuccess || captured.graph == nullptr) {
     (void)cudaGetLastError();
+    if (record_cuda_graph) perf::state().record_graph_off(perf::k_off_capture_failed);
     return {GraphReplay::fallback, cudaGetErrorName(end_err)};
+  }
+
+  std::size_t raw_nodes = 0;
+  if (cudaGraphGetNodes(captured.graph, nullptr, &raw_nodes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    raw_nodes = 0;
   }
 
   detail::GraphExecHandle exec_guard;
   const cudaError_t inst_err = cudaGraphInstantiate(&exec_guard.exec, captured.graph, 0);
   if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
     (void)cudaGetLastError();
+    if (record_cuda_graph) perf::state().record_graph_off(perf::k_off_capture_failed);
     return {GraphReplay::fallback, cudaGetErrorName(inst_err)};
   }
 
-  auto& inserted = cache.insert(key, exec_guard.exec, make_payload());
+  const std::size_t pdl_after = perf::state().pdl.launches.load(std::memory_order_acquire);
+  const std::size_t pdl_delta = pdl_after >= pdl_before ? (pdl_after - pdl_before) : 0;
+  auto& inserted = cache.insert(key, exec_guard.exec, make_payload(), static_cast<int>(raw_nodes), pdl_delta);
   const cudaGraphExec_t exec = exec_guard.release();
   CUDA_CHECK(cudaGraphLaunch(exec, stream));
+  pdl_rollback.dismiss();
+  if (record_cuda_graph) perf::state().record_graph_capture(inserted.node_count);
   if (out_entry) *out_entry = &inserted;
   return {GraphReplay::captured, nullptr};
 }
 
 template <class Key, class Payload, std::size_t MaxEntries, class WarmKey, std::size_t MaxWarmShapes, class RunFn>
 GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKey, MaxWarmShapes>& cache,
-                                     const Key& key, cudaStream_t stream, RunFn&& run_capture) {
-  return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture), [] { return Payload{}; });
+                                     const Key& key, cudaStream_t stream, RunFn&& run_capture,
+                                     bool record_cuda_graph = true) {
+  return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture), [] { return Payload{}; },
+                           static_cast<GraphCacheEntry<Key, Payload>**>(nullptr), record_cuda_graph);
 }
 
 }

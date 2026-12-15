@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/safetensors.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "test_gpu_utils.h"
 
@@ -140,6 +141,7 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
       require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
     }
   } else {
+    require(gpu::read(0).cc < 86, "multiply_swiglu_quantize g=256 must be supported on sm_86+");
     std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < %d B)\n",
                 int(linear::int4::k_swiglu_quant256_smem_bytes));
   }

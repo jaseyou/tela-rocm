@@ -53,7 +53,7 @@ struct ConfigurePlan {
 class RelayVsrPipeline final : public engine::Pipeline {
  public:
   RelayVsrPipeline() = default;
-  ~RelayVsrPipeline() noexcept override { release_vram_impl(); }
+  ~RelayVsrPipeline() noexcept override { release_vram_impl(nullptr); }
 
   engine::ModelSpec spec() const override {
     engine::ModelSpec ms;
@@ -140,12 +140,12 @@ class RelayVsrPipeline final : public engine::Pipeline {
       return;
     }
 
-    release_vram_impl();
+    release_vram_impl(stream);
     configured_ = false;
     bool committed = false;
     ScopeGuard rollback([&] {
       if (!committed) {
-        release_vram_impl();
+        release_vram_impl(stream);
         configured_ = false;
       }
     });
@@ -205,7 +205,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
     std::size_t peak_vram = 0;
-    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes()); };
+    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes(device_)); };
 
     engine::ProgressMeta pm{
         .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
@@ -233,20 +233,23 @@ class RelayVsrPipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     throw_if_cancelled(cancel_flag_);
-    const auto t_samp0 = Clock::now();
-    pm.stage_ms = 0.0;
-    emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
-
     if (vae_.is_loaded() &&
         (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
                             vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20)))
       vae_.release_vram();
     if (!dit_.is_loaded()) {
+      const auto t_load0 = Clock::now();
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(std::move(dit_st), arch_, target_format_, vram_budget_bytes_, spill_dir_, stream);
+      res.restore_ms += elapsed_ms(t_load0);
+      sample_peak();
     }
     pm.resident_blocks = dit_.resident_blocks();
     const int streamed_blocks = arch_.depth - dit_.resident_blocks();
+
+    const auto t_samp0 = Clock::now();
+    pm.stage_ms = 0.0;
+    emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     const std::size_t z0_elems = std::size_t(k_frames) * h_lat * w_lat * arch_.out_channels;
     std::vector<__nv_bfloat16> z0_host(z0_elems);
@@ -296,6 +299,9 @@ class RelayVsrPipeline final : public engine::Pipeline {
       emit_progress(fn, ctx, TELA_STAGE_STEP_X0, 0, 1, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
     }
 
+    res.sample_ms = elapsed_ms(t_samp0);
+    pm.dit_ms = res.sample_ms;
+
     std::error_code vae_ec;
     const std::size_t vae_file_bytes =
         fs::is_regular_file(vae_path_, vae_ec) ? static_cast<std::size_t>(fs::file_size(vae_path_, vae_ec)) : 0;
@@ -305,11 +311,9 @@ class RelayVsrPipeline final : public engine::Pipeline {
     } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < vae_need) {
       if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
         dit_.release_vram();
-      else
-        dit_.free_vram(stream);
+      else if (dit_.free_vram(stream))
+        perf::state().record_heap_park("vae_vram");
     }
-    res.sample_ms = elapsed_ms(t_samp0);
-    pm.dit_ms = res.sample_ms;
 
     throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
@@ -346,20 +350,28 @@ class RelayVsrPipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
     pm.stage_ms = total_ms;
     emit_progress(fn, ctx, TELA_STAGE_DONE, 1, 1, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
-    perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms, total_ms);
+    perf::state().emit({
+        .streamed_blocks = streamed_blocks,
+        .total_blocks = arch_.depth,
+        .cc = cc_,
+        .enc_ms = res.encode_ms,
+        .dit_ms = res.sample_ms,
+        .vae_ms = res.decode_ms,
+        .total_ms = total_ms,
+        .load_ms = res.restore_ms,
+        .peak_vram_bytes = peak_vram,
+    });
     return res;
   }
 
   void free_vram(cudaStream_t stream) override {
     gpu::DeviceGuard dg(device_);
+    if (stream) gpu::sync_setup(stream);
     dit_.free_vram(stream);
     vae_.release_vram();
   }
 
-  void release_vram(cudaStream_t stream) noexcept override {
-    (void)stream;
-    release_vram_impl();
-  }
+  void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
 
   std::size_t vram_mapped_bytes() const noexcept override {
     return dit_.vram_mapped_bytes() + vae_.vram_mapped_bytes();
@@ -375,8 +387,9 @@ class RelayVsrPipeline final : public engine::Pipeline {
   }
 
  private:
-  void release_vram_impl() noexcept {
+  void release_vram_impl(cudaStream_t stream) noexcept {
     gpu::NothrowDeviceGuard dg(device_);
+    if (stream) gpu::drain_teardown(stream);
     dit_.release_vram();
     vae_.release_vram();
   }

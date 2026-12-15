@@ -23,7 +23,11 @@ void reserve_one(std::vector<T>& table) {
   if (table.size() == table.capacity()) table.reserve(std::max<std::size_t>(1, 2 * table.size()));
 }
 
+#if defined(TELA_ROCM)
+constexpr std::size_t k_bounce_min_bytes = 0;
+#else
 constexpr std::size_t k_bounce_min_bytes = std::size_t(4) << 20;
+#endif
 
 #if defined(TELA_ROCM)
 void check_driver(hipError_t result, const char* what, int device = -1) {
@@ -763,13 +767,15 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
         spill_device_range(target_mapped, snap_bytes, reinterpret_cast<const void*>(base_ + target_mapped), stream);
       } else {
         const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
+        const auto span_is_pinned = [&](std::size_t off, std::size_t len) noexcept {
+          return host_->is_pinned() && off >= host_pin_from_ && (off + len) <= host_pin_end_;
+        };
         bool need_bounce = false;
-        if (!host_->is_pinned()) {
-          for (const Copy& copy : copies) {
-            if (!copy.file && copy.bytes >= k_bounce_min_bytes) {
-              need_bounce = true;
-              break;
-            }
+        for (const Copy& copy : copies) {
+          if (!copy.file && !span_is_pinned(target_mapped + copy.offset, copy.bytes) &&
+              copy.bytes >= k_bounce_min_bytes) {
+            need_bounce = true;
+            break;
           }
         }
         PinnedUploader* d2h_up = uploader_.get();
@@ -782,7 +788,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
           if (copy.file) continue;
           const std::size_t abs_off = target_mapped + copy.offset;
           host_->commit(abs_off, copy.bytes);
-          if (d2h_up && !host_->is_pinned() && copy.bytes >= k_bounce_min_bytes) {
+          if (d2h_up && !span_is_pinned(abs_off, copy.bytes) && copy.bytes >= k_bounce_min_bytes) {
             d2h_up->download(host_->data() + abs_off, reinterpret_cast<const void*>(base_ + abs_off), copy.bytes, stream);
           } else {
             CUDA_CHECK(cudaMemcpyAsync(host_->data() + abs_off, reinterpret_cast<const void*>(base_ + abs_off),
@@ -818,10 +824,12 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
         at += sizes_[i];
       }
       if (copy_bytes > 0) {
+        const bool range_pinned =
+            host_->is_pinned() && old_mapped >= host_pin_from_ && (old_mapped + copy_bytes) <= host_pin_end_;
         if (uploader_) {
           for (const Copy& copy : sources(old_mapped, copy_bytes))
             uploader_->upload_streamed(reinterpret_cast<void*>(base_ + old_mapped + copy.offset), copy, stream);
-        } else if (!host_->is_pinned() && copy_bytes >= k_bounce_min_bytes) {
+        } else if (!range_pinned && copy_bytes >= k_bounce_min_bytes) {
           PinnedUploader uploader("heap_restore", PinnedUploader::k_default_slot_bytes);
           uploader.upload(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes, stream);
           uploader.drain();

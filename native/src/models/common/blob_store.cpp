@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "models/common/quantize.h"
 
 #include <algorithm>
@@ -107,8 +108,10 @@ void BlobStore::store(std::string_view key_hex, std::span<const std::byte> paylo
   } catch (const std::exception&) {
     std::error_code ec;
     fs::remove(tmp_path, ec);
-    if (!skip_logged_.exchange(true, std::memory_order_acq_rel))
-      log("[tela:perf]", std::format("event=blob_store_skip reason=write_failed dir={}", dir_.string()));
+    if (!skip_logged_.exchange(true, std::memory_order_acq_rel)) {
+      perf::state().note("blob_store_skip", "write_failed");
+      log("blob_store", std::format("skip write_failed dir={}", dir_.string()));
+    }
     return;
   }
   evict_over_cap(final_path);
