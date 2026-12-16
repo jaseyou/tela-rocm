@@ -543,7 +543,7 @@ struct RocmDecAttnSmem {
 
 __global__ void __launch_bounds__(256, 2)
 attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restrict__ bf16_out) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
   constexpr bool kGfx12 = true;
 #else

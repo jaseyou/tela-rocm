@@ -39,7 +39,11 @@
   - **`Krea 2` (`tela_krea2`, community extension):** 8-step Flow-Matching DiT (`INT8 ConvRot`), `Qwen3-VL 4B` (`BF16`/`INT8`) encoder, `WanVAE 2.1` 16-ch 8× RGB (`51.37 dB` roundtrip PSNR, `0.72 s` tiled 2K VAE), and online LoRA merging (`RetroAnime`, `SoftWatercolor`, etc.).
   - **`Ideogram 4.6-dev` (`v0.5.21` upstream port):** 12-step Flow-Matching DiT + `Qwen3-VL 8B` + `Flux.2` VAE + dynamic resolution `Ideogram4Scheduler` (`12.68 GiB` VRAM on 7900 XTX).
   - **`MiniMax-H3-Image`:** Full `INT8` & `W4A8` T2I, 0–3 reference editing, masked inpainting, and `RelayVSR ×2` upscaling (`9.22 s` on R9700).
-  - **Shared Image Infrastructure (`tela_image_common`):** Unified `d=128` tiled Flash Attention (`attn_d128.cu`, MHA/GQA/batch/block-causal/dual-segment KV) + dual-mode `WanImageVae` (`qwen21_wan22` & `wan21_16ch`) + automatic engine auto-detection in `registry.cpp` and ready-to-use presets in `native/presets/`.
+  - **Shared Image Infrastructure (`tela_image_common`):** Unified `d=128` native RDNA 3/3.5/4 `v_wmma` Flash Attention (`attn_d128.cu`, MHA/GQA/batch/block-causal/dual-segment KV) + dual-mode `WanImageVae` (`qwen21_wan22` & `wan21_16ch`) + automatic engine auto-detection in `registry.cpp` and ready-to-use presets in `native/presets/`.
+  - **Native Zero-Shuffle RDNA 3 / 3.5 / 4 Hardware `v_wmma` Image Attention (`attn_d128.cu` & `attn_d256.cu`) + Portability Fixes:**
+    - `attn_d128_rocm_kernel` (`Qwen-Image 2.1` & `Krea 2`, `Br=128, Bc=64`, software-pipelined KV loads, 0-bank-conflict online V transpose): cuts cross-lane shuffles from `1,186 → 2` on `gfx1201`, achieves **`0` VGPR spills / `0 B` scratch** on **both** `gfx1201` and `gfx1100` (`254 VGPR`), and delivers **`2.01×–5.61×` DiT speedup** (`Qwen-Image 2.1` `2048×2048` on R9700: `192.20 s → 34.23 s`, **`5.61×`**, `PSNR = 42.34 dB`; on 7900 XTX: `130.05 s → 36.30 s`, **`3.58×`**, `PSNR = 38.37 dB`; `--ref` edit on R9700: `26.21 s → 6.19 s`, **`4.23×`**, `PSNR = 44.53 dB`; `Krea 2` `2048×1152` on R9700: `70.36 s → 17.53 s`, **`4.01×`**).
+    - `attn_d256_rocm_f16_kernel` (`Ideogram 4.6-dev`, `Br=64, Bc=32`, full FP32 accumulation, 0-bank-conflict V transpose): cuts spills from `153–159` (`584–620 B`) down to `13–28` (`56–116 B`), speeding up 7900 XTX 12-step DiT **`3.25×`** (`43.44 s → 13.37 s`, total `49.28 s → 17.91 s`, `PSNR = 41.64 dB`, `MAD = 0.146`).
+    - Added **RDNA 3.5 (`gfx1150`–`gfx1153`, e.g., Strix Halo)** to all 20 hardware `v_wmma` guards and `profile.cpp` (`cc == 115`), and fixed `vram.cpp` (`self_used_bytes()` / `is_unified_memory()`) under `TELA_ROCM` so ROCm GPUs and unified-memory APUs report accurate `peak_vram` instead of probing `libcuda.so.1`.
 
 - **Native Dual-Generation RDNA 3 / RDNA 4 Hardware WMMA Kernels (`gfx1100` & `gfx1201`):**
   - Zero-Python C++20 / HIP single binary with a self-contained ROCm compatibility layer (`native/compat/rocm/`).
@@ -63,7 +67,7 @@
 |---|---|---|---|
 | **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **Fully Verified** | All L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2/×4`, `SeedVR2 7B/7B-sharp`, `SelfLift 3D`, `--dial`, `--controlnet`, `--audio` lock, `tela serve` |
 | **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **Fully Verified** | All core L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `tela serve` |
-| **RDNA 4 / 3 siblings** (`gfx1200`, `gfx1101`, `gfx1102`) | — | Expected to work | Same ISA code paths; pass `-DTELA_ROCM_ARCHS=...` |
+| **RDNA 4 / 3 / 3.5 siblings** (`gfx1200`, `gfx1101`, `gfx1102`, `gfx1150`–`gfx1153`) | — | Expected to work | Same hardware `v_wmma` ISA & unified-memory paths; pass `-DTELA_ROCM_ARCHS=...` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **Not verified** | Currently unsupported / untested |
 
 - **OS:** Linux (`x86_64`) only — **Windows has not been built or tested**; upstream Windows / NVIDIA CUDA install scripts and GitHub Actions workflows have been removed from this fork.
@@ -112,7 +116,7 @@ Quick CLI examples for the new `v0.5.21` image engines (checkpoints auto-detecte
 ```bash
 export COMFYUI_MODELS=/path/to/ComfyUI/models
 
-# 1. Qwen-Image 2.1 Turbo (8 steps, 1024x1024, ~19s / 12.25 GiB on 7900 XTX)
+# 1. Qwen-Image 2.1 Turbo (8 steps, 1024x1024, ~12.6s / 12.31 GiB on 7900 XTX)
 ./build-rocm/tela render \
   --checkpoint qwen_image_2.1_turbo_int8_convrot.safetensors \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
@@ -130,7 +134,7 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   --prompt "Place the pocket watch on dark volcanic stone beside a porcelain espresso cup" \
   -o qwen21_edit.png
 
-# 3. Krea 2 Turbo (+ optional RetroAnime / SoftWatercolor LoRA)
+# 3. Krea 2 Turbo (+ optional RetroAnime / SoftWatercolor LoRA; ~11.8s 1K / ~25.4s 2K on R9700)
 ./build-rocm/tela render \
   --checkpoint krea2_turbo_int8_convrot.safetensors \
   --text-encoder qwen3vl_4b_int8_convrot.safetensors \
@@ -140,7 +144,7 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   --prompt "1990s cel-shaded anime twilight overlook, girl standing beside red scooter" \
   -o krea2_anime.png
 
-# 4. Ideogram 4.6-dev (12 steps, crisp typography, 12.68 GiB on 7900 XTX)
+# 4. Ideogram 4.6-dev (12 steps, crisp typography, ~17.9s / 12.70 GiB on 7900 XTX)
 ./build-rocm/tela render \
   --checkpoint ideogram46_dev_int8_convrot.safetensors \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
@@ -196,10 +200,31 @@ All tests below were executed on Linux `x86_64` on **AMD Radeon AI PRO R9700 (`g
   <sub><b>`Krea 2`, `Ideogram 4.6-dev` &amp; `MiniMax-H3-Image` (`v0.5.21`, `PF_DELTA = 0`):</b> Cross-GPU Krea 2 Turbo, RetroAnime &amp; SoftWatercolor LoRAs, 2048×1152 tiled VAE, Ideogram 4.6-dev (`"TELA 0.5.21"`), and H3-Image regression check.</sub>
 </p>
 
+#### 0b. Native Zero-Shuffle `v_wmma` Image Attention (`attn_d128` & `attn_d256`) Fixed-Seed A/B (`PF_DELTA = 0`)
+
+Replacing the CUDA-emulated `mma.cuh` shuffle paths in `attn_d128.cu` and `attn_d256.cu` with native zero-shuffle RDNA 3/3.5/4 `v_wmma` kernels (`TELA_ROCM_ATTN128_LEGACY=1` / `TELA_ROCM_ATTN256_LEGACY=1` available for A/B toggle; verified `cos = 0.999997–0.999998`, `mean_err = 3.17e-5` vs FP32 reference across GQA/batch/causal-prefix shapes) yields **2.01×–5.61× DiT speedup** on both GPUs:
+
+| GPU (Arch) | Engine &amp; Workload (`seed=42`, `INT8`) | Legacy DiT / Total | **Native `v_wmma` DiT / Total** | **DiT Speedup** | Fixed-Seed Parity / VRAM |
+|---|---|---:|---:|---:|---|
+| **R9700** (`gfx1201`) | `Qwen-Image 2.1` `1024×1024`, 10 steps (`CFG=1`) | `14.86 s` / `24.38 s` | **`4.67 s`** / **`12.31 s`** | **`3.18×`** (`−68.6%`) | `PSNR = 30.69 dB` / `12.91 GiB` |
+| **R9700** (`gfx1201`) | `Qwen-Image 2.1` `--ref` Edit `1024×1024`, 10 steps | `26.21 s` / `36.40 s` | **`6.19 s`** / **`15.10 s`** | **`4.23×`** (`−76.4%`) | **`PSNR = 44.53 dB`** (`MAD 0.91`) / `14.92 GiB` |
+| **R9700** (`gfx1201`) | `Qwen-Image 2.1` `2048×2048`, 10 steps (`CFG=1`) | `192.20 s` / `201.03 s` | **`34.23 s`** / `65.80 s`* | **`5.61×`** (`−82.2%`) | **`PSNR = 42.34 dB`** (`MAD 1.13`) / `12.16 GiB` |
+| **R9700** (`gfx1201`) | `Krea 2 Turbo` `1024×1024`, 8 steps | `17.31 s` / `24.53 s` | **`6.65 s`** / **`11.80 s`** | **`2.60×`** (`−61.6%`) | `peak_vram = 16.43 GiB` *(fixed)* |
+| **R9700** (`gfx1201`) | `Krea 2 Turbo` `2048×1152`, 8 steps | `70.36 s` / `77.45 s` | **`17.53 s`** / **`25.40 s`** | **`4.01×`** (`−75.1%`) | `3.05×` total / `18.22 GiB` |
+| **7900 XTX** (`gfx1100`) | `Qwen-Image 2.1 Turbo` `1024×1024`, 8 steps | `11.68 s` / `18.76 s` | **`5.81 s`** / **`12.65 s`** | **`2.01×`** (`−50.3%`) | `1.48×` total / `12.31 GiB` |
+| **7900 XTX** (`gfx1100`) | `Qwen-Image 2.1 Turbo` `2048×2048`, 8 steps | `130.05 s` / `146.26 s` | **`36.30 s`** / **`52.53 s`** | **`3.58×`** (`−72.1%`) | **`PSNR = 38.37 dB`** (`MAD 1.11`) / `11.55 GiB` |
+| **7900 XTX** (`gfx1100`) | `Ideogram 4.6-dev` `1024×1024`, 12 steps | `43.44 s` / `49.28 s` | **`13.37 s`** / **`17.91 s`** | **`3.25×`** (`−69.2%`) | **`PSNR = 41.64 dB`** (`MAD 0.146`) / `12.70 GiB` |
+
+<sub>*In the `R9700` `2048×2048` native run, text-encoder cold disk read spiked (`enc=27.50 s`, `vae=2.68 s`); excluding disk I/O jitter, DiT alone dropped by `157.97 s` (`5.61×`).</sub>
+
 #### 1. Kernel ELF Audit (`v_wmma` Instructions, LDS & Register Spills)
 
-| Kernel Object | Arch | Path / Variant | `v_wmma` Count | LDS Bytes (`< 64 KB`) | VGPRs | Before (Scalar) Spills / Scratch | After (`v0.5.20` WMMA) Spills / Scratch | Spill Δ |
+| Kernel Object | Arch | Path / Variant | `v_wmma` Count | LDS Bytes (`< 64 KB`) | VGPRs | Before (Emulated/Scalar) Spills / Scratch | After (Native WMMA) Spills / Scratch | Spill Δ |
 |---|---|---|---:|---:|---:|---:|---:|---:|
+| `attn_d128.cu.o` | `gfx1201` | Native `Br=128, Bc=64` (`Q` in regs) | `64` (`2` shfl) | `16,384 B` | `254` | `45` / `184 B` (`1,186` shfl) | **`0` / `0 B`** | **`−100%`** |
+| `attn_d128.cu.o` | `gfx1100` | Native `Br=128, Bc=64` (`Q` in LDS) | `64` | `49,152 B` | `254` | `45` / `184 B` (`1,186` shfl) | **`0` / `0 B`** | **`−100%`** |
+| `attn_d256.cu.o` | `gfx1201` | Native `Br=64, Bc=32` (`FP32` acc) | `64` (`2` shfl) | `49,152 B` | `256` | `153` / `584 B` | **`28` / `116 B`** | **`−81.7%`** |
+| `attn_d256.cu.o` | `gfx1100` | Native `Br=64, Bc=32` (`FP32` acc) | `64` | `49,152 B` | `256` | `159` / `620 B` | **`13` / `56 B`** | **`−91.8%`** |
 | `w4a8_swiglu.cu.o` | `gfx1201` | Fused SwiGLU-Quant (`kBM=64`) | `548` | `49,408 B` | `251–252` | `475` / `1,552 B` | **`0` / `0 B`** | **`−100%`** |
 | `w4a8_swiglu.cu.o` | `gfx1100` | Fused SwiGLU-Quant (`kBM=64`) | `548` | `49,408 B` | `237–238` | `475` / `1,552 B` | **`0` / `0 B`** | **`−100%`** |
 | `w4a8_gemm.cu.o` | `gfx1201` | Hot (`rank=32/0`, `n=15`) | `1,360` | `40,960 B` | `256` | `1,314` / `3,632 B` | **`80` / `324 B`** | **`−93.9%`** |
@@ -365,7 +390,11 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
   - **`Krea 2`（`tela_krea2`，社区扩展）：** 原生 8 步 Flow-Matching DiT（`INT8 ConvRot`）+ `Qwen3-VL 4B`（`BF16`/`INT8`）+ `WanVAE 2.1` 16 通道 8× RGB（回环 **`PSNR = 51.37 dB`**，`2048×1152` 分块 VAE 仅 `0.72 s`），支持运行时在线合并 `RetroAnime`、`SoftWatercolor` 等多路 LoRA。
   - **`Ideogram 4.6-dev`（同步上游 `v0.5.21`）：** 12 步 Flow-Matching DiT + `Qwen3-VL 8B` + `Flux.2` VAE + 动态分辨率 `Ideogram4Scheduler`（7900 XTX 峰值 `12.68 GiB`）。
   - **`MiniMax-H3-Image`：** 完整 `INT8` / `W4A8` 文生图、0–3 图参考融合、蒙版局部重绘与 `RelayVSR ×2` 静图超分（R9700 回归实测 `9.22 s`）。
-  - **共享图像基础层（`tela_image_common`）：** 统一 `d=128` 分块 Flash Attention（`attn_d128.cu`，支持 MHA/GQA/批处理/块因果/双段 KV）与双模式 `WanImageVae`（`qwen21_wan22` / `wan21_16ch`），并在 `registry.cpp` 完成自动权重识别及 `native/presets/` 开箱预设。
+  - **共享图像基础层（`tela_image_common`）：** 统一 `d=128` 原生 RDNA 3/3.5/4 `v_wmma` Flash Attention（`attn_d128.cu`，支持 MHA/GQA/批处理/块因果/双段 KV）与双模式 `WanImageVae`（`qwen21_wan22` / `wan21_16ch`），并在 `registry.cpp` 完成自动权重识别及 `native/presets/` 开箱预设。
+  - **图像注意力原生零重排 `v_wmma` 重构（`attn_d128.cu` & `attn_d256.cu`）与外卡兼容修复：**
+    - `attn_d128_rocm_kernel`（`Qwen-Image 2.1` & `Krea 2`，`Br=128, Bc=64`、KV 软件流水预取、零存储体冲突在线 V 转置）：`gfx1201` 跨道洗牌由 `1,186` 条骤降至 `2` 条，双代架构 **`gfx1201` 与 `gfx1100` 均达成 `0` 溢栈 / `0 B` 私有栈（`254 VGPR`）**，实测 DiT 提速 **`2.01×–5.61×`**（`R9700` `Qwen-Image 2.1` `2048×2048`：`192.20 s → 34.23 s`、**`5.61×`**、`PSNR = 42.34 dB`；`--ref` 编辑：`26.21 s → 6.19 s`、**`4.23×`**、`PSNR = 44.53 dB`；`Krea 2` `2048×1152`：`70.36 s → 17.53 s`、**`4.01×`**；`7900 XTX` `Qwen-Image 2.1` `2048×2048`：`130.05 s → 36.30 s`、**`3.58×`**、`PSNR = 38.37 dB`）。
+    - `attn_d256_rocm_f16_kernel`（`Ideogram 4.6-dev`，`Br=64, Bc=32`、全 FP32 累加、零冲突 V 转置）：溢栈由 `153–159` 次（`584–620 B`）大降 `81.7%–91.8%` 至 `13–28` 次（`56–116 B`），`7900 XTX` 12 步 DiT 提速 **`3.25×`**（`43.44 s → 13.37 s`，全流程 `49.28 s → 17.91 s`，`PSNR = 41.64 dB`，`MAD = 0.146`）。
+    - 全仓 20 处 RDNA 3 硬件 `v_wmma` 宏守卫及 `profile.cpp`（`cc == 115`）补齐 **RDNA 3.5（`gfx1150`–`gfx1153`，如 Strix Halo）** 放行，并修复 `vram.cpp` 在 `TELA_ROCM` 下跳过 `libcuda.so.1` 探测，恢复 ROCm 独立显卡与统一内存 APU 的真实 `peak_vram` 统计。
 
 - **双代 AMD RDNA 3 / RDNA 4 原生硬件 `v_wmma` 算子（`gfx1100` & `gfx1201`）：**
   - 零 Python 依赖的 C++20 / HIP 单二进制引擎，兼容层位于 `native/compat/rocm/`。
@@ -389,7 +418,7 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 |---|---|---|---|
 | **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **全栈验证通过** | 全部 L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2/×4`、`SeedVR2 7B/7B-sharp`、`SelfLift 3D`、`--dial`、`--controlnet`、`--audio` 局部锁、`tela serve` |
 | **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **全栈验证通过** | 全部核心 L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2`、`tela serve` |
-| **RDNA 4 / 3 同族** (`gfx1200`, `gfx1101`, `gfx1102`) | — | 理论支持（未实机验证） | 同代指令路径，构建时调整 `-DTELA_ROCM_ARCHS` |
+| **RDNA 4 / 3 / 3.5 同族** (`gfx1200`, `gfx1101`, `gfx1102`, `gfx1150`–`gfx1153`) | — | 理论支持（未实机验证） | 已接入同代硬件 `v_wmma` 守卫与统一内存探测，构建时调整 `-DTELA_ROCM_ARCHS` |
 | **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **未验证 / 不在当前范围** | 暂未实测 |
 
 - **操作系统：** 仅限 Linux（`x86_64`）——**未在 Windows 上做过构建或测试**，已移除上游 Windows / CUDA 安装脚本与自动构建工作流。
@@ -505,10 +534,31 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   <sub><b>`Krea 2`、`Ideogram 4.6-dev` 与 `MiniMax-H3-Image` 双卡实拍（`v0.5.21`，`PF_DELTA = 0`）：</b>跨卡 Krea 2 Turbo、RetroAnime / SoftWatercolor LoRA、`2048×1152` 分块 VAE、Ideogram 4.6-dev 海报（`"TELA 0.5.21"`）与 H3-Image 回归。</sub>
 </p>
 
+#### 0b. 图像注意力原生零重排 `v_wmma` 核（`attn_d128` & `attn_d256`）双卡同种子提速对拍（`PF_DELTA = 0`）
+
+将 `attn_d128.cu` 与 `attn_d256.cu` 中基于 `mma.cuh` 跨道洗牌的模拟路径替换为原生 RDNA 3/3.5/4 `v_wmma` 内核（保留 `TELA_ROCM_ATTN128_LEGACY=1` / `TELA_ROCM_ATTN256_LEGACY=1` 一键回切开关；真实生产形状对拍 FP32 黄金参考 `cos = 0.999997–0.999998`、`mean_err = 3.17e-5`），双卡三引擎 DiT 提速达 **`2.01×–5.61×`**：
+
+| 测试显卡（架构） | 引擎与负载（`seed=42`, `INT8`） | 旧核 DiT / 总耗时 | **新原生核 DiT / 总耗时** | **DiT 提速比** | 同种子精度 / 峰值显存 |
+|---|---|---:|---:|---:|---|
+| **R9700** (`gfx1201`) | `Qwen-Image 2.1` `1024×1024`, 10 步 (`CFG=1`) | `14.86 s` / `24.38 s` | **`4.67 s`** / **`12.31 s`** | **`3.18×`**（`−68.6%`） | `PSNR = 30.69 dB` / `12.91 GiB` |
+| **R9700** (`gfx1201`) | `Qwen-Image 2.1` `--ref` 编辑 `1024×1024`, 10 步 | `26.21 s` / `36.40 s` | **`6.19 s`** / **`15.10 s`** | **`4.23×`**（`−76.4%`） | **`PSNR = 44.53 dB`**（`MAD 0.91`）/ `14.92 GiB` |
+| **R9700** (`gfx1201`) | `Qwen-Image 2.1` `2048×2048`, 10 步 (`CFG=1`) | `192.20 s` / `201.03 s` | **`34.23 s`** / `65.80 s`* | **`5.61×`**（`−82.2%`） | **`PSNR = 42.34 dB`**（`MAD 1.13`）/ `12.16 GiB` |
+| **R9700** (`gfx1201`) | `Krea 2 Turbo` `1024×1024`, 8 步 | `17.31 s` / `24.53 s` | **`6.65 s`** / **`11.80 s`** | **`2.60×`**（`−61.6%`） | `peak_vram = 16.43 GiB` *（已恢复上报）* |
+| **R9700** (`gfx1201`) | `Krea 2 Turbo` `2048×1152`, 8 步 | `70.36 s` / `77.45 s` | **`17.53 s`** / **`25.40 s`** | **`4.01×`**（`−75.1%`） | 全流程 `3.05×` / `18.22 GiB` |
+| **7900 XTX** (`gfx1100`) | `Qwen-Image 2.1 Turbo` `1024×1024`, 8 步 | `11.68 s` / `18.76 s` | **`5.81 s`** / **`12.65 s`** | **`2.01×`**（`−50.3%`） | 全流程 `1.48×` / `12.31 GiB` |
+| **7900 XTX** (`gfx1100`) | `Qwen-Image 2.1 Turbo` `2048×2048`, 8 步 | `130.05 s` / `146.26 s` | **`36.30 s`** / **`52.53 s`** | **`3.58×`**（`−72.1%`） | **`PSNR = 38.37 dB`**（`MAD 1.11`）/ `11.55 GiB` |
+| **7900 XTX** (`gfx1100`) | `Ideogram 4.6-dev` `1024×1024`, 12 步 | `43.44 s` / `49.28 s` | **`13.37 s`** / **`17.91 s`** | **`3.25×`**（`−69.2%`） | **`PSNR = 41.64 dB`**（`MAD 0.146`）/ `12.70 GiB` |
+
+<sub>*`R9700` `2048×2048` 新核轮次中文本编码器遇磁盘冷读波动（`enc=27.50 s`，`vae=2.68 s`）；单看 DiT 计算耗时直降 `157.97 s`（`5.61×`）。</sub>
+
 #### 1. 内核 ELF 寄存器与 LDS 静态审计
 
-| 目标文件 | 架构 | 内核路径 / 变体 | `v_wmma` 指令数 | LDS 占用（`< 64 KB`） | VGPR 数 | 重构前（标量）溢栈 / 私有栈 | 重构后（`v0.5.20`）溢栈 / 私有栈 | 溢栈降幅 |
+| 目标文件 | 架构 | 内核路径 / 变体 | `v_wmma` 指令数 | LDS 占用（`< 64 KB`） | VGPR 数 | 重构前（模拟/标量）溢栈 / 私有栈 | 重构后（原生 WMMA）溢栈 / 私有栈 | 溢栈降幅 |
 |---|---|---|---:|---:|---:|---:|---:|---:|
+| `attn_d128.cu.o` | `gfx1201` | 原生 `Br=128, Bc=64`（`Q` 驻寄存器） | `64`（`2` 洗牌） | `16,384 B` | `254` | `45` / `184 B`（`1,186` 洗牌） | **`0` / `0 B`** | **`−100%`** |
+| `attn_d128.cu.o` | `gfx1100` | 原生 `Br=128, Bc=64`（`Q` 驻 LDS） | `64` | `49,152 B` | `254` | `45` / `184 B`（`1,186` 洗牌） | **`0` / `0 B`** | **`−100%`** |
+| `attn_d256.cu.o` | `gfx1201` | 原生 `Br=64, Bc=32`（`FP32` 累加） | `64`（`2` 洗牌） | `49,152 B` | `256` | `153` / `584 B` | **`28` / `116 B`** | **`−81.7%`** |
+| `attn_d256.cu.o` | `gfx1100` | 原生 `Br=64, Bc=32`（`FP32` 累加） | `64` | `49,152 B` | `256` | `159` / `620 B` | **`13` / `56 B`** | **`−91.8%`** |
 | `w4a8_swiglu.cu.o` | `gfx1201` | 融合 SwiGLU-Quant（`kBM=64`） | `548` | `49,408 B` | `251–252` | `475` / `1,552 B` | **`0` / `0 B`** | **`−100%`** |
 | `w4a8_swiglu.cu.o` | `gfx1100` | 融合 SwiGLU-Quant（`kBM=64`） | `548` | `49,408 B` | `237–238` | `475` / `1,552 B` | **`0` / `0 B`** | **`−100%`** |
 | `w4a8_gemm.cu.o` | `gfx1201` | 生产热路径（`rank=32/0`, `n=15`） | `1,360` | `40,960 B` | `256` | `1,314` / `3,632 B` | **`80` / `324 B`** | **`−93.9%`** |

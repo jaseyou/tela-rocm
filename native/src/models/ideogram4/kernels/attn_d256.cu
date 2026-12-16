@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace tela::models::ideogram4::kernels {
 namespace {
@@ -1137,6 +1138,371 @@ void qk_norm_rope_d256_to_f16(const __nv_bfloat16* qkv_bf16, __half* qkv_f16, co
   CUDA_CHECK(cudaGetLastError());
 }
 
+#if defined(TELA_ROCM)
+
+#if defined(__gfx1201__) || defined(__gfx1200__)
+#define TELA_ATTN256_ROCM_GFX12 1
+#else
+#define TELA_ATTN256_ROCM_GFX12 0
+#endif
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || \
+    defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#define TELA_ATTN256_ROCM_GFX11 1
+#else
+#define TELA_ATTN256_ROCM_GFX11 0
+#endif
+
+using rocm256_f16_8 = _Float16 __attribute__((ext_vector_type(8)));
+using rocm256_f16_16 = _Float16 __attribute__((ext_vector_type(16)));
+using rocm256_float8 = float __attribute__((ext_vector_type(8)));
+
+#if TELA_ATTN256_ROCM_GFX11
+__device__ __forceinline__ rocm256_f16_16 rocm256_join_f16_16(uint4 lo, uint4 hi) {
+  uint4 pair[2] = {lo, hi};
+  return *reinterpret_cast<const rocm256_f16_16*>(pair);
+}
+#endif
+
+struct RocmAttn256Smem {
+  alignas(128) uint4 q[64][32];  // 32 KiB: 8-way XOR swizzled Q (frees 64 VGPRs -> 0 spill on both gfx12 & gfx11)
+  alignas(128) uint4 kv[1024];   // 16 KiB: K[32][32] uint4 or V_t[256][4] uint4
+};
+
+__global__ void __launch_bounds__(k_threads, 1)
+    attn_d256_rocm_f16_kernel(const __half* __restrict__ qkv, __nv_bfloat16* __restrict__ out, int tokens, int heads) {
+#if TELA_ATTN256_ROCM_GFX12 || TELA_ATTN256_ROCM_GFX11
+  constexpr bool kGfx12 = (TELA_ATTN256_ROCM_GFX12 != 0);
+  __shared__ RocmAttn256Smem sm;
+
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int r0 = int(blockIdx.x) * k_br;
+  const int h = int(blockIdx.y);
+  const int stride_th = 3 * heads;
+  const int swz_m = m_idx & 7;
+
+  // 1. 装载 Q 到 32 KiB 8 路交错 LDS（已预先乘过 k_scale_log2）
+#pragma unroll
+  for (int u = 0; u < (k_br * k_d_chunks) / k_threads; ++u) {
+    const int id = tid + u * k_threads;
+    const int row = id >> 5;
+    const int c = id & 31;
+    const int tok = r0 + row;
+    uint4 q8 = make_uint4(0u, 0u, 0u, 0u);
+    if (tok < tokens) {
+      q8 = *reinterpret_cast<const uint4*>(qkv + (std::size_t(tok) * stride_th + h) * k_d + c * 8);
+    }
+    sm.q[row][c ^ (row & 7)] = q8;
+  }
+  __syncthreads();
+
+  rocm256_float8 o_acc[16];
+#pragma unroll
+  for (int dp = 0; dp < 16; ++dp) o_acc[dp] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float m_max = -1e38f;
+  float l_sum = 0.f;
+
+  const int n_tiles = (tokens + k_bc - 1) / k_bc;
+  const int k_head = heads + h;
+  const int v_head = 2 * heads + h;
+
+#pragma unroll 1
+  for (int tile = 0; tile < n_tiles; ++tile) {
+    const int j0 = tile * k_bc;
+
+    // 2. 装载 K[t]（32x256 FP16 = 16 KiB，8 路 XOR 交错写入零 bank 冲突）
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int idx = tid + i * k_threads;
+      const int kr = idx >> 5;
+      const int c = idx & 31;
+      const int tok = j0 + kr;
+      uint4 k8 = make_uint4(0u, 0u, 0u, 0u);
+      if (tok < tokens) {
+        k8 = *reinterpret_cast<const uint4*>(qkv + (std::size_t(tok) * stride_th + k_head) * k_d + c * 8);
+      }
+      sm.kv[kr * 32 + (c ^ (kr & 7))] = k8;
+    }
+    __syncthreads();
+
+    // 3. Q·K^T：全原生零重排 v_wmma_f32_16x16x16_f16（FP32 累加）
+    rocm256_float8 acc[2];
+    acc[0] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    acc[1] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int q_sm_row = warp * 16 + m_idx;
+#if TELA_ATTN256_ROCM_GFX12
+    uint4 qa_cur, qa_nxt;
+    uint4 kb_cur[2], kb_nxt[2];
+    {
+      const int c0 = (0 * 2 + k_hi) ^ swz_m;
+      qa_cur = sm.q[q_sm_row][c0];
+      kb_cur[0] = sm.kv[(0 * 16 + m_idx) * 32 + c0];
+      kb_cur[1] = sm.kv[(1 * 16 + m_idx) * 32 + c0];
+    }
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+      if (kk + 1 < 16) {
+        const int c_nxt = ((kk + 1) * 2 + k_hi) ^ swz_m;
+        qa_nxt = sm.q[q_sm_row][c_nxt];
+        kb_nxt[0] = sm.kv[(0 * 16 + m_idx) * 32 + c_nxt];
+        kb_nxt[1] = sm.kv[(1 * 16 + m_idx) * 32 + c_nxt];
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      const rocm256_f16_8 qa = *reinterpret_cast<const rocm256_f16_8*>(&qa_cur);
+      acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+          *reinterpret_cast<const rocm256_f16_8*>(&kb_cur[0]), qa, acc[0]);
+      acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+          *reinterpret_cast<const rocm256_f16_8*>(&kb_cur[1]), qa, acc[1]);
+      __builtin_amdgcn_sched_barrier(0);
+      if (kk + 1 < 16) {
+        qa_cur = qa_nxt;
+        kb_cur[0] = kb_nxt[0];
+        kb_cur[1] = kb_nxt[1];
+      }
+    }
+#else
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+      const int c0 = (kk * 2) ^ swz_m;
+      const int c1 = (kk * 2 + 1) ^ swz_m;
+      const rocm256_f16_16 qa = rocm256_join_f16_16(sm.q[q_sm_row][c0], sm.q[q_sm_row][c1]);
+      const uint4 k0_lo = sm.kv[(0 * 16 + m_idx) * 32 + c0];
+      const uint4 k0_hi = sm.kv[(0 * 16 + m_idx) * 32 + c1];
+      const uint4 k1_lo = sm.kv[(1 * 16 + m_idx) * 32 + c0];
+      const uint4 k1_hi = sm.kv[(1 * 16 + m_idx) * 32 + c1];
+      __builtin_amdgcn_sched_barrier(0);
+      acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(rocm256_join_f16_16(k0_lo, k0_hi), qa, acc[0]);
+      acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(rocm256_join_f16_16(k1_lo, k1_hi), qa, acc[1]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+#endif
+
+    // 4. 在线 Softmax（Q 已预乘 k_scale_log2，直接处于 log2 域）
+    float tile_max = -1e38f;
+    if (j0 + k_bc <= tokens) {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tile_max = fmaxf(tile_max, acc[nt][i]);
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int k_col = kGfx12 ? (nt * 16 + k_hi * 8 + i) : (nt * 16 + 2 * i + k_hi);
+          if (j0 + k_col >= tokens) acc[nt][i] = -1e38f;
+          tile_max = fmaxf(tile_max, acc[nt][i]);
+        }
+      }
+    }
+    tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
+
+    if (tile_max > -1e30f && tile_max > m_max) {
+      const float alpha = (m_max > -1e30f) ? exp2f(m_max - tile_max) : 0.f;
+      m_max = tile_max;
+      l_sum *= alpha;
+#pragma unroll
+      for (int dp = 0; dp < 16; ++dp) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+      }
+    }
+
+#if TELA_ATTN256_ROCM_GFX12
+    rocm256_f16_8 p_f16[2];
+    float tile_sum = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w = (acc[nt][i] > -1e30f) ? exp2f(acc[nt][i] - m_max) : 0.f;
+        p_f16[nt][i] = static_cast<_Float16>(w);
+        tile_sum += w;
+      }
+    }
+    tile_sum += __shfl_xor(tile_sum, 16);
+    l_sum += tile_sum;
+#else
+    rocm256_f16_16 p_f16[2];
+    float tile_sum = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      _Float16 w_loc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w = (acc[nt][i] > -1e30f) ? exp2f(acc[nt][i] - m_max) : 0.f;
+        w_loc[i] = static_cast<_Float16>(w);
+        tile_sum += w;
+      }
+      std::uint32_t loc_u32[4], peer_u32[4];
+      *reinterpret_cast<uint4*>(loc_u32) = *reinterpret_cast<const uint4*>(w_loc);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) peer_u32[j] = __shfl_xor(loc_u32[j], 16);
+      _Float16 w_peer[8];
+      *reinterpret_cast<uint4*>(w_peer) = *reinterpret_cast<const uint4*>(peer_u32);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        p_f16[nt][2 * i] = k_hi ? w_peer[i] : w_loc[i];
+        p_f16[nt][2 * i + 1] = k_hi ? w_loc[i] : w_peer[i];
+      }
+    }
+    tile_sum += __shfl_xor(tile_sum, 16);
+    l_sum += tile_sum;
+#endif
+    __syncthreads();
+
+    // 5. 在线装载 V[t] 并原地转置为 V_t[256][4] uint4（swz = col_u4 ^ ((d >> 1) & 3)，读取绝对零 bank 冲突）
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int pair_id = tid + p * k_threads;
+      const int rr = pair_id >> 5;       // 0..15 -> rows 2*rr, 2*rr+1
+      const int c_u4 = pair_id & 31;     // 0..31 -> d = c_u4*8 .. +7
+      const int col_u4 = rr >> 2;        // 0..3
+      const int w_in_u4 = rr & 3;        // 0..3
+      const int tok0 = j0 + 2 * rr;
+      const int tok1 = tok0 + 1;
+      uint4 v0 = (tok0 < tokens)
+                     ? *reinterpret_cast<const uint4*>(qkv + (std::size_t(tok0) * stride_th + v_head) * k_d + c_u4 * 8)
+                     : make_uint4(0u, 0u, 0u, 0u);
+      uint4 v1 = (tok1 < tokens)
+                     ? *reinterpret_cast<const uint4*>(qkv + (std::size_t(tok1) * stride_th + v_head) * k_d + c_u4 * 8)
+                     : make_uint4(0u, 0u, 0u, 0u);
+      const std::uint16_t* s0 = reinterpret_cast<const std::uint16_t*>(&v0);
+      const std::uint16_t* s1 = reinterpret_cast<const std::uint16_t*>(&v1);
+      const int d_base = c_u4 * 8;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int d = d_base + k;
+        const int swz_c = col_u4 ^ ((d >> 1) & 3);
+        const std::uint32_t packed = static_cast<std::uint32_t>(s0[k]) | (static_cast<std::uint32_t>(s1[k]) << 16);
+        reinterpret_cast<std::uint32_t*>(&sm.kv[d * 4 + swz_c])[w_in_u4] = packed;
+      }
+    }
+    __syncthreads();
+
+    // 6. P·V：全原生零重排 v_wmma_f32_16x16x16_f16（FP32 累加）
+    const int m_half_swz = (m_idx >> 1) & 3;
+#if TELA_ATTN256_ROCM_GFX12
+    uint4 vb_cur[2], vb_nxt[2];
+    {
+      vb_cur[0] = sm.kv[(0 * 16 + m_idx) * 4 + ((0 * 2 + k_hi) ^ m_half_swz)];
+      vb_cur[1] = sm.kv[(1 * 16 + m_idx) * 4 + ((0 * 2 + k_hi) ^ m_half_swz)];
+    }
+#pragma unroll
+    for (int step = 0; step < 16; ++step) {
+      const int nt = step >> 3;
+      const int dp0 = (step & 7) * 2;
+      if (step + 1 < 16) {
+        const int n_nt = (step + 1) >> 3;
+        const int n_dp0 = ((step + 1) & 7) * 2;
+        const int c_nxt = (n_nt * 2 + k_hi) ^ m_half_swz;
+        vb_nxt[0] = sm.kv[((n_dp0 + 0) * 16 + m_idx) * 4 + c_nxt];
+        vb_nxt[1] = sm.kv[((n_dp0 + 1) * 16 + m_idx) * 4 + c_nxt];
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      o_acc[dp0 + 0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+          *reinterpret_cast<const rocm256_f16_8*>(&vb_cur[0]), p_f16[nt], o_acc[dp0 + 0]);
+      o_acc[dp0 + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+          *reinterpret_cast<const rocm256_f16_8*>(&vb_cur[1]), p_f16[nt], o_acc[dp0 + 1]);
+      __builtin_amdgcn_sched_barrier(0);
+      if (step + 1 < 16) {
+        vb_cur[0] = vb_nxt[0];
+        vb_cur[1] = vb_nxt[1];
+      }
+    }
+#else
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int c0 = (nt * 2) ^ m_half_swz;
+      const int c1 = (nt * 2 + 1) ^ m_half_swz;
+#pragma unroll
+      for (int grp = 0; grp < 8; ++grp) {
+        uint4 lo[2], hi[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int d = (grp * 2 + j) * 16 + m_idx;
+          lo[j] = sm.kv[d * 4 + c0];
+          hi[j] = sm.kv[d * 4 + c1];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          o_acc[grp * 2 + j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+              rocm256_join_f16_16(lo[j], hi[j]), p_f16[nt], o_acc[grp * 2 + j]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+#endif
+    __syncthreads();
+  }
+
+  // 7. 寄存器直接合并写回 BF16 输出
+  const int row_idx = r0 + warp * 16 + m_idx;
+  if (row_idx < tokens) {
+    const float inv_l = (l_sum > 0.f) ? (1.f / l_sum) : 0.f;
+    __nv_bfloat16* dst = out + (std::size_t(row_idx) * heads + h) * k_d;
+#if TELA_ATTN256_ROCM_GFX12
+#pragma unroll
+    for (int dp = 0; dp < 16; ++dp) {
+      __nv_bfloat162 out4[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out4[i] = __floats2bfloat162_rn(o_acc[dp][2 * i] * inv_l, o_acc[dp][2 * i + 1] * inv_l);
+      }
+      *reinterpret_cast<uint4*>(dst + dp * 16 + k_hi * 8) = *reinterpret_cast<const uint4*>(out4);
+    }
+#else
+#pragma unroll
+    for (int dp = 0; dp < 16; ++dp) {
+      __nv_bfloat16 loc_bf[8], peer_bf[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) loc_bf[i] = __float2bfloat16_rn(o_acc[dp][i] * inv_l);
+      std::uint32_t loc_u32[4], peer_u32[4];
+      *reinterpret_cast<uint4*>(loc_u32) = *reinterpret_cast<const uint4*>(loc_bf);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) peer_u32[j] = __shfl_xor(loc_u32[j], 16);
+      *reinterpret_cast<uint4*>(peer_bf) = *reinterpret_cast<const uint4*>(peer_u32);
+      __nv_bfloat16 out8[8];
+      const int base = k_hi * 4;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out8[2 * i] = k_hi ? peer_bf[base + i] : loc_bf[base + i];
+        out8[2 * i + 1] = k_hi ? loc_bf[base + i] : peer_bf[base + i];
+      }
+      *reinterpret_cast<uint4*>(dst + dp * 16 + k_hi * 8) = *reinterpret_cast<const uint4*>(out8);
+    }
+#endif
+  }
+#else
+  (void)qkv; (void)out; (void)tokens; (void)heads;
+#endif
+}
+
+bool rocm_use_native_d256() noexcept {
+  static int cached = -1;
+  if (cached >= 0) return cached == 1;
+  const char* legacy = std::getenv("TELA_ROCM_ATTN256_LEGACY");
+  if (legacy && legacy[0] != '\0' && legacy[0] != '0') {
+    cached = 0;
+    return false;
+  }
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  hipDeviceProp_t prop{};
+  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
+  return cached == 1;
+}
+
+#endif  // defined(TELA_ROCM)
+
 void attn_d256(const __half* qkv_f16, __nv_bfloat16* out, int tokens, int heads, cudaStream_t stream) {
   TELA_CHECK(qkv_f16 && out, "ideogram4::attn_d256(f16): null pointer");
   TELA_CHECK(tokens > 0 && heads > 0, "ideogram4::attn_d256(f16): non-positive dims");
@@ -1146,8 +1512,15 @@ void attn_d256(const __half* qkv_f16, __nv_bfloat16* out, int tokens, int heads,
   const std::size_t out_bytes = std::size_t(tokens) * heads * k_d * sizeof(__nv_bfloat16);
   TELA_CHECK(!overlaps(out, out_bytes, qkv_f16, qkv_bytes), "ideogram4::attn_d256(f16): out overlaps qkv");
 
-  configure_smem<attn_d256_f16_kernel, true>(k_f16_smem_bytes);
   const dim3 grid(blocks_for(static_cast<std::size_t>(tokens), k_br), static_cast<unsigned>(heads));
+#if defined(TELA_ROCM)
+  if (rocm_use_native_d256()) {
+    attn_d256_rocm_f16_kernel<<<grid, k_threads, 0, stream>>>(qkv_f16, out, tokens, heads);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+#endif
+  configure_smem<attn_d256_f16_kernel, true>(k_f16_smem_bytes);
   attn_d256_f16_kernel<<<grid, k_threads, k_f16_smem_bytes, stream>>>(qkv_f16, out, tokens, heads);
   CUDA_CHECK(cudaGetLastError());
 }

@@ -781,7 +781,7 @@ extern "C" __device__ float __ocml_native_exp2_f32(float);
 __device__ __forceinline__ void rocm_dense_lds_barrier() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
   asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
   __syncthreads();
@@ -793,7 +793,7 @@ __device__ __forceinline__ float rocm_dense_fmax(float a, float b) {
   float r;
   asm("v_max_num_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
   return r;
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   float r;
   asm("v_max_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
   return r;
@@ -803,7 +803,7 @@ __device__ __forceinline__ float rocm_dense_fmax(float a, float b) {
 }
 
 __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   __shared__ RocmDenseSmem sm;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -1201,7 +1201,7 @@ __global__ void __launch_bounds__(256, 2)
 attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int rows, int tiles, int heads,
                        const short* __restrict__ k_in, const short* __restrict__ vt_in,
                        __nv_bfloat16* __restrict__ out) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
   constexpr bool kGfx12 = true;
 #else

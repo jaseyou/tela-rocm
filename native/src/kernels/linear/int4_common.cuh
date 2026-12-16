@@ -1082,7 +1082,7 @@ __device__ __forceinline__ void run_mainloop(SmemMainT<StagesA>& sm, const std::
           d[1][ni2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb, true, va[1], d[1][ni2], false);
         }
       }
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #pragma unroll
       for (int k16 = 0; k16 < 4; ++k16) {
         tela::kernels::_rocm_int4v va[2];
@@ -1143,7 +1143,7 @@ __device__ __forceinline__ void run_mainloop(SmemMainT<StagesA>& sm, const std::
     for (int ni2 = 0; ni2 < 4; ++ni2) {
       const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
       float sw[8];
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
       const int parity = lane >> 4;
 #pragma unroll
       for (int i = 0; i < 8; ++i) sw[i] = __half2float(sm.sB[b_base + 2 * i + parity]);
@@ -1173,7 +1173,7 @@ __device__ __forceinline__ void run_mainloop(SmemMainT<StagesA>& sm, const std::
 #pragma unroll
     for (int ni2 = 0; ni2 < 4; ++ni2) {
       const int n0 = ni2 * 2, n1 = n0 + 1;
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
       float re[4], ro[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {

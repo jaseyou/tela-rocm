@@ -952,7 +952,7 @@ struct RocmSparkSmem {
 __device__ __forceinline__ void rocm_lds_barrier() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
   asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
   __syncthreads();
@@ -964,7 +964,7 @@ __device__ __forceinline__ float rocm_fmax_fast(float a, float b) {
   float r;
   asm("v_max_num_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
   return r;
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   float r;
   asm("v_max_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
   return r;
@@ -989,7 +989,7 @@ __device__ __forceinline__ std::uint32_t rocm_pack_u8_hw(float a, float b, float
 }
 
 __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactParams pm) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
   constexpr bool kGfx12 = true;
 #else
@@ -1410,7 +1410,7 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
 }
 
 __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactParams pm) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
   constexpr bool kGfx12 = true;
 #else

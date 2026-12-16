@@ -185,7 +185,7 @@ __device__ __forceinline__ void rocm_wmma_i8_impl(int (&d)[4], const std::uint32
   d[1] += (t4 == 0) ? r_top[1] : (t4 == 1) ? r_top[3] : (t4 == 2) ? r_top[5] : r_top[7];
   d[2] += (t4 == 0) ? r_bot[0] : (t4 == 1) ? r_bot[2] : (t4 == 2) ? r_bot[4] : r_bot[6];
   d[3] += (t4 == 0) ? r_bot[1] : (t4 == 1) ? r_bot[3] : (t4 == 2) ? r_bot[5] : r_bot[7];
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   const int lane = threadIdx.x & 31;
   const int m_idx = lane & 15;
   const int a_row_gid = m_idx & 7;
@@ -304,7 +304,7 @@ __device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[
   d[1] += (t4 == 0) ? r_top[1] : (t4 == 1) ? r_top[3] : (t4 == 2) ? r_top[5] : r_top[7];
   d[2] += (t4 == 0) ? r_bot[0] : (t4 == 1) ? r_bot[2] : (t4 == 2) ? r_bot[4] : r_bot[6];
   d[3] += (t4 == 0) ? r_bot[1] : (t4 == 1) ? r_bot[3] : (t4 == 2) ? r_bot[5] : r_bot[7];
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   const int lane = threadIdx.x & 31;
   const int m_idx = lane & 15;
   const int a_row_gid = m_idx & 7;
@@ -408,7 +408,7 @@ __device__ __forceinline__ void mma_f16_x2(float (&d0)[4], float (&d1)[4], const
   d1[1] += (t4 == 0) ? r1t[1] : (t4 == 1) ? r1t[3] : (t4 == 2) ? r1t[5] : r1t[7];
   d1[2] += (t4 == 0) ? r1b[0] : (t4 == 1) ? r1b[2] : (t4 == 2) ? r1b[4] : r1b[6];
   d1[3] += (t4 == 0) ? r1b[1] : (t4 == 1) ? r1b[3] : (t4 == 2) ? r1b[5] : r1b[7];
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   const int lane = threadIdx.x & 31;
   const int m_idx = lane & 15;
   const int a_row_gid = m_idx & 7;
@@ -526,7 +526,7 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)
   d[1] += (t4 == 0) ? r_top[1] : (t4 == 1) ? r_top[3] : (t4 == 2) ? r_top[5] : r_top[7];
   d[2] += (t4 == 0) ? r_bot[0] : (t4 == 1) ? r_bot[2] : (t4 == 2) ? r_bot[4] : r_bot[6];
   d[3] += (t4 == 0) ? r_bot[1] : (t4 == 1) ? r_bot[3] : (t4 == 2) ? r_bot[5] : r_bot[7];
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   const int lane = threadIdx.x & 31;
   const int m_idx = lane & 15;
   const int a_row_gid = m_idx & 7;

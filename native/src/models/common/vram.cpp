@@ -183,8 +183,10 @@ std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::s
 }
 
 std::size_t self_used_bytes(int device) noexcept {
+#if !defined(TELA_ROCM)
   static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
   if (!has_driver) return 0;
+#endif
   int dev = device;
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -201,8 +203,10 @@ std::size_t self_used_bytes(int device) noexcept {
 }
 
 bool is_unified_memory(int device) noexcept {
+#if !defined(TELA_ROCM)
   static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
   if (!has_driver) return false;
+#endif
   int dev = device;
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
