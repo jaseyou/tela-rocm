@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/dit_tp2.h"
 #include "models/h3/controlnet.h"
 
 #include "core/bump.h"
@@ -114,7 +115,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
       upload(b.dial_shift, request.dial_shift, stream);
     }
   }
-  plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
+  plan::begin(attention, layout.plan, plan_dims_for(model), model.plan, b.plan_state, stream);
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
 }
 
@@ -367,7 +368,7 @@ void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
 }
 
-std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention,
+std::size_t measure_cfg_arena(const Model& model, const Request& u_req, const plan::Settings& attention,
                               std::span<const EvalPoint> evals, int text_u, std::size_t floats, int& range_count_out,
                               int& row_mod_stride_out, std::size_t& state_bytes_out) {
   range_count_out = 0;
@@ -377,7 +378,8 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
     range_count_out = std::max(range_count_out, int(mod.ranges.size()));
     use_row_mod = use_row_mod || mod.use_row_mod;
   }
-  state_bytes_out = max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l.plan, k_plan_dims); });
+  state_bytes_out =
+      max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l.plan, plan_dims_for(model)); });
   const int u_rows = std::max(u_req.layout.rows, u_req.layout_no_kf.rows);
   row_mod_stride_out = use_row_mod ? u_rows : 0;
   CfgState probe;
@@ -388,20 +390,21 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   return cm.bytes();
 }
 
-std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attention,
+std::size_t cfg_vram_bytes(const Model& model, const Request& request, const plan::Settings& attention,
                            std::span<const EvalPoint> evals, std::size_t floats) {
   if (!has_request_cfg(request)) return 0;
+  const int local_heads = heads / model.tp_size;
   Request u_req = request;
   u_req.layout = request.layout_uncond;
   u_req.layout_no_kf = request.layout_uncond_no_kf;
   int range_count = 0, row_mod_stride = 0;
   std::size_t u_state = 0;
   const std::size_t arena_b =
-      measure_cfg_arena(u_req, attention, evals, int(request.text_uncond.size() / text_dim), floats, range_count,
+      measure_cfg_arena(model, u_req, attention, evals, int(request.text_uncond.size() / text_dim), floats, range_count,
                         row_mod_stride, u_state);
   const std::size_t u_reblock_stage = max_over_layouts(u_req, false, [&](const layout::Layout& lay) {
-    return (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, lay.plan, heads) > 0)
-               ? std::size_t(heads) * plan::spark::sparse_rows(lay.plan) * sizeof(std::int32_t)
+    return (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, lay.plan, local_heads) > 0)
+               ? std::size_t(local_heads) * plan::spark::sparse_rows(lay.plan) * sizeof(std::int32_t)
                : std::size_t(0);
   });
   return arena_b + u_reblock_stage;
@@ -419,7 +422,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   const layout::Layout& u_layout = cfg.req.active_layout(request.sigmas.front());
 
   std::size_t u_plan_state_bytes = 0;
-  cfg.arena.resize(measure_cfg_arena(cfg.req, attention, evals, text_u, floats, cfg.range_count, cfg.row_mod_stride,
+  cfg.arena.resize(measure_cfg_arena(model, cfg.req, attention, evals, text_u, floats, cfg.range_count, cfg.row_mod_stride,
                                      u_plan_state_bytes));
   Bump ca = Bump::over(cfg.arena.at(0), cfg.arena.capacity());
   carve_cfg_arena(ca, cfg, floats, text_u, std::max(cfg.req.layout.rows, cfg.req.layout_no_kf.rows), eval_count,
@@ -440,7 +443,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   if (cfg.row_mod) upload(cfg.row_mod, u_row_mod, stream);
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
-  plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
+  plan::begin(attention, u_layout.plan, plan_dims_for(model), cfg.plan, cfg.plan_state, stream);
 }
 
 void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream) {
@@ -766,7 +769,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   const detail::DitScratchBytes sc =
       detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
 
-  const int inner = heads * head_dim;
+  const int local_heads = heads / model.tp_size;
+  const int inner = local_heads * head_dim;
   const bool has_control = request != nullptr && !request->control_latent.empty();
   b = {};
   b.timesteps = s.timesteps;
@@ -821,7 +825,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
   if (request) {
     slots.add(b.plan_state,
-              max_over_layouts(*request, false, [&](const layout::Layout& l) { return plan::state_bytes(mode_attn, l.plan, k_plan_dims); }),
+              max_over_layouts(*request, false, [&](const layout::Layout& l) { return plan::state_bytes(mode_attn, l.plan, plan_dims_for(model)); }),
               setup, head);
   }
   slots.add(b.text_rope, std::size_t(s.text) * 3 * rope_freqs * 4, setup, head);
@@ -832,9 +836,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.dial_shift, hidden, setup, head);
   if (b.qkv_chunk > 0) {
     const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
-    slots.add(b.qkv_stats, std::size_t(stat_blocks * k_qkv_branches) * attn::chunked::stats_floats_per_slot(heads),
+    slots.add(b.qkv_stats, std::size_t(stat_blocks * k_qkv_branches) * attn::chunked::stats_floats_per_slot(local_heads),
               setup, head);
-    slots.add(b.qkv_v_peak_next, std::size_t(heads) * attn::head_dim, attention_in, attend);
+    slots.add(b.qkv_v_peak_next, std::size_t(local_heads) * attn::head_dim, attention_in, attend);
   }
 
   step_cache = {};
@@ -857,7 +861,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
   if (request) {
     slots.add(b.plan_scratch,
-              max_over_layouts(*request, s.has_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(mode_attn, l.plan, heads); }),
+              max_over_layouts(*request, s.has_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(mode_attn, l.plan, local_heads); }),
               attention_in, attend);
   }
   slots.add(b.attn, std::size_t(s.rows) * inner, attend, attention_out);
@@ -967,7 +971,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const DitShape shape = make_dit_shape(request, evals);
   const DitPlanPick plan = eval_dit_modes(model, shape, &request, attention, true, [&](const plan::Settings& ma) {
-    return cfg_vram_bytes(request, ma, evals, shape.floats) +
+    return cfg_vram_bytes(model, request, ma, evals, shape.floats) +
            dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
            guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
   });
@@ -1143,12 +1147,13 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         detail::upload(b.positions, lay.positions, stream);
         embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
         plan::release_caches(res);
-        plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
+        plan::begin(attention, lay.plan, plan_dims_for(model), res, state, stream);
       };
       if (has_cfg && cfg.req.layout_no_kf.rows > 0)
         rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state);
       rebind(request.active_layout(ev.sigma), b.rope, model.plan, b.plan_state);
       b.qkv_stats_valid.fill(false);
+      if (model.tp2) tp2_prepare(model, request, attention, eval_count, stream);
       prev_no_kf = cur_no_kf;
     }
     detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
@@ -1351,6 +1356,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   b.qkv_cfg_branch = 0;
   upload_request_inputs(model, request, stream);
   detail::init_render_tables(model, request, eff_attn, stream);
+  if (model.tp2) tp2_prepare(model, request, eff_attn, int(evals.size()), stream);
   if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
 
   const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;

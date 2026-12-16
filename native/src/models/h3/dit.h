@@ -36,13 +36,19 @@
 namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
-    k_off_slg{"slg", false}, k_off_controlnet{"controlnet", false}, k_off_reuse_cache{"reuse_cache", false};
+    k_off_slg{"slg", false}, k_off_controlnet{"controlnet", false}, k_off_reuse_cache{"reuse_cache", false},
+    k_off_tp2{"tp2", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 
 struct DitGraphCache;
+struct Tp2State;
+void tp2_destroy(Tp2State* state);
+struct Tp2Deleter {
+  void operator()(Tp2State* p) const noexcept { tp2_destroy(p); }
+};
 struct ControlNet;
 namespace hessian { class Capture; struct LayerSpec; }
 
@@ -258,12 +264,20 @@ struct Model {
   std::unique_ptr<DitGraphCache> graph_cache;
   std::atomic<std::uint64_t> heap_parks{0};
   std::unique_ptr<ControlNet> controlnet;
+  int tp_size = 1;
+  int tp_rank = 0;
+  Tp2State* tp2_ref = nullptr;
+  std::unique_ptr<Tp2State, Tp2Deleter> tp2;
 
   Model();
   ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 };
+
+inline plan::ModelDims plan_dims_for(const Model& m) noexcept {
+  return {block_count, heads / m.tp_size, head_dim, hidden};
+}
 
 struct H3Linears {
   std::vector<lora::Linear> all;

@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "models/h3/dit_tp2.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/dit_sampler_internal.h"
 #include "models/h3/lora_policy.h"
@@ -795,7 +796,15 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
         plan.blk_value_bytes, plan.blk_stage_bytes, plan.blk_factor_bytes, plan.adaln_value_bytes,
         plan.adaln_stage_bytes, plan.adaln_factor_bytes, t_load_start, plan.expected_branch_bytes,
         plan.branch_non_block_bytes);
+  } else if (tp2_requested() && model.profile.precision.weights == Format::int8 && !plan.blk_needs_fold_or_convert &&
+             !w.adaln_unpruned && plan.expected_branch_bytes == 0 && l.overlay == nullptr &&
+             tp2_load_blocks(model, l.file, std::string(l.root), l.stream)) {
+    resident = block_count;
   } else {
+    if (tp2_requested() && model.tp_size == 1) {
+      log("tp2", "TELA_TP=2 skipped (requires pure INT8 pruned checkpoint without fold/branch LoRA or overlay); "
+                 "falling back to single-GPU load");
+    }
     const Format target = model.profile.precision.weights;
     constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
     const std::size_t fold_gemm_bytes = plan.blk_factor_bytes > 0 ? k_fold_gemm_scratch : 0;
@@ -883,6 +892,10 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   l.checkpoint_owner = std::move(owner);
   l.spill_dir = w4a4.spill_dir;
   model.stream_pieces = {};
+  model.tp2.reset();
+  model.tp2_ref = nullptr;
+  model.tp_size = 1;
+  model.tp_rank = 0;
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;

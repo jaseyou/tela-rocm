@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "models/h3/dit_tp2.h"
 #include "models/h3/dit.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/hessian_h3.h"
@@ -230,14 +231,16 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
+  const int local_heads = heads / model.tp_size;
+  const int local_inner = local_heads * head_dim;
   const int n = rows.active_rows, total_rows = at.layout->rows;
   const int stat_slot = at.block * k_qkv_branches + b.qkv_cfg_branch;
-  float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(heads);
-  float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
+  float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(local_heads);
+  float* lagged_v_peak = lagged_k_mean + std::size_t(local_heads) * attn::head_dim;
   const bool has_lagged = b.qkv_stats_valid[stat_slot];
   const int tail_begin = plan::reusable_begin(*at.layout);
   const int G = std::max(1, b.head_groups);
-  const int g_heads = heads / G;
+  const int g_heads = local_heads / G;
   const int g_dim = g_heads * head_dim;
   const bool unaliased = G > 1;
   const bool is_dense = plan::is_dense_step(attention, at);
@@ -253,9 +256,9 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   int warmup = 0, spark_idx = -1;
   bool want_reuse = false;
   if (!is_dense) {
-    const void* spark_state = static_cast<const char*>(b.plan_state) + plan::dense_state_bytes(*at.layout, heads);
-    st = plan::spark::tables(*at.layout, heads, spark_state);
-    const std::size_t perm_stride = round_up(std::size_t(heads) * st.sparse_rows * 4, std::size_t(256));
+    const void* spark_state = static_cast<const char*>(b.plan_state) + plan::dense_state_bytes(*at.layout, local_heads);
+    st = plan::spark::tables(*at.layout, local_heads, spark_state);
+    const std::size_t perm_stride = round_up(std::size_t(local_heads) * st.sparse_rows * 4, std::size_t(256));
     query_perm = static_cast<std::int32_t*>(b.plan_scratch);
     key_perm = reinterpret_cast<std::int32_t*>(static_cast<char*>(b.plan_scratch) + perm_stride);
     rb_cache = model.plan.reblock_cache.get();
@@ -263,11 +266,11 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     warmup = plan::warmup_steps(attention, at.steps);
     spark_idx = at.step - warmup;
     want_reuse = rb_cache && plan::spark::reuse_permutation(
-                                 attention, at, warmup, rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads));
+                                 attention, at, warmup, rb_cache->can_reuse(at.block, at.step, st.sparse_rows, local_heads));
     if (want_reuse) {
       rb_cache->load_async(at.block, at.step, key_perm, stream);
       if (rows.reuse == attn::Reuse::load)
-        attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, n, query_perm, stream);
+        attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, local_heads, n, query_perm, stream);
       else
         query_perm = key_perm;
     }
@@ -277,7 +280,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   std::array<std::vector<lora::Factors>, 3> br_sub;
   const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
-  const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
+  const auto* dense_inv = is_dense ? (dense_order + std::size_t(local_heads) * total_rows) : nullptr;
 
   for (int g = 0; g < G; ++g) {
     const int h0 = g * g_heads, d0 = h0 * head_dim;
@@ -299,9 +302,9 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         const int len = std::min(b.qkv_chunk, n - r0);
         attn::chunked::QkvChunkView view{};
         if (G == 1) {
-          auto qkv = g_ac.alloc<__nv_bfloat16>(len, 3 * k_inner);
+          auto qkv = g_ac.alloc<__nv_bfloat16>(len, 3 * local_inner);
           qkv_lin.forward_slice(g_ac, norm1, h, r0, len, qkv, qkv_hooks);
-          view = attn::chunked::QkvChunkView::interleaved(qkv.data, heads);
+          view = attn::chunked::QkvChunkView::interleaved(qkv.data, local_heads);
         } else {
           const nn::CodedTensor xq = qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
           const auto parts = qkv_sub.forward(g_ac, xq);
@@ -309,7 +312,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         }
         if (reuse_store)
           attn::chunked::extract_reuse_kv_chunk(view, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
-                                                g_heads, reuse_store, stream, heads, h0);
+                                                g_heads, reuse_store, stream, local_heads, h0);
         consume_chunk(view, r0, len);
       }
       if (reuse_load) consume_tail(reuse_load);
@@ -319,13 +322,13 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
       const attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
           precision.dense, total_rows, n, g_heads, has_lagged, attn_ws.data,
           dense_order + std::size_t(h0) * total_rows, dense_inv + std::size_t(h0) * total_rows, block.q_norm,
-          block.k_norm, b.rope, eps, b.attn, g_k_mean, g_v_peak, g_v_next, stream, unaliased, heads, h0);
+          block.k_norm, b.rope, eps, b.attn, g_k_mean, g_v_peak, g_v_next, stream, unaliased, local_heads, h0);
       feed_chunks([&](const attn::chunked::QkvChunkView& qkv, int r0, int len) {
                     attn::chunked::dense_consume_chunk(dctx, qkv, r0, len, stream);
                   },
                   [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
       perf::Range nvtx_attn("attention");
-      attn::chunked::dense_finish_and_run(dctx, dense_shape, g_out, stream, heads);
+      attn::chunked::dense_finish_and_run(dctx, dense_shape, g_out, stream, local_heads);
     } else {
       std::int32_t* g_key_perm = key_perm + std::size_t(h0) * st.sparse_rows;
       std::int32_t* g_query_perm =
@@ -334,7 +337,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
           precision.sparse, total_rows, n, g_heads, st.sparse_rows, attention.topk, want_reuse, has_lagged,
           attn_ws.data, b.attn, st.order + std::size_t(h0) * total_rows, st.q_samples, st.sample_slot,
           st.sample_count, g_query_perm, g_key_perm, block.q_norm, block.k_norm, b.rope, eps, g_k_mean, g_v_peak,
-          g_v_next, stream, unaliased, heads, h0);
+          g_v_next, stream, unaliased, local_heads, h0);
       feed_chunks([&](const attn::chunked::QkvChunkView& qkv, int r0, int len) {
                     attn::chunked::spark_consume_chunk(sctx, qkv, r0, len, stream);
                   },
@@ -348,7 +351,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         else
           sctx.query_perm = g_key_perm;
       }
-      attn::chunked::spark_finish_and_run(sctx, g_out, stream, heads);
+      attn::chunked::spark_finish_and_run(sctx, g_out, stream, local_heads);
     }
   }
 
@@ -369,19 +372,21 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
+  const int local_heads = heads / model.tp_size;
+  const int local_inner = local_heads * head_dim;
   const perf::OffReason qkv_off = !linear::is_quantized(precision.weights) ? nn::k_off_bf16
                                   : attention.qkv_chunk == 0               ? perf::k_off_user
                                                                            : k_off_rows_le_32k;
   perf::state().record_fusion("qkv_chunk", false, qkv_off);
 
-  auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
+  auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * local_inner);
   {
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
-                  .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
+                  .rows = at.layout->rows, .heads = local_heads, .device = gpu::device(model.profile.facts),
                   .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
@@ -442,6 +447,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
 void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, int eval_count, float sigma,
                           const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
                           cudaStream_t stream, std::uint64_t skip_block_mask = 0) {
+  if (model.tp2) {
+    tp2_run_blocks(model, request, eval_idx, eval_count, sigma, mod, attention, allow_block_progress, stream,
+                   skip_block_mask);
+    return;
+  }
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.active_layout(sigma);
@@ -605,9 +615,12 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   const linear::Path lin_path = precision.linear;
   const bool fused_quant = linear::is_quantized(format);
   const bool fuse_gate = should_fuse_gate(model.profile);
+  const int local_heads = heads / model.tp_size;
+  const int local_inner = local_heads * head_dim;
+  const int local_ffn = ffn / model.tp_size;
 
   DitScratchBytes out;
-  out.needs_full_y = !fuse_gate;
+  out.needs_full_y = !fuse_gate || model.tp_size > 1;
   out.qkv_chunk = fused_quant ? mode.qkv_chunk : 0;
   out.head_groups = (out.qkv_chunk > 0 && fused_quant) ? std::max(1, mode.head_groups) : 1;
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
@@ -615,7 +628,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
   out.swiglu_quant = attention.swiglu_quant;
 
-  const int g_heads = heads / out.head_groups;
+  const int g_heads = local_heads / out.head_groups;
   const bool unaliased = out.head_groups > 1;
   if (out.qkv_chunk > 0) {
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
@@ -623,9 +636,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       out.attn_ws =
           std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
   } else {
-    out.attn_ws = attn::workspace_bytes(precision.dense, rows, heads);
+    out.attn_ws = attn::workspace_bytes(precision.dense, rows, local_heads);
     if (attention.variant == plan::Variant::spark)
-      out.attn_ws = std::max(out.attn_ws, attn::workspace_bytes(precision.sparse, rows, heads));
+      out.attn_ws = std::max(out.attn_ws, attn::workspace_bytes(precision.sparse, rows, local_heads));
   }
   out.attn_ws = round_up(out.attn_ws, std::size_t(256));
 
@@ -639,7 +652,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   const nn::AdaNorm ada{.weight = &k_dummy_bf16, .eps = eps, .shift = &k_dummy_f32, .scale = &k_dummy_f32,
                         .stride = 6 * hidden, .ranges = &k_dummy_range, .count = 1};
   const nn::Tensor<__nv_bfloat16> h_text{nullptr, text, hidden}, attn_text{nullptr, text, k_inner};
-  const nn::Tensor<__nv_bfloat16> h_full{nullptr, rows, hidden}, attn_full{nullptr, rows, k_inner};
+  const nn::Tensor<__nv_bfloat16> h_full{nullptr, rows, hidden}, attn_full{nullptr, rows, local_inner};
   const nn::Gate gate = nn::Gate::ranged(h_full, &k_dummy_f32, 6 * hidden, &k_dummy_range, 1);
   const Weights& w = model.weights;
 
@@ -682,33 +695,33 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   for (int i = 0; rows > 0 && i < block_count; ++i) {
     const Block& blk = w.blocks[i];
     scoped(ac, [&] {
-      const nn::Linear qkv_lin = make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), format, lin_path, blk.branch[0]);
+      const nn::Linear qkv_lin = make_linear(sized_weight(blk.qkv, 3 * local_inner, hidden), format, lin_path, blk.branch[0]);
       if (out.qkv_chunk > 0) {
         ac.alloc_ws(out.attn_ws);
         const int len = std::min(out.qkv_chunk, rows);
         if (out.head_groups == 1) {
-          qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * k_inner));
+          qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * local_inner));
         } else {
           const int g_dim = g_heads * head_dim;
           const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
           QkvGroup::measure(ac, qkv_lin, xq, g_dim);
         }
       } else {
-        qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * k_inner));
+        qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * local_inner));
         ac.alloc_ws(out.attn_ws);
       }
     });
     scoped(oc, [&] {
-      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
+      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, local_inner), format, lin_path, blk.branch[1]);
       out_lin.chunk_rows = out.qkv_chunk;
-      if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
+      if (fuse_gate && model.tp_size == 1) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
-    const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
+    const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * local_ffn, hidden), sized_weight(blk.fc2, hidden, local_ffn), format,
                                  lin_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
     auto measure_mlp = [&](const nn::MlpHooks& hooks) {
       scoped(mc, [&] {
-        if (fuse_gate) mlp.add_to(mc, ada, gate, hooks);
+        if (fuse_gate && model.tp_size == 1) mlp.add_to(mc, ada, gate, hooks);
         else mlp.forward(mc, ada, h_full, h_full, hooks);
       });
     };
@@ -1010,7 +1023,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const float* table = b.adaln;
   const bool fused_quant = linear::is_quantized(precision.weights);
 
-  const nn::Tensor<__nv_bfloat16> h_t{h, n, hidden}, attn_t{b.attn, n, k_inner}, y_t{b.y, n, hidden};
+  const int local_inner = (heads / model.tp_size) * head_dim;
+  const nn::Tensor<__nv_bfloat16> h_t{h, n, hidden}, attn_t{b.attn, n, local_inner}, y_t{b.y, n, hidden};
   const nn::AdaNorm norm1{.weight = block.norm1, .eps = eps, .shift = table, .scale = table + hidden,
                           .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
   nn::AdaNorm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
@@ -1044,8 +1058,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
   g0.release();
 
-  const bool fuse_gate = should_fuse_gate(model.profile);
-  const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16 : nn::k_off_small_l2;
+  const bool is_tp2 = (model.tp_size == 2 && model.tp2_ref != nullptr);
+  const bool fuse_gate = should_fuse_gate(model.profile) && !is_tp2;
+  const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16 : (is_tp2 ? k_off_tp2 : nn::k_off_small_l2);
   perf::state().record_fusion("attn_gate", fuse_gate, gate_off);
   perf::state().record_fusion("mlp_gate", fuse_gate, gate_off);
 
@@ -1067,7 +1082,12 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     g1.release();
   }
 
-  if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
+  if (is_tp2) {
+    tp2_allreduce_add_gated(*model.tp2_ref, model.tp_rank, 0, b.y, table + 2 * hidden, stride, ranges, count, row_mod,
+                            h, n, hidden, stream);
+  } else if (!fuse_gate) {
+    norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
+  }
   ref_post.norm = &norm2;
 
   {
@@ -1088,6 +1108,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) {
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
+    } else if (is_tp2) {
+      mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
+      tp2_allreduce_add_gated(*model.tp2_ref, model.tp_rank, 1, b.y, table + 5 * hidden, stride, ranges, count, row_mod,
+                              h, n, hidden, stream);
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
       nn::add_gated(mc, mlp_gate, y_t);

@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/dit_tp2.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -523,7 +524,7 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
     upload(b.positions, win.layout.positions, stream);
     embed::build_rope(b.positions, win.layout.rows, model.weights.inv_freq, b.rope, stream);
     if (!same_layout_plan(win.layout, prev.layout))
-      plan::begin(ctx.win_attn, win.layout.plan, k_plan_dims, model.plan, b.plan_state, stream, false);
+      plan::begin(ctx.win_attn, win.layout.plan, plan_dims_for(model), model.plan, b.plan_state, stream, false);
   }
   upload(b.curve_t, ctx.win_curve_t[wi], stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream);
@@ -531,6 +532,7 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
   if (b.row_mod) upload(b.row_mod, ctx.win_row_mod[wi], stream);
   if (b.video_head_t) upload(b.video_head_t, ctx.win_video_head_t[wi], stream);
   if (b.audio_head_t) upload(b.audio_head_t, ctx.win_audio_head_t[wi], stream);
+  if (model.tp2) tp2_prepare(model, ctx.win_reqs[wi], ctx.win_attn, ctx.eval_count, stream);
   ctx.active_win_idx = int(wi);
 }
 
@@ -572,6 +574,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
 
   reset_device_masks(b, ctx, true, stream);
   detail::init_render_tables(model, ctx.win_reqs[0], ctx.win_attn, stream);
+  if (model.tp2) tp2_prepare(model, ctx.win_reqs[0], ctx.win_attn, ctx.eval_count, stream);
   ctx.phase1_reblock_sparse = plan::spark::sparse_rows(w0.layout.plan);
   restore_reblock.phase1 = std::move(model.plan.reblock_cache);
 

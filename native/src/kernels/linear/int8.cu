@@ -22,6 +22,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -1014,11 +1016,12 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
 #if defined(TELA_ROCM)
 
 struct Int32Scratch {
+  std::mutex mu;
   std::int32_t* ptr = nullptr;
   std::size_t cap = 0;
   int dev = -1;
   ~Int32Scratch() { release(); }
-  void release() noexcept {
+  void release_locked() noexcept {
     if (ptr) {
       int cur = -1;
       (void)cudaGetDevice(&cur);
@@ -1030,27 +1033,35 @@ struct Int32Scratch {
       dev = -1;
     }
   }
-  std::int32_t* ensure(std::size_t elems) {
-    int cur = 0;
-    (void)cudaGetDevice(&cur);
-    if (ptr && dev != cur) release();
+  void release() noexcept {
+    std::lock_guard<std::mutex> lk(mu);
+    release_locked();
+  }
+  std::int32_t* ensure(std::size_t elems, int target_dev) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (ptr && dev != target_dev) release_locked();
     if (elems > cap) {
-      release();
+      release_locked();
       cap = round_up(elems, std::size_t(1 << 20));
-      dev = cur;
+      dev = target_dev;
       CUDA_CHECK(cudaMalloc(&ptr, cap * sizeof(std::int32_t)));
     }
     return ptr;
   }
 };
 
-Int32Scratch& rocm_int32_scratch_holder() noexcept {
-  static Int32Scratch scratch;
-  return scratch;
+constexpr int kMaxScratchDevices = 64;
+
+std::array<Int32Scratch, kMaxScratchDevices>& rocm_int32_scratch_table() noexcept {
+  static std::array<Int32Scratch, kMaxScratchDevices> table;
+  return table;
 }
 
 std::int32_t* rocm_int32_scratch(std::size_t elems) {
-  return rocm_int32_scratch_holder().ensure(elems);
+  int cur = 0;
+  (void)cudaGetDevice(&cur);
+  if (cur < 0 || cur >= kMaxScratchDevices) cur = 0;
+  return rocm_int32_scratch_table()[cur].ensure(elems, cur);
 }
 
 inline int rocm_int8_chunk_m(int m, int n) {
@@ -2496,7 +2507,7 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
 
 void release_rocm_scratch() noexcept {
 #if defined(TELA_ROCM)
-  rocm_int32_scratch_holder().release();
+  for (auto& slot : rocm_int32_scratch_table()) slot.release();
 #endif
 }
 

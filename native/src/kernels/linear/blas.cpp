@@ -45,20 +45,42 @@ rocblas_datatype to_rocblas_compute(cublasComputeType_t c) {
 }
 
 rocblas_handle get_rocblas_handle() {
-  struct Handle {
-    rocblas_handle h = nullptr;
-    Handle() {
-      if (rocblas_create_handle(&h) != rocblas_status_success) {
-        throw std::runtime_error("rocblas_create_handle failed");
+  static constexpr int kMaxRocmDevices = 64;
+  struct ThreadHandles {
+    std::array<rocblas_handle, kMaxRocmDevices> handles{};
+    ~ThreadHandles() {
+      int prev = -1;
+      (void)cudaGetDevice(&prev);
+      for (int d = 0; d < kMaxRocmDevices; ++d) {
+        if (!handles[d]) continue;
+        (void)cudaSetDevice(d);
+        (void)rocblas_destroy_handle(handles[d]);
+        handles[d] = nullptr;
       }
-      rocblas_set_pointer_mode(h, rocblas_pointer_mode_host);
-    }
-    ~Handle() {
-      if (h) rocblas_destroy_handle(h);
+      if (prev >= 0) (void)cudaSetDevice(prev);
     }
   };
-  thread_local Handle tl;
-  return tl.h;
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  if (dev < 0 || dev >= kMaxRocmDevices) dev = 0;
+  thread_local ThreadHandles tl;
+  if (tl.handles[dev]) return tl.handles[dev];
+
+  // 串行化 rocBLAS / Tensile 宿主表首次初始化，防止多线程多卡并发创建句柄竞态
+  static std::mutex create_mu;
+  std::lock_guard<std::mutex> lk(create_mu);
+  static bool initialized = false;
+  if (!initialized) {
+    rocblas_initialize();
+    initialized = true;
+  }
+  rocblas_handle h = nullptr;
+  if (rocblas_create_handle(&h) != rocblas_status_success) {
+    throw std::runtime_error("rocblas_create_handle failed");
+  }
+  rocblas_set_pointer_mode(h, rocblas_pointer_mode_host);
+  tl.handles[dev] = h;
+  return h;
 }
 
 }  // namespace

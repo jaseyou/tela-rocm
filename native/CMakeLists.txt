@@ -347,6 +347,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit_weights.cpp
   src/models/h3/dit_sampler.cpp
   src/models/h3/dit_windowed.cpp
+  src/models/h3/dit_tp2.cu
   src/models/h3/dwd_head.cpp
   src/models/h3/refmod.cpp
   src/models/h3/kernels/dit_embed.cu
