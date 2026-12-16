@@ -9,6 +9,7 @@
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
+#include "models/h3/video_vae.h"
 
 #include <algorithm>
 #include <cmath>
@@ -517,9 +518,19 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   if (!s.wplan.is_windowed()) {
     s.request.dwd_adapter = stage1_two ? std::filesystem::path{} : opts.dwd_adapter;
     s.request.stop_after_step = stop_step;
+    if (s.prefix.active) {
+      model::pin_latent_prefix(s.request, s.prefix.span, s.prefix.video_tail, s.prefix.audio_tail_unscaled);
+      s.request.prefix_video_t = s.prefix.span.video_t;
+      s.request.spectral_phase_offset = s.prefix.first_new_global_t % 5;
+      s.request.spectral_clamp = opts.spectral_clamp;
+      s.request.context_hf_damp = opts.context_hf_damp;
+      s.request.spectral_baseline = s.prefix.baseline;
+    }
   } else {
     s.wpacked.base_request.dwd_adapter = stage1_two ? std::filesystem::path{} : opts.dwd_adapter;
     s.wpacked.base_request.stop_after_step = stop_step;
+    s.wpacked.base_request.spectral_clamp = opts.spectral_clamp;
+    s.wpacked.base_request.context_hf_damp = opts.context_hf_damp;
   }
 }
 
@@ -618,12 +629,85 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         s.refmod_blocks.begin(), s.refmod_blocks.end(),
         [](const engine::RefModBlock& b) { return b.kind != refmod::Kind::audio; }));
   }
+  std::optional<LoadedLatentFile> prefix_file;
+  if (!opts.prefix_latent.empty()) {
+    if (opts.prefix_frames < 5 || (opts.prefix_frames % 17) != 5)
+      throw engine::ValidationError("prefix-latent: requires --prefix-frames as 17n+5 (e.g. 22, 39)", "prefix-frames");
+    if (!opts.canvas.empty() || !opts.dub.empty() || !opts.guide_clips.empty() || !opts.first_frame.empty() ||
+        !opts.last_frame.empty())
+      throw engine::ValidationError(
+          "prefix-latent: cannot be combined with --canvas, --dub, --extend, --first-frame, or --last-frame",
+          "prefix-latent");
+    engine::check_file(opts.prefix_latent, "prefix-latent");
+    prefix_file = load_latent_safetensors(opts.prefix_latent, "prefix-latent");
+    if (s.eff.width == 0 && s.eff.height == 0) {
+      s.eff.width = prefix_file->video_w * 16;
+      s.eff.height = prefix_file->video_h * 16;
+    }
+  }
   if (!s.eff_pack.pins.empty()) {
     const std::vector<tela_picture> sheets = engine::input_sheets(s.eff);
     for (std::size_t i = 0; i < std::min(sheets.size(), s.eff_pack.pins.size()); ++i)
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
+  if (prefix_file) {
+    if (s.geometry.width != prefix_file->video_w * 16 || s.geometry.height != prefix_file->video_h * 16)
+      throw engine::ValidationError(
+          std::format("prefix-latent: spatial size mismatch (target {}x{}, prefix {}x{})", s.geometry.width,
+                      s.geometry.height, prefix_file->video_w * 16, prefix_file->video_h * 16),
+          "prefix-latent");
+    if (s.geometry.frames < 5 || (s.geometry.frames % 17) != 5)
+      throw engine::ValidationError("prefix-latent: target --frames must be 17n+5 (e.g. 107, 124)", "frames");
+    const int eff_history =
+        opts.history_frames > 0 ? opts.history_frames : vae::Decoder::output_frames(prefix_file->video_t);
+    const model::PrefixSpan span = model::compute_prefix_span(eff_history, s.geometry.frames, opts.prefix_frames);
+    if (prefix_file->video_t < span.video_t)
+      throw engine::ValidationError("prefix-latent: source video latent is shorter than requested prefix_frames",
+                                    "prefix-frames");
+    const std::size_t hw = std::size_t(prefix_file->video_h) * prefix_file->video_w;
+    s.prefix.video_tail.resize(std::size_t(model::latent_channels) * span.video_t * hw);
+    for (int c = 0; c < model::latent_channels; ++c) {
+      const float* src =
+          prefix_file->video.data() + (std::size_t(c) * prefix_file->video_t + (prefix_file->video_t - span.video_t)) * hw;
+      float* dst = s.prefix.video_tail.data() + std::size_t(c) * span.video_t * hw;
+      std::copy_n(src, std::size_t(span.video_t) * hw, dst);
+    }
+    if (prefix_file->video_t >= 5) {
+      s.prefix.parent_tail5.resize(std::size_t(model::latent_channels) * 5 * hw);
+      for (int c = 0; c < model::latent_channels; ++c) {
+        const float* src =
+            prefix_file->video.data() + (std::size_t(c) * prefix_file->video_t + (prefix_file->video_t - 5)) * hw;
+        float* dst = s.prefix.parent_tail5.data() + std::size_t(c) * 5 * hw;
+        std::copy_n(src, std::size_t(5) * hw, dst);
+      }
+    }
+    if (s.eff_pack.audio_mode == engine::AudioMode::generate && span.audio_t > 0 &&
+        prefix_file->audio_t >= span.audio_t && !prefix_file->audio_unscaled.empty()) {
+      const std::size_t lanes = std::size_t(model::audio_in) * model::audio_streams;
+      s.prefix.audio_tail_unscaled.resize(lanes * span.audio_t);
+      for (std::size_t l = 0; l < lanes; ++l) {
+        const float* src =
+            prefix_file->audio_unscaled.data() + l * prefix_file->audio_t + (prefix_file->audio_t - span.audio_t);
+        float* dst = s.prefix.audio_tail_unscaled.data() + l * span.audio_t;
+        std::copy_n(src, std::size_t(span.audio_t), dst);
+      }
+    }
+    if (opts.spectral_clamp > 0.f) {
+      if (!opts.spectral_ref_latent.empty()) {
+        engine::check_file(opts.spectral_ref_latent, "spectral-ref-latent");
+        const LoadedLatentFile ref = load_latent_safetensors(opts.spectral_ref_latent, "spectral-ref-latent");
+        s.prefix.baseline = model::extract_spectral_baseline(ref.video, ref.video_t, ref.video_h, ref.video_w, 0);
+      } else {
+        s.prefix.baseline = model::extract_spectral_baseline(prefix_file->video, prefix_file->video_t,
+                                                             prefix_file->video_h, prefix_file->video_w, 0);
+      }
+    }
+    s.prefix.active = true;
+    s.prefix.span = span;
+    s.prefix.history_frames = eff_history;
+    s.prefix.first_new_global_t = 5 * (eff_history / 17) + 2;
+  }
   // inherited branch only:
   // no other branch can claim it
   if (s.geometry.extend_canvas_inherited)
@@ -659,6 +743,10 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
   s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
                             !opts.dwd_adapter.empty() && !s.two_stage.active);
+  if (s.prefix.active && s.wplan.is_windowed())
+    throw engine::ValidationError(
+        "prefix-latent: requires a single physical window; lower --frames/--size or raise --window-frames",
+        "prefix-latent");
   if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
     throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
                              "lower --frames or --size, or raise --vram-budget");
@@ -708,8 +796,10 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
                           (!skip_decode && s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0) ||
                           need_guide_clip_audio;
-  codecs.check_required(need_video_enc, !skip_decode && !use_dwd && !need_image_dec && !s.eff_pack.is_lock_video,
-                        need_image_dec, need_audio);
+  codecs.check_required(need_video_enc,
+                        !skip_decode && !use_dwd && !need_image_dec && !s.eff_pack.is_lock_video &&
+                            !opts.is_audio_only_decode,
+                        need_image_dec && !opts.is_audio_only_decode, need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
   const std::size_t enc_need =

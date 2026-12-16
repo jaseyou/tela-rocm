@@ -13,6 +13,7 @@
 #include "models/h3/ref_lora.h"
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
+#include "models/h3/anti_burn.h"
 #include "models/h3/config.h"
 #include "models/h3/step_head.h"
 #include "plan/plan.h"
@@ -88,6 +89,12 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
+  // 零 NFE 频谱防烧糊（PrefixStream）与潜空间前缀范围（Tela-Bridge）
+  int prefix_video_t = 0;
+  int spectral_phase_offset = 0;
+  float spectral_clamp = 0.f;
+  float context_hf_damp = 0.f;
+  SpectralBaseline spectral_baseline{};
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;

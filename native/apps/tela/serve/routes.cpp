@@ -666,7 +666,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
-  std::string video_mask_path, video_mask_suffix;
+  std::string video_mask_path, video_mask_suffix, response_format = "mp4";
   bool standalone_up_vid = false;
   if (req.is_multipart_form_data()) {
     if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
@@ -675,6 +675,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
       if (norm == "model") continue;
+      if (norm == "response_format") { response_format = ascii_lower(parse::trim(field.content)); continue; }
       if (norm == "prompt") { apply_spec_field(rec->spec, "prompt", field.content, SpecPolicy::http_upload, family, &resolver); has_prompt = true; }
       else if (norm == "size") size_val = field.content;
       else if (norm == "width") width_val = field.content;
@@ -698,6 +699,11 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       rec->spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family, &mspec);
       j.erase("model");
     } else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
+    if (j.contains("response_format") && !j["response_format"].is_null()) {
+      if (!j["response_format"].is_string()) throw BadRequest("'response_format' must be a string", "response_format");
+      response_format = ascii_lower(parse::trim(j["response_format"].get<std::string>()));
+      j.erase("response_format");
+    }
     if (j.contains("input_reference") && !j["input_reference"].is_null()) {
       if (!j["input_reference"].is_string()) throw BadRequest("'input_reference' must be a string", "input_reference");
       rec->spec.refs.push_back(resolver.resolve_media("input_reference", j["input_reference"].get<std::string>(), ".png"));
@@ -725,12 +731,18 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     preflight_validate_options(rec->spec.options, family, mspec ? &*mspec : nullptr);
   }
 
+  if (response_format != "mp4" && response_format != "latent" && response_format != "safetensors")
+    throw BadRequest("'response_format' must be mp4 or latent", "response_format");
+  const bool want_latent = (response_format == "latent" || response_format == "safetensors") ||
+                           (ascii_lower(find_option_value(rec->spec.options, "decode")) == "off");
+  if (want_latent && !has_option_key(rec->spec.options, "decode")) rec->spec.options.push_back("decode=off");
+
   rec->id = next_id(s, "vid");
   rec->model = rec->spec.model.empty() ? def_model : rec->spec.model;
   rec->size_label = !rec->spec.size.empty() ? rec->spec.size
                                             : (rec->spec.width > 0 ? std::to_string(rec->spec.width) + "x" + std::to_string(rec->spec.height) : std::string{});
   rec->created_at = unix_now();
-  rec->output_path = s.work_dir / (rec->id + ".mp4");
+  rec->output_path = s.work_dir / (rec->id + (want_latent ? ".safetensors" : ".mp4"));
   rec->spec.out = rec->output_path.string();
 
   const auto reply = s.enqueue_video(rec);
@@ -876,7 +888,13 @@ void serve_detail::ServerCore::register_routes() {
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
         auto lookup = get_video_artifact(id);
         switch (lookup.status) {
-          case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
+          case ArtifactLookup::Status::ok: {
+            const bool is_lat = ascii_lower(lookup.file->path.extension().string()) == ".safetensors";
+            stream_artifact(res, std::move(lookup.file),
+                            is_lat ? "application/octet-stream" : "video/mp4",
+                            id + (is_lat ? ".safetensors" : ".mp4"));
+            break;
+          }
           case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
           case ArtifactLookup::Status::not_ready: send_json(res, 409, openai_error(409, "video job is not completed yet", "id")); break;
         }

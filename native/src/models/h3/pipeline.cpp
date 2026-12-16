@@ -596,13 +596,48 @@ class H3Pipeline final : public engine::Pipeline {
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     if (!is_ready_)
       throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
-    models::h3::check_inputs(in);
     const auto start = Clock::now();
     engine::RenderResult out;
     if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
 
     RenderState s;
     s.eff = in, s.relay.cancel = cancel_flag_, s.eff_pack = options_.pack, s.eff_attn = effective_attention(options_);
+    if (!options_.decode_latent.empty()) {
+      engine::check_file(options_.decode_latent, "decode-latent");
+      models::h3::LoadedLatentFile src = models::h3::load_latent_safetensors(options_.decode_latent, "decode-latent");
+      const bool want_audio = src.audio_t > 0 && options_.pack.audio_mode != engine::AudioMode::none;
+      s.request.video_t = src.video_t, s.request.video_h = src.video_h, s.request.video_w = src.video_w;
+      s.request.audio_t = want_audio ? src.audio_t : 0;
+      s.request.audio_scale = 1.f;
+      s.geometry.frames = vae::Decoder::output_frames(src.video_t);
+      s.geometry.width = src.video_w * 16, s.geometry.height = src.video_h * 16;
+      s.geometry.video_t = src.video_t, s.geometry.audio_t = s.request.audio_t;
+      s.eff_pack.audio_mode = want_audio ? engine::AudioMode::locked_latent : engine::AudioMode::none;
+      engine::Codecs& codecs = ensure_codecs(stream);
+      stop_text_prefault();
+      codecs.check_required(false, src.video_t > 1, src.video_t == 1 && !options_.image_vae.empty(), want_audio);
+      model::Result dit_res;
+      dit_res.video = std::move(src.video);
+      if (want_audio) dit_res.audio = std::move(src.audio_unscaled);
+      const engine::Decoded decoded = decode_outputs(s, dit_res, stream, out);
+      out.peak_bytes =
+          std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
+      out.frames = decoded.frames, out.frame_count = decoded.frame_count;
+      out.width = decoded.width, out.height = decoded.height;
+      out.fps = (out.frame_count > 1 || model_.weights.has_audio) ? 24.f : 0.f;
+      out.audio = decoded.audio, out.audio_rate = decoded.audio_rate;
+      out.latent = std::move(dit_res.video), out.latent_c = model::latent_channels;
+      out.latent_t = s.request.video_t, out.latent_h = s.request.video_h, out.latent_w = s.request.video_w;
+      if (want_audio && !dit_res.audio.empty()) {
+        out.audio_latent = std::move(dit_res.audio);
+        out.audio_latent_shape = {model::audio_in, model::audio_streams, s.request.audio_t, 0};
+        out.audio_latent_ndim = 3;
+      }
+      log("decode_latent", std::format("frames={} size={}x{} decode_ms={:.1f}", out.frame_count, out.width,
+                                       out.height, out.decode_ms));
+      return out;
+    }
+    models::h3::check_inputs(in);
     if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
     if (!model_.weights.has_audio && s.eff.frames > 1)
       throw std::runtime_error("inputs: image-only checkpoint only supports single-frame rendering (--frames 1)");
@@ -636,7 +671,8 @@ class H3Pipeline final : public engine::Pipeline {
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
       if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
-      if (!s.eff_pack.is_lock_video && s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
+      if (!s.eff_pack.is_lock_video && !options_.is_audio_only_decode && s.request.dwd_adapter.empty() &&
+          options_.dwd_adapter.empty())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
       if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) stages.push_back(engine::Stage::audio_dec);
@@ -661,6 +697,28 @@ class H3Pipeline final : public engine::Pipeline {
         s1_steps.insert(s1_steps.end(), dit_result.step_ms.begin(), dit_result.step_ms.end());
         dit_result.step_ms = std::move(s1_steps);
       }
+    }
+    if (s.prefix.active) {
+      std::vector<float> audio_unscaled_chk;
+      if (!dit_result.audio.empty() && s.request.audio_t > 0 && !s.prefix.audio_tail_unscaled.empty()) {
+        audio_unscaled_chk = dit_result.audio;
+        if (s.request.audio_scale != 1.f && s.request.audio_scale != 0.f) {
+          const float inv = 1.f / s.request.audio_scale;
+          for (float& v : audio_unscaled_chk) v *= inv;
+        }
+      }
+      model::verify_exact_prefix(dit_result.video, s.request.video_t, s.request.video_h, s.request.video_w,
+                                 s.prefix.video_tail, s.prefix.span.video_t, audio_unscaled_chk, s.request.audio_t,
+                                 s.prefix.audio_tail_unscaled, s.prefix.span.audio_t, 1e-3f);
+      if (options_.join_match > 0.f && !s.prefix.parent_tail5.empty()) {
+        model::join_match_video_latent(dit_result.video, s.request.video_t, s.request.video_h, s.request.video_w,
+                                       s.prefix.parent_tail5, s.prefix.span.video_t, options_.join_match,
+                                       options_.join_match);
+      }
+      log("prefix_continue",
+          std::format("history={}f overlap={}f pin_v={} pin_a={} spectral_clamp={:.2f} join_match={:.2f} ctx_hf_damp={:.2f}",
+                      s.prefix.history_frames, options_.prefix_frames, s.prefix.span.video_t, s.prefix.span.audio_t,
+                      options_.spectral_clamp, options_.join_match, options_.context_hf_damp));
     }
     engine::Decoded decoded;
     if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
@@ -948,7 +1006,7 @@ class H3Pipeline final : public engine::Pipeline {
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
-                                                   s.eff_pack.is_lock_video);
+                                                   s.eff_pack.is_lock_video, options_.is_audio_only_decode);
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -988,7 +1046,8 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
+                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video,
+                                          options_.is_audio_only_decode)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (decode_scratch > model_.arena.capacity()) {
       const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
@@ -1015,7 +1074,7 @@ class H3Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_vae("vae_decode");
       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                              s.eff_pack.audio_window, s.eff_pack.is_lock_video);
+                              s.eff_pack.audio_window, s.eff_pack.is_lock_video, options_.is_audio_only_decode);
     }
     s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
     if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);

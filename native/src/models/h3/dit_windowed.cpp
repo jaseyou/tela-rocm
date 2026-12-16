@@ -721,9 +721,11 @@ void stage_phase1_step_noise(const Buffers& b, const Request& base, const Window
 
 void run_phase1_steps(Model& model, const Request& base, const WindowContext& ctx, const ContextWindow& win,
                       std::size_t wi, std::size_t win_count, bool win_can_reblock, SeqStaging& st,
-                      WindowProgress& wp, std::vector<gpu::Event>& marks, Result& result, cudaStream_t stream) {
+                      const SpectralBaseline& spectral_base, WindowProgress& wp, std::vector<gpu::Event>& marks,
+                      Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   detail::StepHistory hist{b.res_prev, b.res_prev2};
+  std::vector<float> spectral_buf;
   const bool defer = !wp.has_step_x0();
   if (defer) marks[0].record(stream);
   auto eval_stage = [&](int eidx, const EvalPoint& ev, const float* x_src) {
@@ -737,6 +739,18 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
                           stream);
     if (detached) model.plan.reblock_cache = std::move(detached);
     mask_output(ctx.win_reqs[wi], b.latents, ev.step, b.denoised, stream);
+    if (base.spectral_clamp > 0.f && spectral_base.valid && win.pin_video.end > 0 &&
+        spectral_step_window_weight(ev.sigma, ev.step, ctx.steps, ev.sigma_next) > 1e-4f) {
+      spectral_buf.resize(ctx.win_v_floats);
+      CUDA_CHECK(cudaMemcpyAsync(spectral_buf.data(), b.denoised, ctx.win_v_floats * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+      clamp_x0_spectral_envelope(spectral_buf, ctx.win_t, base.video_h, base.video_w, win.pin_video.end,
+                                 spectral_base, ev.sigma, ev.step, ctx.steps, ev.sigma_next, base.spectral_clamp,
+                                 1.05f, 0.25f, (win.video_begin + win.pin_video.end) % 5);
+      CUDA_CHECK(cudaMemcpyAsync(b.denoised, spectral_buf.data(), ctx.win_v_floats * sizeof(float),
+                                 cudaMemcpyHostToDevice, stream));
+    }
   };
   int eval_idx = 0;
   for (int step = 0; step < ctx.seq_steps; ++step) {
@@ -775,7 +789,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
 
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
                               WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
-                              WindowProgress& wp, Result& result, cudaStream_t stream) {
+                              SpectralBaseline& spectral_base, WindowProgress& wp, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask,
@@ -803,7 +817,10 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
 
     const bool win_can_reblock = use_p1_reblock && plan::spark::sparse_rows(win.layout.plan) == ctx.phase1_reblock_sparse;
     if (win_can_reblock) model.plan.reblock_cache = std::move(restore_reblock.phase1);
-    run_phase1_steps(model, base, ctx, win, wi, windows.size(), win_can_reblock, st, wp, marks, result, stream);
+    ctx.win_reqs[wi].prefix_video_t = win.pin_video.end;
+    ctx.win_reqs[wi].context_hf_damp = (wi > 0 && win.pin_video.end > 0) ? base.context_hf_damp : 0.f;
+    run_phase1_steps(model, base, ctx, win, wi, windows.size(), win_can_reblock, st, spectral_base, wp, marks, result,
+                     stream);
     if (win_can_reblock) {
       model.plan.reblock_cache->invalidate(stream);
       restore_reblock.phase1 = std::move(model.plan.reblock_cache);
@@ -842,6 +859,10 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
       }
     }
     if (own_v > 0) copy_video(st.x_v, own_v, 0, out.video.data(), base.video_t, win.video_begin + commit_v, own_v, ctx.hw);
+    if (wi == 0 && base.spectral_clamp > 0.f && !spectral_base.valid && own_v == ctx.win_t) {
+      spectral_base = extract_spectral_baseline(std::span<const float>(st.x_v, ctx.win_v_floats), ctx.win_t,
+                                                base.video_h, base.video_w, 0);
+    }
     if (!ctx.audio_forced && ctx.win_a_floats > 0 && own_a > 0)
       copy_audio(st.x_a, own_a, 0, out.audio.data(), base.audio_t, win.audio_begin + commit_a, own_a);
     owned_v = std::max(owned_v, win.video_begin + ctx.win_t);
@@ -1021,8 +1042,9 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
 }
 
 void run_joint_phase(Model& model, const Request& base, std::span<const ContextWindow> windows, WindowContext& ctx,
-                     RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank, WindowProgress& wp,
-                     std::vector<float>& x_video, std::vector<float>& x_audio, Result& result, cudaStream_t stream) {
+                     RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank, SpectralBaseline& spectral_base,
+                     WindowProgress& wp, std::vector<float>& x_video, std::vector<float>& x_audio, Result& result,
+                     cudaStream_t stream) {
   const Buffers& b = model.buffers;
   Latents phase2_latents = b.latents;
   if (ctx.phase2_disable_mask) phase2_latents.mask = nullptr;
@@ -1106,6 +1128,17 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     }
     if (has_pending) retire(pending_wi, pending_slot);
     normalize_windowed_output(base, ctx, ev.step, acc_video, acc_audio, w_video, w_audio);
+    if (base.spectral_clamp > 0.f && base.video_t > ctx.win_t &&
+        spectral_step_window_weight(ev.sigma, ev.step, ctx.steps, ev.sigma_next) > 1e-4f) {
+      if (!spectral_base.valid) {
+        std::vector<float> win0(ctx.win_v_floats);
+        copy_video(acc_video.data(), base.video_t, 0, win0.data(), ctx.win_t, 0, ctx.win_t, ctx.hw);
+        spectral_base = extract_spectral_baseline(win0, ctx.win_t, base.video_h, base.video_w, 0);
+      }
+      clamp_x0_spectral_envelope(acc_video, base.video_t, base.video_h, base.video_w, ctx.win_t, spectral_base,
+                                 ev.sigma, ev.step, ctx.steps, ev.sigma_next, base.spectral_clamp, 1.05f, 0.25f,
+                                 ctx.win_t % 5);
+    }
   };
 
   int eval_idx = ctx.seq_evals;
@@ -1250,9 +1283,11 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
 
   Result result;
   result.refiner_ms = ctx.refiner_ms;
+  SpectralBaseline spectral_base = base.spectral_baseline;
   std::vector<float> x_video, x_audio;
   if (seq_steps > 0) {
-    SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream);
+    SeqState seq =
+        run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, spectral_base, wp, result, stream);
     x_video = std::move(seq.video);
     x_audio = std::move(seq.audio);
   } else {
@@ -1261,7 +1296,8 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   }
   if (seq_steps < ctx.steps) {
     prepare_phase2_state(model, base, windows, ctx, restore_reblock, stream);
-    run_joint_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, x_video, x_audio, result, stream);
+    run_joint_phase(model, base, windows, ctx, restore_reblock, qkv_bank, spectral_base, wp, x_video, x_audio, result,
+                    stream);
   }
 
   plan::sync(model.plan);

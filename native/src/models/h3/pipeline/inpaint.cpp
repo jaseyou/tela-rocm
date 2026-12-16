@@ -24,6 +24,78 @@ bool is_latent_canvas_path(const std::filesystem::path& path) {
   return parse::ascii_lower(path.extension().string()) == ".safetensors";
 }
 
+LoadedLatentFile load_latent_safetensors(const std::filesystem::path& path, const char* param_name) {
+  const Safetensors st(path);
+  if (!st.has("video"))
+    throw engine::ValidationError(std::format("{}: missing 'video' tensor", param_name), param_name);
+  const TensorView& info = st.at("video");
+  if (!is_float_dtype(info.dtype))
+    throw engine::ValidationError(std::format("{}: 'video' must be F32/F16/BF16", param_name), param_name);
+  std::int64_t t = 0, h = 0, w = 0;
+  if (info.shape.size() == 4 && info.shape[0] == model::latent_channels) {
+    t = info.shape[1], h = info.shape[2], w = info.shape[3];
+  } else if (info.shape.size() == 5 && info.shape[0] == 1 && info.shape[1] == model::latent_channels) {
+    t = info.shape[2], h = info.shape[3], w = info.shape[4];
+  } else {
+    throw engine::ValidationError(std::format("{}: expected video shape [24,T,H,W] or [1,24,T,H,W]", param_name),
+                                  param_name);
+  }
+  if (t < 1 || h < model::patch || w < model::patch || (h % model::patch) != 0 || (w % model::patch) != 0)
+    throw engine::ValidationError(std::format("{}: invalid latent video shape {}x{}x{}", param_name, t, h, w),
+                                  param_name);
+
+  LoadedLatentFile out;
+  out.video = read_as<float>(st, "video");
+  const std::size_t expected_v = std::size_t(model::latent_channels) * std::size_t(t) * std::size_t(h) * std::size_t(w);
+  if (out.video.size() != expected_v || !std::ranges::all_of(out.video, [](float v) { return std::isfinite(v); }))
+    throw engine::ValidationError(std::format("{}: invalid or non-finite video latent data", param_name), param_name);
+  out.video_t = int(t), out.video_h = int(h), out.video_w = int(w);
+
+  if (st.has("audio")) {
+    const TensorView& ainfo = st.at("audio");
+    std::int64_t at = 0;
+    if (ainfo.shape.size() == 3 && ainfo.shape[0] == model::audio_in && ainfo.shape[1] == model::audio_streams) {
+      at = ainfo.shape[2];
+    } else if (ainfo.shape.size() == 4 && ainfo.shape[0] == 1 && ainfo.shape[1] == model::audio_in &&
+               ainfo.shape[2] == model::audio_streams) {
+      at = ainfo.shape[3];
+    } else {
+      throw engine::ValidationError(std::format("{}: invalid 'audio' shape", param_name), param_name);
+    }
+    out.audio_unscaled = read_as<float>(st, "audio");
+    out.audio_t = int(at);
+  } else if (st.has("audio_scaled")) {
+    const TensorView& ainfo = st.at("audio_scaled");
+    std::int64_t at = 0;
+    if (ainfo.shape.size() == 4 && ainfo.shape[0] == 1 && ainfo.shape[1] == model::audio_in &&
+        ainfo.shape[2] == model::audio_streams) {
+      at = ainfo.shape[3];
+    } else if (ainfo.shape.size() == 3 && ainfo.shape[0] == model::audio_in && ainfo.shape[1] == model::audio_streams) {
+      at = ainfo.shape[2];
+    } else {
+      throw engine::ValidationError(std::format("{}: invalid 'audio_scaled' shape", param_name), param_name);
+    }
+    out.audio_unscaled = read_as<float>(st, "audio_scaled");
+    float scale = 1.f;
+    if (st.has("audio_scale")) {
+      const std::vector<float> sv = read_as<float>(st, "audio_scale");
+      if (sv.size() == 1 && std::isfinite(sv[0]) && sv[0] > 0.f) scale = sv[0];
+    }
+    if (scale != 1.f) {
+      const float inv = 1.f / scale;
+      for (float& v : out.audio_unscaled) v *= inv;
+    }
+    out.audio_t = int(at);
+  }
+  if (out.audio_t > 0) {
+    const std::size_t expected_a = std::size_t(model::audio_in) * model::audio_streams * std::size_t(out.audio_t);
+    if (out.audio_unscaled.size() != expected_a ||
+        !std::ranges::all_of(out.audio_unscaled, [](float v) { return std::isfinite(v); }))
+      throw engine::ValidationError(std::format("{}: invalid or non-finite audio latent data", param_name), param_name);
+  }
+  return out;
+}
+
 namespace {
 
 CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& eff) {

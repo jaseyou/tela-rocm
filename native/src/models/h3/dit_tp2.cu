@@ -1937,6 +1937,7 @@ void tp2_run_blocks(Model& model, const Request& request, int eval_idx, int eval
       tp2.p2p_enabled && tp2.graph_enabled && !tp2.graph_failed && !tp2.profile_enabled &&
       attention.cuda_graph != plan::CudaGraph::off &&
       skip_block_mask == 0 && is_dense && !reuse_active && request.layout_no_kf.rows == 0 &&
+      !(request.context_hf_damp > 0.f && request.prefix_video_t > 0) &&
       b0.step_curve != nullptr && b0.step_ranges != nullptr &&
       b1.step_curve != nullptr && b1.step_ranges != nullptr &&
       (!chunked_qkv || has_lagged) && tp2.graph_warmed[cfg_slot] && mode_graph_safe;
@@ -2090,6 +2091,13 @@ void tp2_run_blocks(Model& model, const Request& request, int eval_idx, int eval
     CUDA_CHECK(cudaEventRecord(tp2.prof.ev_step_begin, stream));
   }
 
+  const auto video_seg_it = std::find_if(layout.segments.begin(), layout.segments.end(),
+                                         [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
+  const int video_row_off = (video_seg_it != layout.segments.end() && video_seg_it->end > video_seg_it->begin)
+                                ? layout.engine_row[video_seg_it->begin]
+                                : -1;
+  const bool apply_ctx_damp = request.context_hf_damp > 0.f && request.prefix_video_t > 0 && video_row_off >= 0;
+
   CUDA_CHECK(cudaEventRecord(tp2.ev_h_bcast, stream));
   tp2.launch_on_rank1([&] {
     CUDA_CHECK(cudaStreamWaitEvent(tp2.stream1, tp2.ev_h_bcast, 0));
@@ -2099,6 +2107,11 @@ void tp2_run_blocks(Model& model, const Request& request, int eval_idx, int eval
       if (block < 64 && ((skip_block_mask >> block) & 1ULL) != 0) continue;
       const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
       run_block(m1, m1.weights.blocks[block], at, mod, attention, b1.h, tp2.stream1, &layout);
+      if (apply_ctx_damp && block >= 18 && block <= 25) {
+        damp_context_tokens_hf_gpu(b1.h + std::size_t(video_row_off) * hidden, b1.y, request.video_t,
+                                   request.video_h / 2, request.video_w / 2, hidden, request.prefix_video_t,
+                                   request.context_hf_damp, false, tp2.stream1);
+      }
     }
   });
 
@@ -2106,6 +2119,11 @@ void tp2_run_blocks(Model& model, const Request& request, int eval_idx, int eval
     if (block < 64 && ((skip_block_mask >> block) & 1ULL) != 0) continue;
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
     run_block(model, model.weights.blocks[block], at, mod, attention, b0.h, stream, &layout);
+    if (apply_ctx_damp && block >= 18 && block <= 25) {
+      damp_context_tokens_hf_gpu(b0.h + std::size_t(video_row_off) * hidden, b0.y, request.video_t,
+                                 request.video_h / 2, request.video_w / 2, hidden, request.prefix_video_t,
+                                 request.context_hf_damp, false, stream);
+    }
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
       model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);

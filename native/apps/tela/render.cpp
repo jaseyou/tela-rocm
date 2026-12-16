@@ -4,11 +4,13 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "models/h3/anti_burn.h"
 #include "tela/engine.h"
 #include "output_name.h"
 #include "preview.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +35,7 @@ struct RenderCli {
   std::vector<fs::path> batch_guides;
   fs::path output;
   std::string request, name, shots, from;
+  int shots_overlap = 0;
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
@@ -225,6 +228,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.refs.add(val);
     } else if (norm == "shots") {
       cli.shots = cur.need(key, eq);
+    } else if (norm == "shots-overlap") {
+      cli.shots_overlap = parse_flag_int<int>(key, cur.need(key, eq));
+      if (cli.shots_overlap < 5 || (cli.shots_overlap % 17) != 5)
+        usage("--shots-overlap must be 17n+5 (e.g. 22, 39)");
     } else if (norm == "prompt") {
       apply_spec_field(cli.spec, "prompt", cur.need(key, eq), SpecPolicy::local_fs);
       cli.has_prompt = true;
@@ -830,7 +837,259 @@ void run_clips(const RenderCli& cli) {
   }
 }
 
+void run_shots_latent(const RenderCli& cli) {
+  if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
+  if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
+  if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty())
+    throw std::runtime_error("--shots cannot be combined with --" + lkey);
+  if (!dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("--shots cannot be combined with --dub");
+  const bool latent_out = is_latent_output_ext(cli.output);
+  if (!latent_out) engine::require_media_tool("ffmpeg", "--shots");
+  check_refs_exist(cli.refs);
+  validate_local_media_inputs(cli.spec);
+
+  const std::string ff_key = role_key(engine::OptionRole::first_frame);
+  const std::string lf_key = role_key(engine::OptionRole::last_frame);
+  const std::string cli_ff = role_value(cli.spec.options, engine::OptionRole::first_frame);
+  const std::string cli_lf = role_value(cli.spec.options, engine::OptionRole::last_frame);
+
+  const std::vector<ShotEntry> shots = load_shots_json(cli.shots);
+  for (std::size_t i = 0; i < shots.size(); ++i) {
+    const ShotEntry& sh = shots[i];
+    const std::string tag = "--shots (latent): shot " + std::to_string(i + 1) + ": ";
+    if (const std::string lkey = active_latent_only_key(sh.spec.options); !lkey.empty())
+      throw std::runtime_error(tag + "cannot use --" + lkey + " in --shots");
+    const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
+    check_refs_exist(eff_refs, tag);
+    check_audio_ref_mode(eff_refs.audios.size(), cli.spec.options);
+  }
+  validate_shot_media_upfront(shots);
+
+  const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
+  const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
+
+  std::unique_ptr<PreviewHud> open_hud;
+  if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
+    open_hud = std::make_unique<PreviewHud>("storyboard-latent", cli.preview_scale);
+  std::vector<std::string> open_opts = cli.spec.options;
+  if (!has_option_key(open_opts, "audio")) open_opts.push_back("audio=generate");
+  const Engine engine(open_opts, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
+  HudDetachGuard detach{engine.handle, open_hud};
+  const engine::RenderMeta meta = engine::render_meta(engine.handle);
+  tela_output_spec init_spec{};
+  tela_get_output_spec(engine.handle, &init_spec);
+  const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
+  const int cli_default_frames = resolve_frames_for_fps(cli.spec, shot_fps);
+
+  const fs::path tmp_dir = fs::temp_directory_path() /
+                           ("tela-shots-lat-" + std::to_string(os::process_id()) + "-" + std::to_string(random_seed()));
+  fs::create_directories(tmp_dir);
+  struct DirCleanup {
+    fs::path dir;
+    ~DirCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+  } cleanup{tmp_dir};
+
+  std::array<std::vector<float>, 24> stitched_v_ch;
+  std::array<std::vector<float>, 64> stitched_a_lane;
+  std::vector<float> stitched_pcm;
+  int total_v_t = 0, total_a_t = 0, lat_h = 0, lat_w = 0;
+  bool has_audio_lat = false;
+  int history_frames = 0;
+  fs::path root_latent_path, prev_latent_path;
+  const int req_w = cli.spec.width, req_h = cli.spec.height;
+
+  for (std::size_t i = 0; i < shots.size(); ++i) {
+    const ShotEntry& sh = shots[i];
+    int eff_frames =
+        (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;
+    if (eff_frames <= 0) eff_frames = 107;
+    if (eff_frames <= cli.shots_overlap || (eff_frames % 17) != 5)
+      throw std::runtime_error("--shots-overlap: shot " + std::to_string(i + 1) +
+                               " frames (" + std::to_string(eff_frames) + ") must be 17n+5 and > --shots-overlap");
+
+    std::vector<std::string> delta = sh.spec.options;
+    delta.push_back("audio-only-decode=on");
+    delta.push_back("decode-latent=off");
+    if (!has_option_key(delta, "audio") && !has_option_key(cli.spec.options, "audio"))
+      delta.push_back("audio=generate");
+    if (i == 0) {
+      delta.push_back("prefix-latent=off");
+      delta.push_back("spectral-ref-latent=off");
+      delta.push_back("prefix-frames=0");
+      delta.push_back("history-frames=0");
+      const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, 0, shots.size());
+      if (!ff_key.empty() && sf.first != "off") delta.push_back(ff_key + "=" + sf.first);
+      if (!lf_key.empty() && sf.last != "off") delta.push_back(lf_key + "=" + sf.last);
+    } else {
+      if (!ff_key.empty()) delta.push_back(ff_key + "=off");
+      if (!lf_key.empty()) delta.push_back(lf_key + "=off");
+      delta.push_back("prefix-latent=" + prev_latent_path.string());
+      delta.push_back("spectral-ref-latent=" + root_latent_path.string());
+      delta.push_back("prefix-frames=" + std::to_string(cli.shots_overlap));
+      delta.push_back("history-frames=" + std::to_string(history_frames));
+    }
+    const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
+    delta.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
+    engine.set(delta);
+
+    const LoadedRefs media = load_refs(eff_refs, eff_frames + 32);
+    const std::uint64_t seed = sh.has_seed ? sh.spec.seed : (cli.spec.seed + i);
+    const float cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
+    const std::string& pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.spec.prompt,
+                                            req_w, req_h, eff_frames, seed, pneg, cfg);
+    bool had_preview = false;
+    const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
+    const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
+
+    tela_output_spec ospec{};
+    tela_get_output_spec(engine.handle, &ospec);
+    if (!out.latent || ospec.latent_c != 24 || ospec.latent_t <= 0 || ospec.latent_h <= 0 || ospec.latent_w <= 0)
+      throw std::runtime_error("--shots-overlap: missing video latent from shot " + std::to_string(i + 1));
+
+    const fs::path shot_lat_path = tmp_dir / (label + ".safetensors");
+    write_latent_output(engine.handle, out, ospec, shot_lat_path);
+    if (i == 0) {
+      root_latent_path = shot_lat_path;
+      lat_h = ospec.latent_h;
+      lat_w = ospec.latent_w;
+    } else if (ospec.latent_h != lat_h || ospec.latent_w != lat_w) {
+      throw std::runtime_error("--shots-overlap: shot " + std::to_string(i + 1) + " spatial geometry mismatch");
+    }
+
+    const int seg_frames = (ospec.latent_t - 2) / 5 * 17 + 5;
+    int skip_v = 0, skip_a = 0;
+    if (i > 0) {
+      const model::PrefixSpan sp = model::compute_prefix_span(history_frames, seg_frames, cli.shots_overlap);
+      skip_v = sp.video_t;
+      skip_a = sp.audio_t;
+    }
+
+    const std::size_t hw = std::size_t(lat_h) * lat_w;
+    const int keep_v = ospec.latent_t - skip_v;
+    for (int c = 0; c < 24; ++c) {
+      const float* src = out.latent + (std::size_t(c) * ospec.latent_t + skip_v) * hw;
+      stitched_v_ch[std::size_t(c)].insert(stitched_v_ch[std::size_t(c)].end(), src, src + std::size_t(keep_v) * hw);
+    }
+    total_v_t += keep_v;
+
+    const float* adata = nullptr;
+    std::size_t afloats = 0;
+    int ashape[4]{};
+    int andim = 0;
+    int seg_audio_t = 0;
+    if (tela_get_audio_latent(engine.handle, &adata, &afloats, ashape, &andim) == 0 && adata && afloats > 0 &&
+        andim == 3 && ashape[0] == 32 && ashape[1] == 2) {
+      has_audio_lat = true;
+      seg_audio_t = ashape[2];
+      const int keep_a = seg_audio_t - skip_a;
+      for (int l = 0; l < 64; ++l) {
+        const float* src = adata + std::size_t(l) * seg_audio_t + skip_a;
+        stitched_a_lane[std::size_t(l)].insert(stitched_a_lane[std::size_t(l)].end(), src, src + keep_a);
+      }
+      total_a_t += keep_a;
+    }
+
+    if (out.audio && out.audio_samples > 0 && out.audio_rate == 32000 && seg_audio_t > 0) {
+      model::append_pcm_crossfade(stitched_pcm, {out.audio, std::size_t(out.audio_samples) * 2}, seg_audio_t, skip_a);
+    }
+
+    prev_latent_path = shot_lat_path;
+    history_frames = (i == 0) ? seg_frames : (history_frames + seg_frames - cli.shots_overlap);
+    log("shot_latent",
+        std::string("i=") + std::to_string(i + 1) + "/" + std::to_string(shots.size()) +
+            " seg_f=" + std::to_string(seg_frames) + " total_f=" + std::to_string(history_frames) +
+            " skip_v=" + std::to_string(skip_v) + " skip_a=" + std::to_string(skip_a) +
+            " sample_ms=" + std::to_string(out.sample_ms) + " audio_dec_ms=" + std::to_string(out.decode_ms) +
+            " video_decodes=0");
+  }
+
+  std::vector<float> flat_video;
+  flat_video.reserve(std::size_t(24) * total_v_t * lat_h * lat_w);
+  for (int c = 0; c < 24; ++c)
+    flat_video.insert(flat_video.end(), stitched_v_ch[std::size_t(c)].begin(), stitched_v_ch[std::size_t(c)].end());
+  std::vector<float> flat_audio;
+  if (has_audio_lat && total_a_t > 0) {
+    flat_audio.reserve(std::size_t(64) * total_a_t);
+    for (int l = 0; l < 64; ++l)
+      flat_audio.insert(flat_audio.end(), stitched_a_lane[std::size_t(l)].begin(), stitched_a_lane[std::size_t(l)].end());
+  }
+
+  const int final_w = lat_w * 16, final_h = lat_h * 16;
+  output_name::Fields fields;
+  fields.prompt = shots[0].spec.prompt;
+  fields.model = meta.model;
+  fields.quant = meta.quant;
+  fields.seed = cli.spec.seed;
+  fields.width = final_w;
+  fields.height = final_h;
+  fields.frames = history_frames;
+  auto reserved = output_name::reserve(out_spec, fields);
+  RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, final_w, final_h, history_frames);
+  if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
+  const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
+
+  auto save_stitched_safetensors = [&](const fs::path& dst) {
+    std::vector<std::pair<std::string, TensorView>> tensors;
+    tensors.emplace_back("video", TensorView{Dtype::f32, {24, total_v_t, lat_h, lat_w},
+                                             reinterpret_cast<const std::byte*>(flat_video.data()),
+                                             flat_video.size() * sizeof(float)});
+    if (!flat_audio.empty()) {
+      tensors.emplace_back("audio", TensorView{Dtype::f32, {32, 2, total_a_t},
+                                               reinterpret_cast<const std::byte*>(flat_audio.data()),
+                                               flat_audio.size() * sizeof(float)});
+    }
+    std::vector<std::pair<std::string, std::string>> st_meta = {{"format", "tela_av_latent_v1"},
+                                                                {"frames", std::to_string(history_frames)}};
+    if (!embed_json.empty()) st_meta.emplace_back("tela", embed_json);
+    write_safetensors(dst, tensors, st_meta);
+  };
+
+  if (latent_out) {
+    save_stitched_safetensors(reserved.path());
+    reserved.commit();
+    if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
+    log("saved", reserved.path().string());
+    return;
+  }
+
+  if (!stitched_pcm.empty()) model::align_final_pcm(stitched_pcm, 32000, history_frames);
+  const fs::path stitched_lat = tmp_dir / "stitched_full.safetensors";
+  save_stitched_safetensors(stitched_lat);
+
+  std::vector<std::string> dec_delta = {
+      "decode-latent=" + stitched_lat.string(),
+      "audio-only-decode=off",
+      "prefix-latent=off",
+      "spectral-ref-latent=off",
+      "audio=none",
+  };
+  engine.set(dec_delta);
+  tela_inputs dec_in{};
+  dec_in.prompt = "decode_latent";
+  tela_outputs dec_out{};
+  if (tela_render(engine.handle, &dec_in, &dec_out))
+    throw std::runtime_error(tela_error(engine.handle));
+
+  tela_outputs final_out = dec_out;
+  if (!stitched_pcm.empty()) {
+    final_out.audio = stitched_pcm.data();
+    final_out.audio_samples = int(stitched_pcm.size() / 2);
+    final_out.audio_rate = 32000;
+  }
+  engine::write_clip(final_out, reserved.path(), cli.spec.video_encode, 24.0, embed_json);
+  reserved.commit();
+  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
+  log("saved", reserved.path().string() + " (shots=" + std::to_string(shots.size()) +
+                   " frames=" + std::to_string(history_frames) + " video_decodes=1)");
+}
+
 void run_shots(const RenderCli& cli) {
+  if (cli.shots_overlap > 0) {
+    run_shots_latent(cli);
+    return;
+  }
   if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
   if (is_latent_output_ext(cli.output))

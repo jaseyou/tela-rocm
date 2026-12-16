@@ -80,6 +80,16 @@ struct Options : engine::Options {
   std::filesystem::path canvas;
   std::filesystem::path dub;
   engine::MaskSpec mask;
+  // 吸收 ComfyUI-Tela-Bridge（潜空间前缀接续）与 PrefixStream（零 NFE 防烧糊）
+  std::filesystem::path prefix_latent;
+  std::filesystem::path spectral_ref_latent;
+  std::filesystem::path decode_latent;
+  int prefix_frames = 0;
+  int history_frames = 0;
+  float spectral_clamp = 0.f;
+  float join_match = 0.f;
+  float context_hf_damp = 0.f;
+  bool is_audio_only_decode = false;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_video_vae = false;

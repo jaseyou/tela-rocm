@@ -399,11 +399,12 @@ class Codecs {
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
-                                   AudioWindow audio_window = {}, bool lock_video = false) const;
+                                   AudioWindow audio_window = {}, bool lock_video = false,
+                                   bool audio_only_native_pcm = false) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},
-                 bool lock_video = false) const;
+                 bool lock_video = false, bool audio_only_native_pcm = false) const;
 
  private:
   friend class PrefetchGuard;

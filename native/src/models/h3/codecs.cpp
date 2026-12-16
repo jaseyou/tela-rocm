@@ -1237,11 +1237,12 @@ void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, c
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
-                                         AudioWindow audio_window, bool lock_video) const {
+                                         AudioWindow audio_window, bool lock_video,
+                                         bool audio_only_native_pcm) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   std::size_t need = 0;
-  if (!lock_video) {
+  if (!lock_video && !audio_only_native_pcm) {
     need = impl_->use_image_vae(t)
                ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
                                                   impl_->vram_budget.load(std::memory_order_acquire))
@@ -1255,16 +1256,17 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const tela_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
-                       AudioWindow audio_window, bool lock_video) const {
+                       AudioWindow audio_window, bool lock_video, bool audio_only_native_pcm) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   Decoded out;
-  if (lock_video) {
-    out.frame_count = g.frames;
-    out.width = g.width;
-    out.height = g.height;
-    out.vae_label = "video-locked (remux)";
-    log("decode", "video_vae: skipped (video-locked remux)");
+  if (lock_video || audio_only_native_pcm) {
+    out.frame_count = vae::Decoder::output_frames(request.video_t);
+    out.width = request.video_w * 16;
+    out.height = request.video_h * 16;
+    out.vae_label = audio_only_native_pcm ? "audio-only (native 40Hz PCM)" : "video-locked (remux)";
+    log("decode", audio_only_native_pcm ? "video_vae: skipped (audio-only latent continuation)"
+                                        : "video_vae: skipped (video-locked remux)");
   } else if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
     out.width = result.dwd_width;
@@ -1307,8 +1309,10 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     ensure_arena(arena, audio_vae::decode_scratch_bytes(dec, request.audio_t));
     out.audio = audio_vae::decode(dec, z.data(), request.audio_t, arena.at(0), stream);
     out.audio_rate = audio_vae::k_sample_rate;
-    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::k_sample_rate));
-    if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
+    if (!audio_only_native_pcm) {
+      const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::k_sample_rate));
+      if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
+    }
     if (is_partial_audio_lock(audio_mode, audio_window))
       splice_audio_window(out.audio, out.audio_rate,
                           forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only()), g.forced_audio().cut,

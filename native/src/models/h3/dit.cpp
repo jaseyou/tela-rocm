@@ -503,6 +503,16 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
       run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
     if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
+    // 吸收 PrefixStream：在 DiT 第 18..25 块对继承前缀隐藏状态做轻度 3x3 空间高频阻尼（默认关闭零开销）
+    if (!skip_blk && request.context_hf_damp > 0.f && request.prefix_video_t > 0 && block >= 18 && block <= 25) {
+      const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
+                                      [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
+      if (video != layout.segments.end() && video->end > video->begin) {
+        __nv_bfloat16* vh = b.h + std::size_t(layout.engine_row[video->begin]) * hidden;
+        damp_context_tokens_hf_gpu(vh, b.y, request.video_t, request.video_h / 2, request.video_w / 2, hidden,
+                                   request.prefix_video_t, request.context_hf_damp, false, stream);
+      }
+    }
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {

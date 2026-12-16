@@ -1139,6 +1139,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
   }
 
+  std::vector<float> spectral_host_buf;
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
@@ -1199,6 +1200,20 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       }
     }
     mask_output(request, b.latents, ev.step, b.denoised, stream);
+    // 吸收 PrefixStream：零 NFE 循环内单侧 C1 软拐点 x0 频谱包络限幅（仅对新生成区 t >= prefix_video_t 生效，末步自动跳过）
+    if (request.spectral_clamp > 0.f && request.spectral_baseline.valid && request.prefix_video_t > 0 &&
+        spectral_step_window_weight(ev.sigma, ev.step, steps, ev.sigma_next) > 1e-4f) {
+      const std::size_t v_floats = b.latents.video_floats;
+      spectral_host_buf.resize(v_floats);
+      CUDA_CHECK(cudaMemcpyAsync(spectral_host_buf.data(), b.denoised, v_floats * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+      clamp_x0_spectral_envelope(spectral_host_buf, request.video_t, request.video_h, request.video_w,
+                                 request.prefix_video_t, request.spectral_baseline, ev.sigma, ev.step, steps,
+                                 ev.sigma_next, request.spectral_clamp, 1.05f, 0.25f, request.spectral_phase_offset);
+      CUDA_CHECK(cudaMemcpyAsync(b.denoised, spectral_host_buf.data(), v_floats * sizeof(float),
+                                 cudaMemcpyHostToDevice, stream));
+    }
   };
 
   auto run_one_step = [&](int step, int eval_idx, bool sub, bool skip) {

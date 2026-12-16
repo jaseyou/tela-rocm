@@ -535,6 +535,30 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "dub") {
     set_opt_path(options.dub, key, value);
     options.pack.is_lock_video = !options.dub.empty();
+  } else if (key == "prefix-latent") {
+    set_opt_path(options.prefix_latent, key, value);
+  } else if (key == "spectral-ref-latent") {
+    set_opt_path(options.spectral_ref_latent, key, value);
+  } else if (key == "decode-latent") {
+    set_opt_path(options.decode_latent, key, value);
+  } else if (key == "prefix-frames") {
+    options.prefix_frames = parse_nonneg_int(key, value);
+  } else if (key == "history-frames") {
+    options.history_frames = parse_nonneg_int(key, value);
+  } else if (key == "spectral-clamp") {
+    const float v = number<float>(key, value, value);
+    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.spectral_clamp = v;
+  } else if (key == "join-match") {
+    const float v = number<float>(key, value, value);
+    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.join_match = v;
+  } else if (key == "context-hf-damp") {
+    const float v = number<float>(key, value, value);
+    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.context_hf_damp = v;
+  } else if (key == "audio-only-decode") {
+    options.is_audio_only_decode = toggle(key, value);
   } else if (key == "guidance") {
     apply_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
@@ -661,6 +685,15 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"diff-diffusion", K::text, H::allow},
       {"facefix", K::flag, H::allow},
       {"dub", K::media_input, H::upload_only},
+      {"prefix-latent", K::media_input, H::upload_only},
+      {"spectral-ref-latent", K::media_input, H::upload_only},
+      {"decode-latent", K::media_input, H::upload_only},
+      {"prefix-frames", K::integer, H::allow},
+      {"history-frames", K::integer, H::allow},
+      {"spectral-clamp", K::number, H::allow},
+      {"join-match", K::number, H::allow},
+      {"context-hf-damp", K::number, H::allow},
+      {"audio-only-decode", K::flag, H::deny},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
       {"spark", K::flag, H::allow},

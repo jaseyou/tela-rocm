@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/fetch.h"
+#include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -183,6 +184,33 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   tela_output_spec ospec{};
   tela_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
+  if (ascii_lower(fs::path(job.out).extension().string()) == ".safetensors") {
+    if (!out.latent || out.latent_floats == 0 || ospec.latent_c <= 0 || ospec.latent_t <= 0 || ospec.latent_h <= 0 ||
+        ospec.latent_w <= 0)
+      throw std::runtime_error("serve: render produced no video latent for safetensors output");
+    std::vector<std::pair<std::string, TensorView>> tensors;
+    tensors.emplace_back("video", TensorView{Dtype::f32, {ospec.latent_c, ospec.latent_t, ospec.latent_h, ospec.latent_w},
+                                             reinterpret_cast<const std::byte*>(out.latent),
+                                             out.latent_floats * sizeof(float)});
+    const float* adata = nullptr;
+    std::size_t afloats = 0;
+    int ashape[4]{};
+    int andim = 0;
+    if (tela_get_audio_latent(st.engine, &adata, &afloats, ashape, &andim) == 0 && adata && afloats > 0 && andim > 0) {
+      tensors.emplace_back("audio", TensorView{Dtype::f32, std::vector<std::int64_t>(ashape, ashape + andim),
+                                               reinterpret_cast<const std::byte*>(adata), afloats * sizeof(float)});
+    }
+    const int eff_f = ospec.latent_t > 1 ? ((ospec.latent_t - 2) / 5 * 17 + 5) : 1;
+    std::vector<std::pair<std::string, std::string>> meta = {
+        {"format", "tela_av_latent_v1"},
+        {"frames", std::to_string(eff_f)},
+        {"fps", "24"},
+    };
+    write_safetensors(job.out, tensors, meta);
+    return RenderResult{job.out, since_ms(t0), out.sample_ms, out.encode_ms, out.pack_ms, out.restore_ms,
+                        out.sample_ms, out.decode_ms, since_ms(io0), out.is_cache_hit != 0, eff_f,
+                        ospec.latent_w * 16, ospec.latent_h * 16, out.audio_samples, out.audio_rate};
+  }
   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
                      {}, dub_source_video(eff));
   const double dit_ms = out.sample_ms;

@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "engine/inpaint.h"
 #include "engine/pipeline.h"
+#include "models/h3/anti_burn.h"
 #include "models/h3/cache.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
@@ -58,6 +59,24 @@ struct TwoStagePlan {
   float split_sigma = 0.f;
 };
 
+struct LoadedLatentFile {
+  std::vector<float> video;
+  int video_t = 0, video_h = 0, video_w = 0;
+  std::vector<float> audio_unscaled;
+  int audio_t = 0;
+};
+
+struct PrefixState {
+  bool active = false;
+  model::PrefixSpan span{};
+  int history_frames = 0;
+  int first_new_global_t = 0;
+  std::vector<float> video_tail;
+  std::vector<float> audio_tail_unscaled;
+  std::vector<float> parent_tail5;
+  model::SpectralBaseline baseline{};
+};
+
 struct RenderState {
   tela_inputs eff{};
   std::vector<tela_video> eff_guides;
@@ -74,6 +93,7 @@ struct RenderState {
   engine::KeyframeInputs keyframes;
   std::vector<engine::Keyframe> guide_clip_keyframes;
   CanvasState canvas;
+  PrefixState prefix;
   std::vector<engine::RefModBlock> refmod_blocks;
   TwoStagePlan two_stage;
   std::optional<engine::Encoded> stage2_encoded;
@@ -94,6 +114,7 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
 
 bool is_latent_canvas_path(const std::filesystem::path& path);
+LoadedLatentFile load_latent_safetensors(const std::filesystem::path& path, const char* param_name = "prefix-latent");
 void check_canvas_options(const model::Options& opts);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
