@@ -20,6 +20,9 @@ struct MlpHooks {
   int post_begin = 0;
   int post_end = 0;
   bool post_fc1_needs_input = false;
+  // TP=2 分块异步推送钩子：每块 fc2 写完 y_out 后触发，保持 swiglu_quant 融合开启
+  ChunkReadyFn on_y_chunk = nullptr;
+  void* on_y_chunk_ctx = nullptr;
 };
 
 struct Mlp {

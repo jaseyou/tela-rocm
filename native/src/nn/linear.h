@@ -25,6 +25,8 @@ inline constexpr perf::OffReason k_off_bf16{"bf16", false}, k_off_branch_lora{"b
 inline constexpr perf::OffReason k_off_norm_unsupported{"norm", true}, k_off_shape_unsupported{"shape", true},
     k_off_mixed_format{"mixed_format", true};
 
+using ChunkReadyFn = void (*)(void* ctx, int row_begin, int rows, cudaStream_t stream);
+
 struct LinearHooks {
   int tap_slot = 0;
   PostChunkFn post = nullptr;
@@ -32,6 +34,9 @@ struct LinearHooks {
   int post_begin = 0;
   int post_end = 0;
   bool post_needs_input = false;
+  // TP=2 分块异步推送钩子：每个输出分块写完 y_out 后触发，不影响 quant_norm/swiglu_quant 融合门控
+  ChunkReadyFn on_y_chunk = nullptr;
+  void* on_y_chunk_ctx = nullptr;
 };
 
 struct Linear {

@@ -260,6 +260,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                               h_mut, gate_out, fc2_y_tmp, fuse_fc2_gate,
                               chunk_post_fc2 ? hooks.post_fc2 : nullptr, hooks.post_ctx,
                               hooks.post_begin, hooks.post_end, local, chunk_r0, n);
+    if (hooks.on_y_chunk && out_mode == detail::OutMode::write_y) {
+      hooks.on_y_chunk(hooks.on_y_chunk_ctx, local, n, c.stream);
+    }
   }
 }
 

@@ -514,6 +514,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
 void run_dit_blocks(Model& model, const Request& request, int eval_idx, int eval_count, float sigma,
                     const Modulation& mod, const plan::Settings& attention, cudaStream_t stream,
                     std::uint64_t skip_block_mask = 0) {
+  if (model.tp2) {
+    tp2_run_blocks(model, request, eval_idx, eval_count, sigma, mod, attention, true, stream, skip_block_mask);
+    return;
+  }
   struct EagerCtx {
     Model* model;
     const Request* request;
@@ -1049,6 +1053,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const nn::LinearHooks qkv_hooks{.tap_slot = 0, .post = ref_active ? &post_ref_qkv : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
                                   .post_needs_input = false};
+  const bool is_tp2 = (model.tp_size == 2 && model.tp2_ref != nullptr);
+  if (is_tp2) tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 0, stream);
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
     if (b.qkv_chunk > 0 && fused_quant)
@@ -1058,12 +1064,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
   g0.release();
 
-  const bool is_tp2 = (model.tp_size == 2 && model.tp2_ref != nullptr);
+  const bool tp2_sdma = is_tp2 && tp2_uses_sdma_overlap(*model.tp2_ref);
   const bool fuse_gate = should_fuse_gate(model.profile) && !is_tp2;
   const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16 : (is_tp2 ? k_off_tp2 : nn::k_off_small_l2);
   perf::state().record_fusion("attn_gate", fuse_gate, gate_off);
   perf::state().record_fusion("mlp_gate", fuse_gate, gate_off);
 
+  if (is_tp2) tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 1, stream);
   {
     Ring::Guard g1;
     if (linear_ring) {
@@ -1072,9 +1079,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
     nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
-    out_lin.chunk_rows = b.qkv_chunk;
+    out_lin.chunk_rows = (tp2_sdma && n > 4096) ? (b.qkv_chunk > 0 ? b.qkv_chunk : 4096) : b.qkv_chunk;
+    Tp2ChunkCtx out_sdma_ctx{model.tp2_ref, model.tp_rank, 0, b.y, hidden};
+    if (tp2_sdma) tp2_sdma_chunk_begin(*model.tp2_ref, model.tp_rank, 0, b.y, hidden);
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
-                                    .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
+                                    .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
+                                    .on_y_chunk = tp2_sdma ? &tp2_sdma_on_chunk : nullptr,
+                                    .on_y_chunk_ctx = tp2_sdma ? &out_sdma_ctx : nullptr};
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
@@ -1083,8 +1094,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
 
   if (is_tp2) {
+    tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 2, stream);
     tp2_allreduce_add_gated(*model.tp2_ref, model.tp_rank, 0, b.y, table + 2 * hidden, stride, ranges, count, row_mod,
                             h, n, hidden, stream);
+    tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 3, stream);
   } else if (!fuse_gate) {
     norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
   }
@@ -1099,19 +1112,25 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
     }
     const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
-                                 block.branch[3], b.swiglu_chunk, b.swiglu_quant);
+                                 block.branch[3], tp2_sdma ? 0 : b.swiglu_chunk, b.swiglu_quant);
+    Tp2ChunkCtx mlp_sdma_ctx{model.tp2_ref, model.tp_rank, 1, b.y, hidden};
+    if (tp2_sdma) tp2_sdma_chunk_begin(*model.tp2_ref, model.tp_rank, 1, b.y, hidden);
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,
                                  .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
-                                 .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
+                                 .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
+                                 .on_y_chunk = tp2_sdma ? &tp2_sdma_on_chunk : nullptr,
+                                 .on_y_chunk_ctx = tp2_sdma ? &mlp_sdma_ctx : nullptr};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) {
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
     } else if (is_tp2) {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
+      tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 4, stream);
       tp2_allreduce_add_gated(*model.tp2_ref, model.tp_rank, 1, b.y, table + 5 * hidden, stride, ranges, count, row_mod,
                               h, n, hidden, stream);
+      tp2_profile_mark(*model.tp2_ref, model.tp_rank, at.block, 5, stream);
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
       nn::add_gated(mc, mlp_gate, y_t);

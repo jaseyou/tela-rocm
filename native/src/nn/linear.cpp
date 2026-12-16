@@ -61,6 +61,9 @@ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& 
     detail::finish_linear_out(lin, c, call.out_mode, in.coded, in.plain, linear::Input::plain, br_ws,
                               call.y_out, {}, call.gate_out, y_tmp, fuse_gate, hooks.post,
                               hooks.post_ctx, hooks.post_begin, hooks.post_end, local, global_r0, n);
+    if (hooks.on_y_chunk && call.out_mode == detail::OutMode::write_y) {
+      hooks.on_y_chunk(hooks.on_y_chunk_ctx, local, n, c.stream);
+    }
   }
 }
 
