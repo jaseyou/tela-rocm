@@ -157,12 +157,17 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 > [!TIP]
 > When running with **ROCm 10.2 / TheRock** SDK wheels, prepend `_rocm_sdk_core/lib` to `LD_LIBRARY_PATH` at runtime so HIP virtual memory (`hipMemRelease`) releases pages cleanly back to `hipMemGetInfo`.
 
-### Important Weight Format Note (`W4A8`)
+### Important Weight & Video Runtime Notes (`W4A8` / `Spark` / Windowing)
 
 > [!WARNING]
-> **`tela` `W4A8` vs. ComfyUI `*_w4a8.safetensors`:**
-> `tela`'s `--quant dit=w4a8` and `--quant text=w4a8` require native **`HSVDQuant` + `Hadamard-GPTQ`** weights containing `qweight`, `wscales`, `lora_down`, `lora_up`, and `smooth` tensors (published in [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4), e.g., `minimax-h3-image-int4.safetensors` and `qwen3vl_32b_minimax_h3_int4.safetensors`).
-> Third-party ComfyUI `*_w4a8.safetensors` files with a single `weight_scale` tensor use a different quantization layout and are **not** compatible with `tela` `W4A8`.
+> **`tela` `W4A8` vs. ComfyUI `*_w4a8.safetensors` & Missing Video VAE:**
+> - `tela`'s `--quant dit=w4a8` and `--quant text=w4a8` require native **`HSVDQuant` + `Hadamard-GPTQ`** weights containing `qweight`, `wscales`, `lora_down`, `lora_up`, and `smooth` tensors (published in [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4), e.g., `minimax-h3-image-int4.safetensors` and `qwen3vl_32b_minimax_h3_int4.safetensors`). Third-party ComfyUI `*_w4a8.safetensors` files with a single `weight_scale` tensor are **not** compatible.
+> - The official `MiniMax-H3-INT4` repository does **not** bundle the video VAE. For MiniMax-H3 video generation, download `minimax_h3_video_vae_int8_convrot.safetensors` separately from `Comfy-Org/MiniMax-H3` (`vae/`) into `$TELA_MODELS/vae/` or `$COMFYUI_MODELS/vae/`.
+
+> [!TIP]
+> **MiniMax-H3 Video Speed & 15s High-Resolution Tips:**
+> - `--spark-warmup` defaults to `0.2` (so an 8-step run executes `ceil(8 * 0.2) = 2` full-dense warmup steps). For apples-to-apples speed comparisons against 0-warmup sparse baselines (or faster 8-step video renders), pass `--spark-warmup 0.125 --spark-topk 0.20` (1 dense step + 7 Spark steps) or `--spark-warmup 0.0`.
+> - For **15 s (`362f`) 1080p / 2K** video, prefer native sliding windows (`--window-frames 49 --window-overlap 9 --window-blend pin` on 32 GB R9700, or `--window-frames 125 --window-overlap 25 --vram-budget 17gb` on 24 GB 7900 XTX) instead of a single 362-frame window: this avoids quadratic $O(N^2)$ attention OOM/slowdown and lets a single 32 GB R9700 render **`2560×1440 × 362f` (`3.69 MP`) in `24.58 GiB` peak VRAM (`50/50` resident)**, and a 24 GB 7900 XTX render `1920×1088 × 362f` in `20.99 GiB`.
 
 ---
 
@@ -494,9 +499,14 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 ```
 
 > [!WARNING]
-> **避坑提示：`W4A8` 权重格式不互通**
-> `tela` 的 `--quant dit=w4a8` 与 `--quant text=w4a8` 仅支持官方 **`HSVDQuant` + `Hadamard-GPTQ`** 格式（权重内含 `qweight` / `wscales` / `lora_down` / `lora_up` / `smooth` 五组张量，位于 [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)）。
-> 社区常见的 ComfyUI 单 `weight_scale` 格式 `*_w4a8.safetensors` 与之格式不兼容，直接加载会报错。
+> **避坑提示：`W4A8` 权重格式不互通 & 官方 INT4 包需单独补视频 VAE**
+> - `tela` 的 `--quant dit=w4a8` 与 `--quant text=w4a8` 仅支持官方 **`HSVDQuant` + `Hadamard-GPTQ`** 格式（权重内含 `qweight` / `wscales` / `lora_down` / `lora_up` / `smooth` 五组张量，位于 [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)）。社区常见的 ComfyUI 单 `weight_scale` 格式 `*_w4a8.safetensors` 与之不兼容。
+> - 官方 `MiniMax-H3-INT4` 仓库**不包含视频 VAE**；跑 MiniMax-H3 视频时需另从 `Comfy-Org/MiniMax-H3` 的 `vae/` 单独下载 `minimax_h3_video_vae_int8_convrot.safetensors` 放入 `$TELA_MODELS/vae/` 或 `$COMFYUI_MODELS/vae/`。
+
+> [!TIP]
+> **MiniMax-H3 视频提速与 15 秒高分避坑提示：**
+> - `--spark-warmup` 默认值为 `0.2`（8 步时会按 `ceil(8×0.2) = 2` 强制跑满 **2 步全稠密**）。若在 8 步下追求速度或对标 0 预热稀疏基线，请显式指定 `--spark-warmup 0.125 --spark-topk 0.20`（1 步稠密 + 7 步稀疏）或 `--spark-warmup 0.0`。
+> - 跑 **15 秒（`362f`）1080p / 2K** 视频建议使用原生滑窗（如 32 GB R9700 用 `--window-frames 49 --window-overlap 9 --window-blend pin`，24 GB 7900 XTX 用 `--window-frames 125 --window-overlap 25 --vram-budget 17gb`），避开单窗 362 帧的 $O(N^2)$ 显存墙与长尾耗时：实测单卡 32 GB R9700 可直接跑通 **`2560×1440 / 362f`（`3.69 MP`）且峰值仅 `24.58 GiB`**（`50/50` 全常驻），24 GB 7900 XTX 跑 `1920×1088 / 362f` 峰值仅 `20.99 GiB`。
 
 ---
 
