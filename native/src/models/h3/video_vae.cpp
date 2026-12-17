@@ -396,11 +396,18 @@ void run_layer_int8_mlp(nn::Ctx& c, int l, const StaticWeights& sw, const Layer&
     const auto w2_in = coded_view(false, w2_ws.data, sr, k_dec_ff_dim);
     {
       auto h_scope = c.scope();
+#if defined(TELA_ROCM)
+      // ROCm 路径直接由 INT32 累加器融合 SwiGLU 与 ConvRot INT8 量化，省去整块 BF16 临时缓冲与一次显存往返
+      if (!c.is_measuring()) {
+        linear::int8::multiply_swiglu_quantize(cur8.slice(r0, sr).view(), lw.w1.w, w2_ws.data, nullptr, c.stream);
+      }
+#else
       auto h_ff = c.alloc<__nv_bfloat16>(sr, k_dec_ff_dim);
       if (!c.is_measuring()) {
         linear::int8::multiply_swiglu(cur8.slice(r0, sr).view(), lw.w1.w, h_ff.data, c.stream);
         linear::int8::quantize(linear::Input::plain, h_ff.data, sr, k_dec_ff_dim, w2_ws.data, c.stream);
       }
+#endif
     }
     auto w2_y = c.alloc<__nv_bfloat16>(sr, k_dec_dim);
     lw.w2.forward_coded(c, w2_in, w2_y);

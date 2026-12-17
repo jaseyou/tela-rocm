@@ -1064,8 +1064,17 @@ std::int32_t* rocm_int32_scratch(std::size_t elems) {
   return rocm_int32_scratch_table()[cur].ensure(elems, cur);
 }
 
-inline int rocm_int8_chunk_m(int m, int n) {
-  // 按设备剩余显存自适应放宽分块：空闲 >= 2 GiB 时放宽至 896 MiB / 16384 行，减少 hipBLASLt 碎片调用与权重重复读取；
+inline int rocm_int8_chunk_m(int m, int n, int k) {
+  // 当权重矩阵可常驻 AMD Infinity Cache（<= 36 MiB）且行数较大时，将 INT32 累加缓冲压在 24 MiB 内（128 行对齐、上限 1024 行），
+  // 让权重与 INT32 输出同时命中末级缓存，避免大块 INT32 写穿 HBM 再回读；大权重层（如 DiT > 36 MiB）保持大块减少权重重复读取。
+  const std::size_t w_bytes = std::size_t(n) * std::size_t(k);
+  const std::size_t row_bytes = std::size_t(n) * sizeof(std::int32_t);
+  if (w_bytes <= (36ull << 20) && m > 1024) {
+    const int by_l3 = static_cast<int>((24ull << 20) / std::max<std::size_t>(row_bytes, 1));
+    const int cm = std::clamp((by_l3 / 128) * 128, 384, 1024);
+    return std::min(m, cm);
+  }
+  // 按设备剩余显存自适应放宽分块：空闲 >= 2 GiB 时放宽至 896 MiB / 16384 行，减少碎片调用与权重重复读取；
   // 低显存场景（如 24 GiB 卡长片）自动回落 224 MiB 防止 OOM。
   std::size_t free_b = 0, total_b = 0;
   std::size_t max_bytes = 224ull << 20;
@@ -1079,7 +1088,6 @@ inline int rocm_int8_chunk_m(int m, int n) {
       max_rows = 8192;
     }
   }
-  const std::size_t row_bytes = std::size_t(n) * sizeof(std::int32_t);
   const int by_mem = static_cast<int>(max_bytes / std::max<std::size_t>(row_bytes, 1));
   const int aligned = std::max(512, (by_mem / 256) * 256);
   return std::min(m, std::min(max_rows, aligned));
@@ -2018,7 +2026,7 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
   const int m = x.rows, n = w.rows, k = w.cols;
-  const int chunk_m = rocm_int8_chunk_m(m, n);
+  const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
   const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
   for (int r0 = 0; r0 < m; r0 += chunk_m) {
@@ -2135,7 +2143,7 @@ void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD2
              "int8 multiply_qkv_rope_d256_f16: 16-byte alignment required");
   if (x.rows == 0) return;
   const int m = x.rows, n = w.rows, k = w.cols;
-  const int chunk_m = rocm_int8_chunk_m(m, n);
+  const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
   const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
   for (int r0 = 0; r0 < m; r0 += chunk_m) {
@@ -2156,7 +2164,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
   if (x.rows == 0) return;
   const int m = x.rows, n = w.rows, k = w.cols;
-  const int chunk_m = rocm_int8_chunk_m(m, n);
+  const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
   const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
   for (int r0 = 0; r0 < m; r0 += chunk_m) {
@@ -2177,7 +2185,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
   if (x.rows == 0) return;
   const int m = x.rows, n = w.rows, h = w.rows / 2, k = w.cols;
-  const int chunk_m = rocm_int8_chunk_m(m, n);
+  const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
   const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
   for (int r0 = 0; r0 < m; r0 += chunk_m) {
@@ -2334,7 +2342,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
 #if defined(TELA_ROCM)
   (void)scratch_f32;
   const int n = w.rows;
-  const int chunk_m = rocm_int8_chunk_m(m, n);
+  const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
   const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
   for (int r0 = 0; r0 < m; r0 += chunk_m) {

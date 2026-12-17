@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -637,6 +638,517 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
 }
 
+#if defined(TELA_ROCM)
+
+#if defined(__gfx1201__) || defined(__gfx1200__)
+#define TELA_FLASH64_ROCM_GFX12 1
+#else
+#define TELA_FLASH64_ROCM_GFX12 0
+#endif
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || \
+    defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#define TELA_FLASH64_ROCM_GFX11 1
+#else
+#define TELA_FLASH64_ROCM_GFX11 0
+#endif
+
+[[maybe_unused]] constexpr int k_rocm64_d = 64;
+constexpr int k_rocm64_br = 128;  // 8 warps * 16 Q rows
+[[maybe_unused]] constexpr int k_rocm64_bc = 64;   // 64 KV tokens per tile
+constexpr int k_rocm64_nt = 256;  // 8 warps * 32 lanes
+
+// 16 KiB 总 LDS：前导 Q 暂存与主循环双独立 K/V_t 缓冲复用，仅需每块 2 次同步且零 bank 冲突
+struct RocmFlash64Smem {
+  union {
+    alignas(128) uint4 q[128][8];  // 16 KiB: 128 Q rows * 8 uint4 (8 路 XOR 交错)
+    struct {
+      alignas(128) uint4 k[512];   // 8 KiB: K[64][8] uint4 (8 路 XOR 交错)
+      alignas(128) uint4 vt[512];  // 8 KiB: V_t[64][8] uint4 (双重 XOR 交错)
+    } kv;
+  };
+};
+static_assert(sizeof(RocmFlash64Smem) == 16384);
+
+template <class T>
+struct RocmWmma64Traits;
+
+template <>
+struct RocmWmma64Traits<__nv_bfloat16> {
+  using Elem = short;
+#if TELA_FLASH64_ROCM_GFX12
+  using Vec = rocm_bf16_8;
+  static __device__ __forceinline__ rocm_float8 wmma(Vec b, Vec a, rocm_float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(b, a, c);
+  }
+#elif TELA_FLASH64_ROCM_GFX11
+  using Vec = rocm_bf16_16;
+  static __device__ __forceinline__ rocm_float8 wmma(Vec b, Vec a, rocm_float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, c);
+  }
+#endif
+  static __device__ __forceinline__ Elem from_f_elem(float v) {
+    const __nv_bfloat16 b = __float2bfloat16_rn(v);
+    return *reinterpret_cast<const short*>(&b);
+  }
+};
+
+template <>
+struct RocmWmma64Traits<__half> {
+  using Elem = _Float16;
+#if TELA_FLASH64_ROCM_GFX12
+  using Vec = rocm_half8;
+  static __device__ __forceinline__ rocm_float8 wmma(Vec b, Vec a, rocm_float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b, a, c);
+  }
+#elif TELA_FLASH64_ROCM_GFX11
+  using Vec = rocm_half16;
+  static __device__ __forceinline__ rocm_float8 wmma(Vec b, Vec a, rocm_float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b, a, c);
+  }
+#endif
+  static __device__ __forceinline__ Elem from_f_elem(float v) {
+    const __half h = __float2half_rn(v);
+    return *reinterpret_cast<const _Float16*>(&h);
+  }
+};
+
+#if TELA_FLASH64_ROCM_GFX11
+template <class Vec16>
+__device__ __forceinline__ Vec16 rocm_join_vec16(uint4 lo, uint4 hi) {
+  uint4 pair[2] = {lo, hi};
+  return *reinterpret_cast<const Vec16*>(pair);
+}
+#endif
+
+template <class T>
+__device__ __forceinline__ uint4 rocm64_load_u4(const T* __restrict__ base, long long row_stride, int row_limit,
+                                                int row, int c_u4) {
+  if (row >= row_limit) return make_uint4(0u, 0u, 0u, 0u);
+  return *reinterpret_cast<const uint4*>(base + std::size_t(row) * row_stride + c_u4 * 8);
+}
+
+template <bool is_causal, class T>
+__global__ void __launch_bounds__(k_rocm64_nt, 2)
+attend_d64_rocm_kernel(Args a, int max_tiles) {
+#if TELA_FLASH64_ROCM_GFX12 || TELA_FLASH64_ROCM_GFX11
+  using Tr = Traits<T>;
+  using RTr = RocmWmma64Traits<T>;
+  constexpr bool kGfx12 = (TELA_FLASH64_ROCM_GFX12 != 0);
+  const float scale_log2 = (1.f / 8.f) * log2_e;  // 1 / sqrt(64) = 1 / 8
+
+  __shared__ RocmFlash64Smem sm;
+  __shared__ int seg_info[4];
+
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int m_idx = lane & 15;
+  const int k_hi = lane >> 4;
+  const int h = int(blockIdx.y);
+  const int kv_h = h / (a.q_heads / a.kv_heads);
+  const int tile_idx = is_causal ? (max_tiles - 1 - int(blockIdx.x)) : int(blockIdx.x);
+
+  int seg_begin = 0, seg_end = a.rows, q_local0 = tile_idx * k_rocm64_br;
+  if (a.segments != nullptr && a.segment_count > 1) {
+    if (tid == 0) {
+      int acc = 0, sb = 0, se = 0, ql = -1;
+      for (int s = 0; s < a.segment_count; ++s) {
+        const int b = a.segments[s];
+        const int e = a.segments[s + 1];
+        const int nt = (e - b + k_rocm64_br - 1) / k_rocm64_br;
+        if (tile_idx < acc + nt) {
+          sb = b;
+          se = e;
+          ql = (tile_idx - acc) * k_rocm64_br;
+          break;
+        }
+        acc += nt;
+      }
+      seg_info[0] = sb;
+      seg_info[1] = se;
+      seg_info[2] = ql;
+    }
+    __syncthreads();
+    seg_begin = seg_info[0];
+    seg_end = seg_info[1];
+    q_local0 = seg_info[2];
+    if (q_local0 < 0) return;
+  } else {
+    if (q_local0 >= seg_end) return;
+  }
+
+  const int seg_len = seg_end - seg_begin;
+  const int kv_len = (a.segments != nullptr && a.segment_count > 1) ? seg_len : a.kv_rows;
+  const int kv_cta_end = is_causal ? min(kv_len, q_local0 + k_rocm64_br) : kv_len;
+  const int n_tiles = (kv_cta_end + k_rocm64_bc - 1) / k_rocm64_bc;
+
+  const T* const q_seg =
+      reinterpret_cast<const T*>(a.q) + std::size_t(seg_begin) * a.row_stride + std::size_t(h) * a.head_stride;
+  const T* const k_seg =
+      reinterpret_cast<const T*>(a.k) + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+  const T* const v_seg =
+      reinterpret_cast<const T*>(a.v) + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+
+  // 1. 装载 Q[128][64] 到 16 KiB LDS，再零 bank 冲突载入每 warp 原生 WMMA 寄存器 q_reg[4]
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int id = tid + u * k_rocm64_nt;
+    const int r = id >> 3;
+    const int c = id & 7;
+    sm.q[r][c ^ (r & 7)] = rocm64_load_u4(q_seg, a.row_stride, seg_len, q_local0 + r, c);
+  }
+  __syncthreads();
+
+  const int q_sm_row = warp * 16 + m_idx;
+  const int swz_m = m_idx & 7;
+  typename RTr::Vec q_reg[4];
+#if TELA_FLASH64_ROCM_GFX12
+    using Vec2 = typename Tr::Vec2;
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const uint4 u = sm.q[q_sm_row][(kk * 2 + k_hi) ^ swz_m];
+    q_reg[kk] = *reinterpret_cast<const typename RTr::Vec*>(&u);
+  }
+#else
+#pragma unroll
+  for (int kk = 0; kk < 4; ++kk) {
+    const uint4 lo = sm.q[q_sm_row][(kk * 2) ^ swz_m];
+    const uint4 hi = sm.q[q_sm_row][(kk * 2 + 1) ^ swz_m];
+    q_reg[kk] = rocm_join_vec16<typename RTr::Vec>(lo, hi);
+  }
+#endif
+
+  // 预取 K[0] 与 Q 同步重叠
+  uint4 k_reg[2];
+  if (n_tiles > 0) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int idx = tid + i * k_rocm64_nt;
+      k_reg[i] = rocm64_load_u4(k_seg, a.kv_row_stride, kv_cta_end, idx >> 3, idx & 7);
+    }
+  }
+  __syncthreads();
+
+  const int q_local = q_local0 + q_sm_row;
+  const int v_rr = tid >> 3;      // 0..31（行对 2*v_rr, 2*v_rr+1）
+  const int v_cu4 = tid & 7;      // 0..7（d 块 8*v_cu4 .. +7）
+  const int v_col_u4 = v_rr >> 2; // 0..7
+  const int v_win = v_rr & 3;     // 0..3
+  const int m_hi = m_idx >> 3;
+
+  rocm_float8 o_acc[4];
+#pragma unroll
+  for (int dp = 0; dp < 4; ++dp) o_acc[dp] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float m_max = -1e38f;
+  float l_sum = 0.f;
+
+#pragma unroll 1
+  for (int t_idx = 0; t_idx < n_tiles; ++t_idx) {
+    const int j0 = t_idx * k_rocm64_bc;
+    const bool is_last = (t_idx + 1 == n_tiles);
+
+    // 2. 写入 K[t]（8 路 XOR 交错，0 bank 冲突），同时发射 V[t] 全局预取
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int idx = tid + i * k_rocm64_nt;
+      const int kr = idx >> 3;
+      const int c = (idx & 7) ^ (kr & 7);
+      sm.kv.k[kr * 8 + c] = k_reg[i];
+    }
+    const uint4 v_lo = rocm64_load_u4(v_seg, a.kv_row_stride, kv_cta_end, j0 + 2 * v_rr, v_cu4);
+    const uint4 v_hi = rocm64_load_u4(v_seg, a.kv_row_stride, kv_cta_end, j0 + 2 * v_rr + 1, v_cu4);
+    __syncthreads();
+
+    // 3. Q·K^T：原生零重排 v_wmma_f32_16x16x16_{bf16,f16}
+    rocm_float8 acc[4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) acc[nt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#if TELA_FLASH64_ROCM_GFX12
+    uint4 kb_cur[4], kb_nxt[4];
+    {
+      const int c0 = (0 * 2 + k_hi) ^ swz_m;
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) kb_cur[nt] = sm.kv.k[(nt * 16 + m_idx) * 8 + c0];
+    }
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      if (kk + 1 < 4) {
+        const int c_nxt = ((kk + 1) * 2 + k_hi) ^ swz_m;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) kb_nxt[nt] = sm.kv.k[(nt * 16 + m_idx) * 8 + c_nxt];
+      }
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const typename RTr::Vec kb = *reinterpret_cast<const typename RTr::Vec*>(&kb_cur[nt]);
+        acc[nt] = RTr::wmma(kb, q_reg[kk], acc[nt]);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      if (kk + 1 < 4) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) kb_cur[nt] = kb_nxt[nt];
+      }
+    }
+#else
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int c0 = (kk * 2) ^ swz_m;
+      const int c1 = (kk * 2 + 1) ^ swz_m;
+#pragma unroll
+      for (int grp = 0; grp < 2; ++grp) {
+        uint4 lo[2], hi[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int k_row_off = ((grp * 2 + j) * 16 + m_idx) * 8;
+          lo[j] = sm.kv.k[k_row_off + c0];
+          hi[j] = sm.kv.k[k_row_off + c1];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          acc[grp * 2 + j] = RTr::wmma(rocm_join_vec16<typename RTr::Vec>(lo[j], hi[j]), q_reg[kk], acc[grp * 2 + j]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+#endif
+
+    // 4. 在线 Softmax（全掩码安全，无 NaN）
+    float tile_max = -1e38f;
+    const bool need_mask = (j0 + k_rocm64_bc > kv_len) || (is_causal && (j0 + k_rocm64_bc - 1 > q_local0));
+    if (!need_mask) {
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float s = acc[nt][i] * scale_log2;
+          acc[nt][i] = s;
+          tile_max = fmaxf(tile_max, s);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int k_col = kGfx12 ? (nt * 16 + k_hi * 8 + i) : (nt * 16 + 2 * i + k_hi);
+          const int k_tok = j0 + k_col;
+          const bool ok = (k_tok < kv_len) && (!is_causal || k_tok <= q_local);
+          const float s = ok ? (acc[nt][i] * scale_log2) : -1e38f;
+          acc[nt][i] = s;
+          tile_max = fmaxf(tile_max, s);
+        }
+      }
+    }
+    tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
+
+    if (tile_max > -1e30f && tile_max > m_max) {
+      const float alpha = (m_max > -1e30f) ? exp2f(m_max - tile_max) : 0.f;
+      m_max = tile_max;
+      l_sum *= alpha;
+#pragma unroll
+      for (int dp = 0; dp < 4; ++dp) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+      }
+    }
+
+    typename RTr::Vec p_reg[4];
+    float tile_sum = 0.f;
+#if TELA_FLASH64_ROCM_GFX12
+    using Vec2 = typename Tr::Vec2;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w = (acc[nt][i] > -1e30f) ? exp2f(acc[nt][i] - m_max) : 0.f;
+        p_reg[nt][i] = RTr::from_f_elem(w);
+        tile_sum += w;
+      }
+    }
+#else
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      typename RTr::Elem w_loc[8], w_peer[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w = (acc[nt][i] > -1e30f) ? exp2f(acc[nt][i] - m_max) : 0.f;
+        w_loc[i] = RTr::from_f_elem(w);
+        tile_sum += w;
+      }
+      std::uint32_t loc_u32[4], peer_u32[4];
+      *reinterpret_cast<uint4*>(loc_u32) = *reinterpret_cast<const uint4*>(w_loc);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) peer_u32[j] = __shfl_xor(loc_u32[j], 16);
+      *reinterpret_cast<uint4*>(w_peer) = *reinterpret_cast<const uint4*>(peer_u32);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        p_reg[nt][2 * i] = k_hi ? w_peer[i] : w_loc[i];
+        p_reg[nt][2 * i + 1] = k_hi ? w_loc[i] : w_peer[i];
+      }
+    }
+#endif
+    tile_sum += __shfl_xor(tile_sum, 16);
+    l_sum += tile_sum;
+
+    // 5. 将 V[t] 打包 32-bit 原地转置写入独立的 sm.kv.vt（无需额外 barrier）
+    {
+      const std::uint16_t* s0 = reinterpret_cast<const std::uint16_t*>(&v_lo);
+      const std::uint16_t* s1 = reinterpret_cast<const std::uint16_t*>(&v_hi);
+      const int d_base = v_cu4 * 8;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int d = d_base + k;
+        const int swz_c = v_col_u4 ^ k ^ v_cu4;
+        const std::uint32_t packed = static_cast<std::uint32_t>(s0[k]) | (static_cast<std::uint32_t>(s1[k]) << 16);
+        reinterpret_cast<std::uint32_t*>(&sm.kv.vt[d * 8 + swz_c])[v_win] = packed;
+      }
+    }
+
+    // 发射 K[t+1] 预取与后续 P·V 重叠
+    if (!is_last) {
+      const int j_nxt = j0 + k_rocm64_bc;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * k_rocm64_nt;
+        k_reg[i] = rocm64_load_u4(k_seg, a.kv_row_stride, kv_cta_end, j_nxt + (idx >> 3), idx & 7);
+      }
+    }
+    __syncthreads();
+
+    // 6. P·V：原生零重排 v_wmma_f32_16x16x16_{bf16,f16} + 双缓冲 LDS 预取
+#if TELA_FLASH64_ROCM_GFX12
+    uint4 vb_cur[4], vb_nxt[4];
+    {
+#pragma unroll
+      for (int dp = 0; dp < 4; ++dp) {
+        const int d = dp * 16 + m_idx;
+        const int swz_c = (0 * 2 + k_hi) ^ swz_m ^ (dp * 2 + m_hi);
+        vb_cur[dp] = sm.kv.vt[d * 8 + swz_c];
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      if (nt + 1 < 4) {
+#pragma unroll
+        for (int dp = 0; dp < 4; ++dp) {
+          const int d = dp * 16 + m_idx;
+          const int swz_c = ((nt + 1) * 2 + k_hi) ^ swz_m ^ (dp * 2 + m_hi);
+          vb_nxt[dp] = sm.kv.vt[d * 8 + swz_c];
+        }
+      }
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int dp = 0; dp < 4; ++dp) {
+        const typename RTr::Vec vb = *reinterpret_cast<const typename RTr::Vec*>(&vb_cur[dp]);
+        o_acc[dp] = RTr::wmma(vb, p_reg[nt], o_acc[dp]);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      if (nt + 1 < 4) {
+#pragma unroll
+        for (int dp = 0; dp < 4; ++dp) vb_cur[dp] = vb_nxt[dp];
+      }
+    }
+#else
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+      for (int grp = 0; grp < 2; ++grp) {
+        uint4 lo[2], hi[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int dp = grp * 2 + j;
+          const int d = dp * 16 + m_idx;
+          const int mask_d = swz_m ^ (dp * 2 + m_hi);
+          lo[j] = sm.kv.vt[d * 8 + ((nt * 2) ^ mask_d)];
+          hi[j] = sm.kv.vt[d * 8 + ((nt * 2 + 1) ^ mask_d)];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          o_acc[grp * 2 + j] =
+              RTr::wmma(rocm_join_vec16<typename RTr::Vec>(lo[j], hi[j]), p_reg[nt], o_acc[grp * 2 + j]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+#endif
+  }
+
+  // 7. 直接从寄存器合并写回输出（0 LDS 中转）
+  if (q_local < seg_len) {
+    const int qg = seg_begin + q_local;
+    const float inv_l = (l_sum > 0.f) ? (1.f / l_sum) : 0.f;
+    T* dst = reinterpret_cast<T*>(a.out) + std::size_t(qg) * (a.q_heads * k_rocm64_d) + std::size_t(h) * k_rocm64_d;
+#if TELA_FLASH64_ROCM_GFX12
+    using Vec2 = typename Tr::Vec2;
+#pragma unroll
+    for (int dp = 0; dp < 4; ++dp) {
+      Vec2 out4[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out4[i] = Tr::from_f2(o_acc[dp][2 * i] * inv_l, o_acc[dp][2 * i + 1] * inv_l);
+      }
+      *reinterpret_cast<uint4*>(dst + dp * 16 + k_hi * 8) = *reinterpret_cast<const uint4*>(out4);
+    }
+#else
+#pragma unroll
+    for (int dp = 0; dp < 4; ++dp) {
+      T loc_v[8], peer_v[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) loc_v[i] = Tr::from_f(o_acc[dp][i] * inv_l);
+      std::uint32_t loc_u32[4], peer_u32[4];
+      *reinterpret_cast<uint4*>(loc_u32) = *reinterpret_cast<const uint4*>(loc_v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) peer_u32[j] = __shfl_xor(loc_u32[j], 16);
+      *reinterpret_cast<uint4*>(peer_v) = *reinterpret_cast<const uint4*>(peer_u32);
+      T out8[8];
+      const int base = k_hi * 4;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out8[2 * i] = k_hi ? peer_v[base + i] : loc_v[base + i];
+        out8[2 * i + 1] = k_hi ? loc_v[base + i] : peer_v[base + i];
+      }
+      *reinterpret_cast<uint4*>(dst + dp * 16 + k_hi * 8) = *reinterpret_cast<const uint4*>(out8);
+    }
+#endif
+  }
+#else
+  (void)a;
+  (void)max_tiles;
+#endif
+}
+
+bool rocm_use_native_d64() noexcept {
+  static int cached = -1;
+  if (cached >= 0) return cached == 1;
+  const char* legacy = std::getenv("TELA_ROCM_FLASH64_LEGACY");
+  if (legacy && legacy[0] != '\0' && legacy[0] != '0') {
+    cached = 0;
+    return false;
+  }
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  hipDeviceProp_t prop{};
+  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
+  return cached == 1;
+}
+
+template <bool is_causal, class T>
+void launch_attend_d64_rocm(const Args& a, cudaStream_t stream) {
+  const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
+  const int max_tiles = (a.rows + segs * (k_rocm64_br - 1)) / k_rocm64_br;
+  if (max_tiles <= 0) return;
+  const dim3 grid(unsigned(max_tiles), unsigned(a.q_heads));
+  attend_d64_rocm_kernel<is_causal, T><<<grid, k_rocm64_nt, 0, stream>>>(a, max_tiles);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+#endif  // defined(TELA_ROCM)
+
 template <int D, int warps, bool is_causal, class T>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
@@ -661,6 +1173,21 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
   }
   if (a.prepare_only) return;
+
+#if defined(TELA_ROCM)
+  if constexpr (D == 64) {
+    auto aligned16 = [](const void* p) noexcept {
+      return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+    };
+    if (rocm_use_native_d64() && a.prefix == nullptr && a.prefix_rows == 0 && a.key_bias == nullptr &&
+        (a.row_stride % 8 == 0) && (a.head_stride % 8 == 0) && (a.kv_row_stride % 8 == 0) &&
+        (a.kv_head_stride % 8 == 0) && aligned16(a.q) && aligned16(a.k) && aligned16(a.v) && aligned16(a.out)) {
+      if (a.mask == Mask::causal) launch_attend_d64_rocm<true, T>(a, stream);
+      else launch_attend_d64_rocm<false, T>(a, stream);
+      return;
+    }
+  }
+#endif
 
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {
