@@ -705,6 +705,23 @@ int main() {
       const plan::SparkOrder ord = plan::spark::order(layout);
       check::require(ord.sparse_rows == 640 && ord.rows.size() == 1024, "spark::order sizes");
       check::require(ord.rows[0] == 128 && ord.rows[639] == 767 && ord.rows[640] == 0, "spark::order layout");
+
+      plan::Settings adapt;
+      check::require(plan::set(adapt, "step-cache", "reuse", 50) && adapt.reuse_adaptive, "adaptive setup");
+      const plan::Position step1{1, 6, 0, 50, &layout};
+      const plan::Position step2{2, 6, 0, 50, &layout};
+      check::require(plan::effective_reuse_depth(adapt, step1, 36, true) == 24,
+                     "adaptive step 1 with boundaries uses nominal depth 24");
+      check::require(plan::effective_reuse_depth(adapt, step1, 36, false) == 36,
+                     "adaptive step 1 without boundaries promotes to cached eff_max=36");
+      check::require(plan::effective_reuse_depth(adapt, step2, 36, true) == 30,
+                     "adaptive step 2 with boundaries uses nominal depth 30");
+      check::require(plan::effective_reuse_depth(adapt, step2, 36, false) == 36,
+                     "adaptive step 2 without boundaries promotes to cached eff_max=36");
+      check::require(plan::effective_reuse_depth(adapt, step1, 20, false) == 20,
+                     "adaptive step 1 clamps promotion to cached_blocks=20");
+      check::require(plan::effective_reuse_depth(adapt, step1, 0, false) == 0,
+                     "cached_blocks=0 yields depth 0");
     }
   });
 }

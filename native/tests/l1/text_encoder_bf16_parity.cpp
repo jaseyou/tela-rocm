@@ -4,7 +4,7 @@
 #include "core/safetensors.h"
 #include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 #include "test_gpu_utils.h"
 
 #include <algorithm>

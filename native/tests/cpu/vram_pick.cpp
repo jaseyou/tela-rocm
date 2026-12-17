@@ -202,6 +202,48 @@ void check_usable_from_free_wddm_clamp() {
   }
 }
 
+void check_24gb_full_residency_regression() {
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  constexpr std::size_t k_free_22_7g = (227 * GiB) / 10;
+  constexpr std::size_t k_usable_22_2g = (222 * GiB) / 10;
+  const std::size_t usable = vram::usable_from_free(k_free_22_7g, k_free_22_7g, true, 0, 0, 0);
+  require(k_free_22_7g - usable <= vram::k_max_safety_bytes,
+          "24 GiB GPU must reserve at most 512 MiB safety headroom");
+  require(usable >= k_usable_22_2g, "22.7 GiB free must yield >= 22.2 GiB usable budget");
+
+  const std::vector<std::size_t> blocks(50, 392 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 3027 * MiB, .ring_bytes = 784 * MiB,
+       .extra_ms = 0.0, .allow_graph = true},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 2400 * MiB, .ring_bytes = 784 * MiB,
+       .extra_ms = 2.0, .allow_graph = true},
+  };
+  const vram::Pick p = vram::pick(usable, blocks, opts, 24.0, 8.0);
+  require(p.index == 0, "24 GiB INT8 H3 must keep baseline qkv_chunk=4096 option");
+  require(p.resident_blocks == 50, "24 GiB INT8 H3 must keep 50/50 resident (no WDDM floor drop)");
+  require(opts[p.index].allow_graph, "24 GiB INT8 H3 50/50 resident must keep cuda_graph=ON");
+  require(p.peak_bytes == 5 * MiB + 50 * 392 * MiB + 3027 * MiB,
+          "50/50 resident peak must exclude ring_bytes (ring=none)");
+
+  constexpr std::size_t k_cap_23_8g = (238 * GiB) / 10;
+  const std::size_t capped_24g = vram::usable_from_free(24 * GiB, 24 * GiB, true, 0, k_cap_23_8g, 0);
+  const std::size_t expected_capped = k_cap_23_8g - vram::k_ctx_overhead_bytes - vram::k_max_safety_bytes;
+  require(capped_24g == expected_capped,
+          "--vram-budget 23.8 GiB must subtract only 450 MiB ctx + 512 MiB safety");
+  require(k_cap_23_8g - capped_24g <= vram::k_ctx_overhead_bytes + vram::k_max_safety_bytes,
+          "--vram-budget 23.8 GiB must never apply a 1280 MiB WDDM floor");
+  const vram::Pick p_cap = vram::pick(capped_24g, blocks, opts, 24.0, 8.0);
+  require(p_cap.index == 0 && p_cap.resident_blocks == 50 && opts[p_cap.index].allow_graph,
+          "--vram-budget 23.8 GiB must fit 50/50 resident with cuda_graph=ON");
+
+  const std::size_t capped_live = vram::usable_from_free(k_free_22_7g, k_free_22_7g, true, 0, k_cap_23_8g, 0);
+  require(capped_live == usable, "--vram-budget 23.8 GiB with 22.7 GiB free must stay at 22.2 GiB usable");
+
+  require(vram::usable_from_free(k_max, k_max, true, 1 * GiB, k_max, 0) ==
+              k_max - vram::k_ctx_overhead_bytes - vram::k_max_safety_bytes,
+          "usable_from_free must remain overflow-safe at SIZE_MAX");
+}
+
 }
 
 int main() {
@@ -215,5 +257,6 @@ int main() {
     check_boundaries_and_tiebreak();
     check_sat_sub_and_budget_from_raw();
     check_usable_from_free_wddm_clamp();
+    check_24gb_full_residency_regression();
   });
 }

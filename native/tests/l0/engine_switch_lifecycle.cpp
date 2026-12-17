@@ -12,6 +12,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -20,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -36,6 +39,8 @@ std::vector<std::string> g_events;
 std::size_t g_live_vram_bytes = 0;
 std::size_t g_peak_vram_bytes = 0;
 std::vector<std::string> g_last_b_extra;
+std::barrier<>* g_cancel_barrier = nullptr;
+bool g_throw_on_reconfig_cancel = false;
 
 bool has_extra(const engine::Options& opts, std::string_view needle) {
   return std::find(opts.extra.begin(), opts.extra.end(), needle) != opts.extra.end();
@@ -59,10 +64,21 @@ class MockPipeline final : public engine::Pipeline {
     return {tag_, tag_ + "_ckpt", "BF16"};
   }
 
+  void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
+
   void configure(const engine::Options& opts, const gpu::Profile&, cudaStream_t stream,
                  tela_progress_fn, void*) override {
     g_events.push_back(tag_ + ".configure");
     if (tag_ == "B") g_last_b_extra = opts.extra;
+    require(cancel_flag_ != nullptr, "configure must have active cancel_flag");
+    require(!cancel_flag_->load(std::memory_order_acquire), "stale cancel_flag must be cleared before configure");
+    if (has_extra(opts, "wait-cancel=1") || g_throw_on_reconfig_cancel) {
+      if (g_cancel_barrier) {
+        g_cancel_barrier->arrive_and_wait();
+        g_cancel_barrier->arrive_and_wait();
+      }
+      if (cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error(tag_ + ": cancelled during configure");
+    }
     release_all();
     (void)heap_.alloc(k_alloc_bytes);
     arena_.resize(2 * k_mib);
@@ -128,6 +144,7 @@ class MockPipeline final : public engine::Pipeline {
   std::unique_ptr<Pinned> pinned_;
   std::size_t tracked_bytes_ = 0;
   bool configured_ = false;
+  const std::atomic<bool>* cancel_flag_ = nullptr;
 };
 
 void validate_mock(std::string_view tag, const engine::Options& opts) {
@@ -289,6 +306,49 @@ int main() {
       require(tela_set(eng, recover_a, 2) == 0, std::string("recovery to A failed: ") + tela_error(eng));
       require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
               "render A succeeds after recovery");
+    }
+
+    // Bug #24: cancel during tela_set() and during render() needs_reconfigure must clean up cancel_flag and reset cancelled.
+    {
+      std::barrier<> gate(2);
+      g_cancel_barrier = &gate;
+      std::thread canceller([&] {
+        gate.arrive_and_wait();
+        tela_cancel(eng);
+        gate.arrive_and_wait();
+      });
+      const char* set_cancel[] = {"reset=on", opt_a.c_str(), "wait-cancel=1"};
+      require(tela_set(eng, set_cancel, 3) == 1, "cancelled tela_set must return 1");
+      canceller.join();
+      g_cancel_barrier = nullptr;
+      require(!eng->cancelled.load(std::memory_order_acquire), "CancelScope must clear eng->cancelled after tela_set cancel");
+
+      // Subsequent tela_set must succeed without seeing stale cancel flag!
+      const char* set_ok[] = {"reset=on", opt_a.c_str()};
+      require(tela_set(eng, set_ok, 2) == 0, std::string("post-cancel tela_set failed: ") + tela_error(eng));
+
+      // Now test stale cancel flag BEFORE needs_reconfigure AND live cancel DURING needs_reconfigure.
+      eng->needs_reconfigure = true;
+      tela_cancel(eng);  // stale flag before render() must be cleared by CancelScope before needs_reconfigure!
+      require(tela_render(eng, &in, &out) == 0 && !eng->needs_reconfigure,
+              "stale cancel flag must not break needs_reconfigure inside tela_render");
+
+      eng->needs_reconfigure = true;
+      g_throw_on_reconfig_cancel = true;
+      std::barrier<> gate2(2);
+      g_cancel_barrier = &gate2;
+      std::thread canceller2([&] {
+        gate2.arrive_and_wait();
+        tela_cancel(eng);
+        gate2.arrive_and_wait();
+      });
+      require(tela_render(eng, &in, &out) == 1, "cancelled needs_reconfigure inside tela_render must return 1");
+      canceller2.join();
+      g_cancel_barrier = nullptr;
+      g_throw_on_reconfig_cancel = false;
+      require(!eng->cancelled.load(std::memory_order_acquire), "CancelScope must clear cancelled after needs_reconfigure throw");
+      require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
+              "subsequent tela_render recovers cleanly after needs_reconfigure cancel");
     }
 
     require(tela_free_vram(eng) == 0, "tela_free_vram");

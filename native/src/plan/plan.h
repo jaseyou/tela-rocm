@@ -110,6 +110,7 @@ int reuse_max_blocks(const Settings& settings, const plan::Layout& layout, int b
 
 int reuse_blocks_for_step(const Settings& settings, int step, int steps, int blocks);
 int reuse_blocks_for_step(const Settings& settings, const Position& at);
+int effective_reuse_depth(const Settings& settings, const Position& at, int cached_blocks, bool have_ab);
 
 attn::Rows decide_rows(const Settings& settings, const Position& at);
 

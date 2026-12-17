@@ -75,6 +75,8 @@ void test_lora_rank_sweeps(const fs::path& dir, cudaStream_t stream, int& cases)
       {"ranks_wide_gated", {64, 128, 256, 384}, true, linear::Input::plain},
       {"ranks_small_swiglu", {1, 4, 8, 16}, false, linear::Input::swiglu},
       {"ranks_wide_swiglu_gated", {32, 128, 256}, true, linear::Input::swiglu},
+      {"ranks_small_gelu_tanh", {1, 4, 8, 16}, false, linear::Input::gelu_tanh},
+      {"ranks_wide_gelu_tanh_gated", {32, 128}, true, linear::Input::gelu_tanh},
   };
 
   for (const Case& tc : suite) {
@@ -99,6 +101,7 @@ void test_lora_rank_sweeps(const fs::path& dir, cudaStream_t stream, int& cases)
       auto want = lora_oracle::bf16_to_f64(y0_bf);
       auto x_eff = lora_oracle::bf16_to_f64(x_bf);
       if (tc.input == linear::Input::swiglu) x_eff = lora_oracle::swiglu_f64(x_eff, rows, cols);
+      else if (tc.input == linear::Input::gelu_tanh) x_eff = lora_oracle::gelu_tanh_f64(x_eff);
       const auto delta = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(b_f)), ldy, r,
                                              lora_oracle::bf16_to_f64(lora_oracle::to_bf16(a_f)), cols);
       std::vector<bf16> got;
@@ -219,6 +222,7 @@ void test_lokr_mixed_and_branch_down(const fs::path& dir, cudaStream_t stream, i
   const KronCase kcases[] = {
       {"lokr_small_plain", 8, 8, 8, 16, false, linear::Input::plain},
       {"lokr_small_swiglu_gated", 8, 16, 8, 8, true, linear::Input::swiglu},
+      {"lokr_small_gelu_tanh_gated", 8, 16, 8, 8, true, linear::Input::gelu_tanh},
       {"lokr_large_batched_plain", 64, 64, 4, 8, false, linear::Input::plain},
       {"lokr_large_batched_gated_unaligned", 64, 64, 4, 3, true, linear::Input::plain},
   };
@@ -235,6 +239,7 @@ void test_lokr_mixed_and_branch_down(const fs::path& dir, cudaStream_t stream, i
     auto want = lora_oracle::bf16_to_f64(y0_bf);
     auto x_eff = lora_oracle::bf16_to_f64(x_bf);
     if (kc.input == linear::Input::swiglu) x_eff = lora_oracle::swiglu_f64(x_eff, rows, cols);
+    else if (kc.input == linear::Input::gelu_tanh) x_eff = lora_oracle::gelu_tanh_f64(x_eff);
     const auto delta = lora_oracle::kron_delta(lora_oracle::bf16_to_f64(w1_bf), kc.r1, kc.c1,
                                                lora_oracle::bf16_to_f64(w2_bf), kc.r2, kc.c2, false);
     std::vector<bf16> got;
@@ -452,7 +457,7 @@ int main() {
     test_lora_rank_sweeps(scratch.dir, stream.get(), cases);
     test_stacks_slices_and_strip_cap(scratch.dir, stream.get(), cases);
     test_ref_lora(scratch.dir, stream.get(), cases);
-    require(cases == 22, "expected 22 GPU branch cases, ran " + std::to_string(cases));
+    require(cases == 25, "expected 25 GPU branch cases, ran " + std::to_string(cases));
     vram.check_clean("lora_branch_universal");
   });
 }

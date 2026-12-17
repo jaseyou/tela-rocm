@@ -1,6 +1,7 @@
 #include "models/h3/audio_vae.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
@@ -334,7 +335,9 @@ std::size_t decode_weight_bytes() noexcept { return measure_decoder_layout().wei
 Model::Model(const std::filesystem::path& checkpoint, Math math_mode) {
   const std::vector<float> host = pack_layout(checkpoint, *this, math_mode);
   device_arena_.resize(weight_bytes);
-  CUDA_CHECK(cudaMemcpy(device_arena_.at(0), host.data(), weight_bytes, cudaMemcpyHostToDevice));
+  gpu::Stream stream = gpu::Stream::create(true);
+  CUDA_CHECK(cudaMemcpyAsync(device_arena_.at(0), host.data(), weight_bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
 }
 
 std::unique_ptr<Model> Model::load(const std::filesystem::path& checkpoint, Math math_mode) {

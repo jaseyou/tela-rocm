@@ -2,7 +2,7 @@
 
 #include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 
 #include <cuda_runtime.h>
 

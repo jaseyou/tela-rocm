@@ -3,7 +3,7 @@
 #include "core/arena.h"
 #include "core/safetensors.h"
 #include "models/common/fit.h"
-#include "models/wan_vae/kernels/wan_vae_kernels.h"
+#include "models/wan_vae/kernels/ops.h"
 #include "nn/ctx.h"
 
 #include <cuda_bf16.h>

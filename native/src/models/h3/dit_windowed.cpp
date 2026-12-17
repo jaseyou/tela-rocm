@@ -988,12 +988,12 @@ void apply_host_step(const Request& base, const WindowContext& ctx, int step, St
        (ctx.total_a_floats > 0 && (std::size_t(step) >= base.step_noise_audio.size() || base.step_noise_audio[step].size() < ctx.total_a_floats))))
     throw std::runtime_error("sampler: missing step_noise for windowed step " + std::to_string(step));
   auto apply_linear = [&](std::vector<float>& x, const std::vector<float>& d0, const std::vector<float>* d1,
-                          const std::vector<float>* eps, std::size_t count) {
+                          const std::vector<float>* step_eps, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
       float acc = c.c_x != 0.f ? c.c_x * x[i] : 0.f;
       acc += c.w0 * d0[i];
       if (c.w1 != 0.f && d1 != nullptr) acc += c.w1 * (*d1)[i];
-      if (eps != nullptr) acc += c.c_eps * (*eps)[i];
+      if (step_eps != nullptr) acc += c.c_eps * (*step_eps)[i];
       x[i] = acc;
     }
   };

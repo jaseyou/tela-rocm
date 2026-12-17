@@ -1,4 +1,4 @@
-#include "models/wan_vae/kernels/wan_vae_kernels.h"
+#include "models/wan_vae/kernels/ops.h"
 
 #include "core/cast.cuh"
 #include "core/check.h"

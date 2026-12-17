@@ -332,14 +332,13 @@ __device__ __forceinline__ void norm_raw16(const NormArgs& a, const NormRow& nr,
   if constexpr (kHadamard16) hadamard16(v);
 }
 
-template <bool kHadamard16, bool kIsSwiglu, bool kWriteSwiglu, bool kIs120a>
+template <bool kHadamard16, bool kWriteAct, bool kIs120a>
 __global__ void __launch_bounds__(k_quant_threads, kIs120a ? 2 : 1)
-    quantize_activations_slow_kernel(const __nv_bfloat16* __restrict__ x,
+    quantize_activations_slow_kernel(Input input, const __nv_bfloat16* __restrict__ x,
                                      const __nv_bfloat16* __restrict__ smooth_scale,
                                      __nv_bfloat16* __restrict__ swiglu_out, std::uint8_t* __restrict__ codes,
                                      std::uint32_t* __restrict__ packed_sfs, float* __restrict__ row_scale_2, int rows,
                                      int cols, int s_stride) {
-  constexpr Input kInput = kIsSwiglu ? Input::swiglu : Input::plain;
   __shared__ float smem[k_quant_warps];
   const int row = blockIdx.x, tid = threadIdx.x;
   const int blocks_per_row = cols / k_block_elems;
@@ -351,7 +350,7 @@ __global__ void __launch_bounds__(k_quant_threads, kIs120a ? 2 : 1)
   float row_max = 0.0f;
   for (int b = tid; b < blocks_per_row; b += k_quant_threads) {
     float v[16];
-    load_block16<kHadamard16, kWriteSwiglu>(kInput, x, smooth_scale, swiglu_out, row, b * 16, cols, pf, v);
+    load_block16<kHadamard16, kWriteAct>(input, x, smooth_scale, swiglu_out, row, b * 16, cols, pf, v);
     row_max = block16_amax(v, row_max);
   }
   const float s2 = global_scale_from_amax(kernels::block_reduce_max<k_quant_threads>(row_max, smem));
@@ -362,7 +361,7 @@ __global__ void __launch_bounds__(k_quant_threads, kIs120a ? 2 : 1)
     std::uint8_t sf = 0u;
     if (b < blocks_per_row) {
       float v[16];
-      load_block16<kHadamard16, false>(kInput, x, smooth_scale, nullptr, row, b * 16, cols, pf, v);
+      load_block16<kHadamard16, false>(input, x, smooth_scale, nullptr, row, b * 16, cols, pf, v);
       sf = quantize_block16_4over6(v, s2, row_codes + b * 8);
     }
     store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);

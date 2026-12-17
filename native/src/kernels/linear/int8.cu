@@ -1279,89 +1279,6 @@ void rocm_int8_gemm_i32(const void* w_codes, const void* x_codes, std::int32_t* 
 }
 
 #else
-template <class ThreadMap>
-struct VisitorGateGather {
-  struct Arguments {
-    const float* table = nullptr;
-    int stride = 0;
-    const norm::Range* ranges = nullptr;
-    int count = 0, begin = 0;
-    const std::int32_t* row_mod = nullptr;
-  };
-  using Params = Arguments;
-  struct SharedStorage {};
-
-  static constexpr int Stages = ThreadMap::Stages;
-  static constexpr int vec_bits = ThreadMap::kElementsPerAccess * cutlass::sizeof_bits<float>::value;
-  using VecType = cutlass::uint_bit_t<cute::min(128, vec_bits)>;
-  static constexpr int VecLength = sizeof(VecType) / sizeof(float);
-
-  template <class ProblemShape>
-  static constexpr Params to_underlying_arguments(ProblemShape const&, Arguments const& args, void*) {
-    return args;
-  }
-  template <class ProblemShape>
-  static size_t get_workspace_size(ProblemShape const&, Arguments const&) {
-    return 0;
-  }
-
-  CUTLASS_HOST_DEVICE VisitorGateGather() {}
-  CUTLASS_HOST_DEVICE VisitorGateGather(Params const& params, SharedStorage const&) : params_ptr(&params) {}
-
-  Params const* params_ptr = nullptr;
-
-  template <class RTensor, class CTensor, class ProblemShape>
-  struct Callbacks : cutlass::epilogue::threadblock::EmptyCallbacks {
-    CUTLASS_DEVICE Callbacks(RTensor&& r_gate, CTensor&& c_gate, ProblemShape problem_shape, Params const* params_ptr)
-        : r_gate(cute::forward<RTensor>(r_gate)), c_gate(cute::forward<CTensor>(c_gate)),
-          problem_shape(problem_shape), params_ptr(params_ptr) {}
-
-    RTensor r_gate;
-    CTensor c_gate;
-    ProblemShape problem_shape;
-    Params const* params_ptr;
-
-    CUTLASS_DEVICE void begin_step(int step_idx) {
-      using namespace cute;
-      clear(r_gate(_, _, _, step_idx % Stages));
-      auto coord_v = filter(c_gate(_, _, _, step_idx));
-      auto dst_v = filter(r_gate(_, _, _, step_idx % Stages));
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < size(dst_v); ++i) {
-        const auto c = coord_v(i);
-        const bool guard = elem_less(c, problem_shape);
-        int mod = 0;
-        if (guard) {
-          const int row = params_ptr->begin + int(get<0>(c));
-          mod = norm::find_mod(params_ptr->ranges, params_ptr->count, params_ptr->row_mod, row);
-        }
-        const void* src = params_ptr->table + std::size_t(mod) * params_ptr->stride + int(get<1>(c));
-        cutlass::arch::global_load<VecType, sizeof(VecType)>(dst_v(i), src, guard);
-      }
-    }
-
-    template <class ElementAccumulator, int FragmentSize>
-    CUTLASS_DEVICE auto visit(int iter_idx, int, int, int frg_idx, cutlass::Array<ElementAccumulator, FragmentSize> const&) {
-      using namespace cute;
-      auto r_frg = recast<cutlass::Array<float, FragmentSize>>(coalesce(r_gate(_, _, _, iter_idx % Stages)));
-      return r_frg(frg_idx);
-    }
-  };
-
-  template <class ProblemShape>
-  CUTLASS_DEVICE auto get_callbacks(cutlass::gemm::GemmCoord threadblock_tile_offset, int thread_idx, ProblemShape problem_shape) {
-    using namespace cute;
-    auto m_dummy = make_tensor(make_gmem_ptr(static_cast<float const*>(nullptr)), problem_shape,
-                               make_stride(int64_t(get<1>(problem_shape)), _1{}, int64_t(0)));
-    auto t_g_dummy = recast<VecType>(group_modes<3, 6>(ThreadMap::partition(m_dummy, thread_idx, threadblock_tile_offset)));
-    auto r_gate = make_tensor<VecType>(make_layout(flatten(make_shape(take<0, 3>(t_g_dummy.shape()), Int<Stages>{}))));
-    auto c_id = make_identity_tensor(problem_shape);
-    auto c_gate = outer_partition(group_modes<3, 6>(ThreadMap::partition(c_id, thread_idx, threadblock_tile_offset)),
-                                  Shape<Int<VecLength>>{}, (_0{}));
-    return Callbacks<decltype(r_gate), decltype(c_gate), ProblemShape>(cute::move(r_gate), cute::move(c_gate), problem_shape, params_ptr);
-  }
-};
-
 struct GemmBase {
   using Output = cutlass::bfloat16_t;
   using Layout = cutlass::layout::RowMajor;
@@ -1396,15 +1313,6 @@ template <int SwizzleN>
 struct Gemm : GemmBase {
   using Epilogue = cutlass::epilogue::threadblock::Sm80EVT<Store, WithBias>;
   using Adapter = AdapterFor<Epilogue, SwizzleN>;
-};
-
-struct GemmGate : GemmBase {
-  using AuxLoadH = cutlass::epilogue::threadblock::VisitorAuxLoad<ThreadMap, Output, cute::Stride<int64_t, cute::_1, int64_t>>;
-  using GateGather = VisitorGateGather<ThreadMap>;
-  using MulAdd = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiply_add, Output, float, cutlass::FloatRoundStyle::round_to_nearest>;
-  using Fused = cutlass::epilogue::threadblock::Sm80EVT<MulAdd, WithBias, GateGather, AuxLoadH>;
-  using Epilogue = cutlass::epilogue::threadblock::Sm80EVT<Store, Fused>;
-  using Adapter = AdapterFor<Epilogue, 8>;
 };
 
 struct DualSwiGLU {
@@ -2373,25 +2281,8 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
     int8_sm75::multiply_gate(x, w, gate, stream);
     return;
   }
-  const int m = x.rows, n = w.rows, k = w.cols;
-  if (k % 16 == 0) {
-    launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
-    return;
-  }
-  using Epilogue = GemmGate::Epilogue;
-  auto* h_at = reinterpret_cast<GemmGate::Output*>(gate.h + std::size_t(gate.begin) * n);
-  const cute::Stride<int64_t, cute::_1, int64_t> h_stride{int64_t(n), cute::_1{}, int64_t(m) * n};
-  Epilogue::Arguments epilogue{
-      {{{{{}, {const_cast<float*>(x.scale), 0.f, {cute::_1{}, cute::_0{}, m}}, {}}, {w.scale, 0.f, {cute::_0{}, cute::_1{}, n}}, {}},
-        {const_cast<GemmGate::Output*>(reinterpret_cast<const GemmGate::Output*>(w.bias)), GemmGate::Output(0), {cute::_0{}, cute::_1{}, n}},
-        {}},
-       {gate.table, gate.stride, gate.ranges, gate.count, gate.begin, gate.row_mod},
-       {h_at, GemmGate::Output(0), h_stride},
-       {}},
-      {h_at, h_stride}};
-  const GemmGate::Adapter::Arguments args(cutlass::gemm::GemmUniversalMode::kGemm, {m, n, k}, 1, epilogue, x.codes, w.codes,
-                                          nullptr, nullptr, int64_t(m) * k, int64_t(n) * k, 0, 0, k, k, 0, 0);
-  run_gemm<GemmGate::Adapter>(args, stream, "int8 multiply_gate");
+  if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_gate: weight cols must be a multiple of 16");
+  launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
 }
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {

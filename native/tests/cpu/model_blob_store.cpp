@@ -289,6 +289,67 @@ void test_codec_paths_prompt_dir() {
   require(normal.prompt_dir == parse::default_cache_dir() / "prompts",
           "make_codec_paths must populate prompt_dir under default_cache_dir()/prompts");
   require(refmod.prompt_dir.empty(), "refmod_only CodecPaths must keep prompt_dir empty");
+  require(!normal.is_oneshot, "make_codec_paths defaults is_oneshot to false");
+
+  const std::string_view cli_pairs[] = {"one-shot=on"};
+  const engine::Options parsed_common = engine::parse(cli_pairs);
+  const model::Options parsed_h3 = model::parse(parsed_common);
+  require(parsed_h3.is_oneshot && model::make_codec_paths(parsed_h3, false).is_oneshot,
+          "one-shot=on must survive engine::parse -> model::parse -> make_codec_paths");
+
+  engine::Options direct_common;
+  direct_common.is_oneshot = true;
+  const model::Options direct_h3 = model::parse(direct_common);
+  require(direct_h3.is_oneshot && model::make_codec_paths(direct_h3, false).is_oneshot,
+          "direct common.is_oneshot=true must survive model::parse -> make_codec_paths");
+
+  engine::Options cleared_common = parsed_common;
+  cleared_common.is_oneshot = false;
+  const model::Options cleared_h3 = model::parse(cleared_common);
+  require(!cleared_h3.is_oneshot && !model::make_codec_paths(cleared_h3, false).is_oneshot,
+          "programmatic common.is_oneshot=false override must clear one-shot=on history");
+}
+
+void test_codecs_oneshot_status_and_atomic_reconfigure(const fs::path& root) {
+  const fs::path tok_dir = root / "oneshot_tok";
+  write_text(tok_dir / "vocab.json", "{\"a\":1}");
+  write_text(tok_dir / "merges.txt", "a b\n");
+
+  engine::CodecPaths off_paths;
+  off_paths.tokenizer = tok_dir;
+  off_paths.is_preload_codecs = false;
+  off_paths.is_oneshot = true;
+  engine::Codecs oneshot_codecs(off_paths);
+  const engine::ResidencyStatus init_st = oneshot_codecs.residency_status();
+  require(std::string_view(init_st.degraded_reason).empty() && init_st.aux_evictions == 0,
+          "oneshot Codecs with preload disabled must report empty degraded_reason");
+  oneshot_codecs.finish_encode();
+  require(std::string_view(oneshot_codecs.residency_status().degraded_reason).empty(),
+          "oneshot Codecs after finish_encode must keep empty degraded_reason");
+
+  const fs::path bad_te = root / "bad_text_encoder.safetensors";
+  write_text(bad_te, "not a safetensors header");
+  engine::CodecPaths preload_oneshot;
+  preload_oneshot.text_encoder = bad_te;
+  preload_oneshot.tokenizer = tok_dir;
+  preload_oneshot.is_preload_codecs = true;
+  preload_oneshot.is_oneshot = true;
+  engine::Codecs guarded(preload_oneshot);
+  require(!guarded.has_resident_text() && std::string_view(guarded.residency_status().degraded_reason).empty(),
+          "oneshot Codecs must not eagerly preload even when preload_codecs=true");
+
+  bool threw = false;
+  try {
+    guarded.configure(std::size_t(16) << 30, true, 0, false);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "switching oneshot->reusable with invalid text_encoder must throw during staged preload");
+  guarded.set_peer_host_need(std::numeric_limits<std::size_t>::max() / 2);
+  guarded.finish_encode();
+  const engine::ResidencyStatus after_fail = guarded.residency_status();
+  require(!guarded.has_resident_text() && std::string_view(after_fail.degraded_reason).empty(),
+          "failed reconfigure must preserve committed oneshot policy even under forced host RAM pressure");
 }
 
 void test_h3_prompt_key_and_pack(const fs::path& root) {
@@ -432,6 +493,7 @@ int main() {
   test_concurrent_rw_tsan(tmp.dir);
   test_unwritable_dir_no_throw(tmp.dir);
   test_codec_paths_prompt_dir();
+  test_codecs_oneshot_status_and_atomic_reconfigure(tmp.dir);
   test_h3_prompt_key_and_pack(tmp.dir);
   return 0;
 }

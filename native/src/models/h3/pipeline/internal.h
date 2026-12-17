@@ -10,6 +10,7 @@
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
+#include "models/h3/tae.h"
 #include "plan/plan.h"
 
 #include <cuda_runtime.h>
@@ -31,6 +32,13 @@ struct ProgressRelay {
   tela_progress_fn fn = nullptr;
   void* ctx = nullptr;
   const std::atomic<bool>* cancel = nullptr;
+  tae::Decoder* tae = nullptr;
+  tae::Decoder* (*try_upgrade_tae)(void*) = nullptr;
+  void* upgrade_ctx = nullptr;
+  engine::PreviewFramesView* tae_view = nullptr;
+  float tae_fps = 0.f;
+  bool tae_allow_graph = true;
+  std::size_t tae_vram_budget = 0;
   tela_progress_event base{};
   void emit(tela_stage stage, double stage_ms = 0.0) {
     if (!fn) return;
@@ -123,7 +131,7 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded);
 
 enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, reload_new_device };
-enum class CodecAction : std::uint8_t { keep, reconfigure_preload, reset };
+enum class CodecAction : std::uint8_t { keep, reconfigure_retention, reset };
 
 struct ConfigurePlan {
   bool first_configure = false, had_prev_branches = false;
@@ -158,6 +166,12 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
                         cudaStream_t stream, engine::RenderResult& out);
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
+engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
+                                    bool has_audio_latent) noexcept;
+void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
+                             std::vector<float>& stage1_audio_state,
+                             std::vector<std::vector<float>>& stage1_step_noise_audio,
+                             model::Request& stage2_req) noexcept;
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);

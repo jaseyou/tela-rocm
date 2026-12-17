@@ -1,5 +1,6 @@
 work/
 *.safetensors
+!native/tests/fuzz/corpus/**/*.safetensors
 *.mp4
 *.npy
 *.pt

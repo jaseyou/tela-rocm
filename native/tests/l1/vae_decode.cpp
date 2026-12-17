@@ -206,6 +206,15 @@ std::filesystem::path find_vae_int8() {
   return check::model("vae/minimax_h3_video_vae_int8_convrot.safetensors");
 }
 
+std::filesystem::path find_vae_fp16() {
+  if (const std::string env = tela::os::env_var("H3_VAE_FP16"); !env.empty()) {
+    if (std::filesystem::exists(env)) return env;
+    return {};
+  }
+  const std::filesystem::path p = check::model("vae/minimax_h3_video_vae_fp16.safetensors");
+  return std::filesystem::exists(p) ? p : std::filesystem::path{};
+}
+
 }  // namespace
 
 int main() {
@@ -243,10 +252,10 @@ int main() {
     const auto ref05_fp16 = read_npy_u8(check::data("R3-VAE/references/decode-c05-fp16.frames_u8.npy"), 73ULL * 960 * 544 * 3);
     const auto ref05_int8 = read_npy_u8(check::data("R3-VAE/references/decode-c05-int8.frames_u8.npy"), 73ULL * 960 * 544 * 3);
 
-    auto run_mode = [&](vae::DecodePrecision prec, const char* tag, double psnr_bar, double ssim_bar,
-                        double tile_rel_bar) {
+    auto run_mode = [&](const std::filesystem::path& model_path, vae::DecodePrecision prec, const char* tag,
+                        double psnr_bar, double ssim_bar, double tile_rel_bar) {
       std::printf("\n=== Decoder [%s] ===\n", tag);
-      auto dec = vae::Decoder::load(ckpt, prec);
+      auto dec = vae::Decoder::load(model_path, prec);
       const std::size_t sb = std::max(dec->scratch_bytes(22, 82, 46), dec->scratch_bytes(22, 60, 34));
       const std::size_t sb_60s = dec->scratch_bytes(360, 82, 46);
       std::printf("Decoder scratch (0.92 MP, budget=0): 3s=%.1f MiB  60s=%.1f MiB\n",
@@ -376,8 +385,10 @@ int main() {
       CUDA_CHECK(cudaFree(low_scratch));
     };
 
-    run_mode(vae::DecodePrecision::int8, "int8", 44.0, 0.9950, 0.02);
-    run_mode(vae::DecodePrecision::int8_bf16, "int8:bf16", 54.0, 0.9990, 0.01);
-    run_mode(vae::DecodePrecision::int4, "int4", 38.0, 0.9800, 0.05);
+    run_mode(ckpt, vae::DecodePrecision::int8, "int8", 44.0, 0.9950, 0.02);
+    run_mode(ckpt, vae::DecodePrecision::int8_bf16, "int8:bf16", 54.0, 0.9990, 0.01);
+    run_mode(ckpt, vae::DecodePrecision::int4, "int4", 38.0, 0.9800, 0.05);
+    if (const std::filesystem::path fp16_ckpt = find_vae_fp16(); !fp16_ckpt.empty())
+      run_mode(fp16_ckpt, vae::DecodePrecision::fp16, "fp16", 60.0, 0.9995, 0.01);
   });
 }

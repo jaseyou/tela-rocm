@@ -25,6 +25,7 @@ using serve_detail::ArtifactLookup;
 using serve_detail::Clock;
 using serve_detail::DeleteResult;
 using serve_detail::ImageArtifact;
+using serve_detail::RemixSource;
 using serve_detail::ServerCore;
 using serve_detail::VideoJobStatus;
 using serve_detail::VideoRecord;
@@ -40,21 +41,31 @@ std::string format_seconds_str(double sec) {
   return std::abs(sec - rounded) < 0.05 ? std::to_string(static_cast<long long>(rounded)) : std::format("{:.2f}", sec);
 }
 
-nlohmann::json format_video_job(const VideoRecord& rec) {
+nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = false) {
+  const VideoJobStatus eff_status = force_cancelled ? VideoJobStatus::failed : rec.status;
   const int frames = rec.result ? rec.result->frames : rec.spec.frames;
-  const double sec_val = rec.spec.seconds ? *rec.spec.seconds : (frames > 0 ? double(frames) / k_default_video_fps : 0.0);
+  const double fps = rec.fps > 0.0 ? rec.fps : double(k_default_video_fps);
+  const double sec_val =
+      rec.spec.seconds ? *rec.spec.seconds : (frames > 0 ? double(frames) / fps : double(k_default_video_seconds));
+  const std::string size_str =
+      (rec.result && rec.result->width > 0 && rec.result->height > 0)
+          ? (std::to_string(rec.result->width) + "x" + std::to_string(rec.result->height))
+          : (!rec.size_label.empty() ? rec.size_label : std::string(k_default_video_size));
   const double elapsed =
       !rec.has_started ? 0.0 : std::chrono::duration<double>((rec.has_ended ? rec.ended_tp : Clock::now()) - rec.started_tp).count();
+  const nlohmann::json err_json =
+      rec.error ? nlohmann::json({{"code", "server_error"}, {"message", *rec.error}})
+                : (force_cancelled ? nlohmann::json({{"code", "server_error"}, {"message", "cancelled"}}) : nlohmann::json(nullptr));
   nlohmann::json j = {
-      {"id", rec.id}, {"object", "video"}, {"model", rec.model}, {"status", status_text(rec.status)},
-      {"progress", rec.progress}, {"created_at", rec.created_at},
+      {"id", rec.id}, {"object", "video"}, {"model", rec.model}, {"prompt", rec.spec.prompt},
+      {"status", status_text(eff_status)}, {"progress", rec.progress}, {"created_at", rec.created_at},
       {"completed_at", rec.completed_at ? nlohmann::json(*rec.completed_at) : nlohmann::json(nullptr)},
       {"expires_at", rec.expires_at ? nlohmann::json(*rec.expires_at) : nlohmann::json(nullptr)},
       {"remixed_from_video_id", rec.remixed_from_video_id ? nlohmann::json(*rec.remixed_from_video_id) : nlohmann::json(nullptr)},
       {"elapsed_s", std::round(elapsed * 1000.0) / 1000.0},
-      {"size", rec.result ? (std::to_string(rec.result->width) + "x" + std::to_string(rec.result->height)) : rec.size_label},
+      {"size", size_str},
       {"frames", frames}, {"seconds", format_seconds_str(sec_val)},
-      {"error", rec.error ? nlohmann::json({{"code", "server_error"}, {"message", *rec.error}}) : nlohmann::json(nullptr)},
+      {"error", err_json},
   };
   if (rec.result) {
     j["width"] = rec.result->width, j["height"] = rec.result->height;
@@ -153,20 +164,39 @@ ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& i
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
   if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
-  if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
+  if (it->second->status == VideoJobStatus::failed) return {ArtifactLookup::Status::failed, nullptr};
+  if (it->second->status != VideoJobStatus::completed || !it->second->artifact)
+    return {ArtifactLookup::Status::not_ready, nullptr};
   return {ArtifactLookup::Status::ok, it->second->artifact};
+}
+
+RemixSource serve_detail::ServerCore::get_video_remix_source(const std::string& id) {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  reap_expired_locked(*this);
+  const auto it = jobs.find(id);
+  if (it == jobs.end()) return {ArtifactLookup::Status::not_found};
+  const VideoRecord& rec = *it->second;
+  if (rec.status == VideoJobStatus::failed) return {ArtifactLookup::Status::failed};
+  if (rec.status != VideoJobStatus::completed || !rec.artifact) return {ArtifactLookup::Status::not_ready};
+  return {ArtifactLookup::Status::ok, rec.artifact, rec.spec.model, rec.spec.size,
+          rec.spec.width, rec.spec.height, rec.spec.frames, rec.spec.seconds};
 }
 
 DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
   bool trigger_cancel = false;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
+    reap_expired_locked(*this);
     const auto it = jobs.find(id);
     if (it == jobs.end()) return DeleteResult::not_found;
     if (it->second->status == VideoJobStatus::in_progress) {
       if (!backend.cancel) return DeleteResult::conflict;
       it->second->cancelled = true;
-      trigger_cancel = true;
+      ++it->second->version;
+      trigger_cancel = (active_image_renders.load(std::memory_order_acquire) == 0);
+    } else {
+      it->second->cancelled = true;
+      ++it->second->version;
     }
     jobs.erase(it);
     queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
@@ -181,6 +211,7 @@ void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::
   std::shared_ptr<VideoRecord> rec;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
+    reap_expired_locked(*this);
     const auto it = jobs.find(std::string(id));
     if (it == jobs.end()) {
       serve_detail::send_json(res, 404, serve_detail::openai_error(404, "video job not found: " + std::string(id), "id"));
@@ -192,22 +223,32 @@ void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::
   res.set_header("Cache-Control", "no-cache");
   auto last_ver = std::make_shared<std::uint64_t>(std::numeric_limits<std::uint64_t>::max());
   res.set_chunked_content_provider("text/event-stream", [this, rec = std::move(rec), last_ver](std::size_t, httplib::DataSink& sink) {
+    if (!sink.is_writable()) return false;
     std::string payload;
     bool done = false;
     {
       std::unique_lock<std::mutex> lk(jobs_mu);
-      events_cv.wait_for(lk, std::chrono::seconds(1), [&] {
-        return worker_stop || rec->version != *last_ver || rec->status == VideoJobStatus::completed || rec->status == VideoJobStatus::failed;
+      events_cv.wait_for(lk, std::chrono::milliseconds(100), [&] {
+        return worker_stop || rec->cancelled || rec->version != *last_ver || rec->status == VideoJobStatus::completed ||
+               rec->status == VideoJobStatus::failed;
       });
       if (worker_stop) { sink.done(); return true; }
-      if (rec->version != *last_ver || rec->status == VideoJobStatus::completed || rec->status == VideoJobStatus::failed) {
+      if (rec->cancelled && rec->status != VideoJobStatus::completed && rec->status != VideoJobStatus::failed) {
+        payload = "event: failed\ndata: " + format_video_job(*rec, true).dump() + "\n\n";
+        done = true;
+      } else if (rec->version != *last_ver || rec->status == VideoJobStatus::completed || rec->status == VideoJobStatus::failed) {
         *last_ver = rec->version;
         const char* ev = rec->status == VideoJobStatus::completed ? "completed" : rec->status == VideoJobStatus::failed ? "failed" : "progress";
         payload = "event: " + std::string(ev) + "\ndata: " + format_video_job(*rec).dump() + "\n\n";
         done = (rec->status == VideoJobStatus::completed || rec->status == VideoJobStatus::failed);
       }
     }
-    if (!payload.empty() && !sink.write(payload.data(), payload.size())) return false;
+    if (payload.empty()) {
+      static constexpr char k_keepalive[] = ": keepalive\n\n";
+      if (!sink.write(k_keepalive, sizeof(k_keepalive) - 1)) return false;
+      return true;
+    }
+    if (!sink.write(payload.data(), payload.size())) return false;
     if (done) sink.done();
     return true;
   });
@@ -253,20 +294,23 @@ void serve_detail::ServerCore::run_video_worker() {
       events_cv.notify_all();
     };
     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
+      bool remove_output = false;
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
+        const std::int64_t now = unix_now();
         if (err || rec->cancelled) {
           rec->status = VideoJobStatus::failed;
           rec->error = err ? std::move(*err) : std::string("cancelled");
+          remove_output = true;
         } else {
           rec->artifact = std::move(art), rec->result = std::move(res);
           rec->status = VideoJobStatus::completed, rec->progress = 100;
+          rec->completed_at = now;
         }
-        rec->completed_at = unix_now();
-        if (backend.job_ttl_s > 0) rec->expires_at = *rec->completed_at + backend.job_ttl_s;
+        if (backend.job_ttl_s > 0) rec->expires_at = now + backend.job_ttl_s;
         rec->ended_tp = Clock::now(), rec->has_ended = true, ++rec->version;
       }
-      if (err) { std::error_code ec; fs::remove(rec->output_path, ec); }
+      if (remove_output) { std::error_code ec; fs::remove(rec->output_path, ec); }
       events_cv.notify_all();
     };
     auto log_job_error = [&](std::string_view job_id, std::string_view msg) {

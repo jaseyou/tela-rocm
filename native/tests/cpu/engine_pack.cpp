@@ -1305,8 +1305,8 @@ int main() {
     {
       engine::PackSettings ts;
       ts.megapixels = 0.5, ts.audio_mode = engine::AudioMode::none, ts.knots = {1.f, 0.8f, 0.f}, ts.dial_shift = {0.5f, -1.25f, 2.f};
-      const std::uint8_t dummy[128 * 128 * 3] = {};
-      const tela_picture sheet{dummy, 128, 128, 0.0, 0};
+      const std::vector<std::uint8_t> dummy(128 * 128 * 3, 0);
+      const tela_picture sheet{dummy.data(), 128, 128, 0.0, 0};
       tela_inputs in{};
       in.sheets = &sheet, in.sheet_count = 1, in.width = 256, in.height = 256, in.frames = 1, in.seed = 42;
       const engine::Geometry g = engine::geometry(in, ts);
@@ -1519,8 +1519,8 @@ int main() {
       ts.audio_mode = engine::AudioMode::none;
       ts.knots = {1.f, 0.8f, 0.f};
       ts.prompt_refs.sheets = {1};
-      const std::uint8_t dummy[128 * 128 * 3] = {};
-      const tela_picture sheet{dummy, 128, 128, 0.0, 0};
+      const std::vector<std::uint8_t> dummy(128 * 128 * 3, 0);
+      const tela_picture sheet{dummy.data(), 128, 128, 0.0, 0};
       const tela_picture sheets[3] = {sheet, sheet, sheet};
       tela_inputs in{};
       in.sheets = sheets, in.sheet_count = 3;

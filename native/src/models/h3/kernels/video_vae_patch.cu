@@ -5,6 +5,8 @@
 #include "kernels/common/l2.cuh"
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 
 namespace tela::vae {
 namespace {
@@ -103,6 +105,7 @@ __global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict
   }
 }
 
+template <bool Quant>
 __global__ void __launch_bounds__(256)
 embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, bool apply_post_quant,
                              StaticWeights sw, __half* __restrict__ x_out, std::int8_t* __restrict__ q_codes,
@@ -125,8 +128,10 @@ embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, b
       for (int c = 0; c < k_latent_channels; ++c) acc = fmaf(tok24[c], sw.x_emb_w[std::size_t(c) * k_dec_dim + ch], acc);
       const __half h = __float2half_rn(acc);
       x_row[ch] = h;
-      v[j] = __half2float(h);
-      ss += v[j] * v[j];
+      if constexpr (Quant) {
+        v[j] = __half2float(h);
+        ss += v[j] * v[j];
+      }
     }
   } else if (local_r < num_patches + k_dec_reg_tokens) {
     const float* rt = sw.reg_tokens + std::size_t(local_r - num_patches) * k_dec_dim;
@@ -135,19 +140,79 @@ embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, b
       const int ch = warp * 256 + lane + 32 * j;
       const __half h = __float2half_rn(rt[ch]);
       x_row[ch] = h;
-      v[j] = __half2float(h);
-      ss += v[j] * v[j];
+      if constexpr (Quant) {
+        v[j] = __half2float(h);
+        ss += v[j] * v[j];
+      }
     }
   } else {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       x_row[warp * 256 + lane + 32 * j] = __float2half_rn(0.f);
-      v[j] = 0.f;
+      if constexpr (Quant) v[j] = 0.f;
     }
   }
 
-  __shared__ float wbuf_ss[8], wbuf_peak[8];
-  rms_norm_rotate_quantize(v, ss, sw.norm1, q_codes + std::size_t(row) * k_dec_dim, q_scale + row, wbuf_ss, wbuf_peak);
+  if constexpr (Quant) {
+    __shared__ float wbuf_ss[8], wbuf_peak[8];
+    rms_norm_rotate_quantize(v, ss, sw.norm1, q_codes + std::size_t(row) * k_dec_dim, q_scale + row, wbuf_ss, wbuf_peak);
+  }
+}
+
+template <int Dim>
+__global__ void __launch_bounds__(256)
+add_scaled_f16_vec8_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float4* __restrict__ scale,
+                           std::size_t n_vecs) {
+  constexpr int k_vecs = Dim / 8;
+  static_assert(Dim % 8 == 0 && (k_vecs & (k_vecs - 1)) == 0);
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vecs) return;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const int vc = int(idx & std::size_t(k_vecs - 1));
+  const uint4 x_raw = l2::ld_rw<l2::Evict::first>(x + idx, pol);
+  const uint4 y_raw = l2::ld_stream<l2::Evict::first>(y + idx, pol);
+  const float4 s0 = scale[vc * 2];
+  const float4 s1 = scale[vc * 2 + 1];
+  const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+  const auto* xp = reinterpret_cast<const __half2*>(&x_raw);
+  const auto* yp = reinterpret_cast<const __half2*>(&y_raw);
+  uint4 dst;
+  auto* op = reinterpret_cast<__half2*>(&dst);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 xv = __half22float2(xp[k]);
+    const float2 yv = __half22float2(yp[k]);
+    op[k] = __float22half2_rn(make_float2(fmaf(yv.x, sv[2 * k], xv.x), fmaf(yv.y, sv[2 * k + 1], xv.y)));
+  }
+  l2::st16<l2::Evict::first>(x + idx, dst, pol);
+}
+
+template <int FfDim>
+__global__ void __launch_bounds__(256)
+swiglu_f16_vec8_kernel(const uint4* __restrict__ in, std::size_t n_vecs, uint4* __restrict__ out) {
+  constexpr std::size_t k_vecs = std::size_t(FfDim) / 8;
+  static_assert(FfDim % 8 == 0 && (k_vecs & (k_vecs - 1)) == 0);
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vecs) return;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::size_t row = idx / k_vecs;
+  const std::size_t vc = idx & (k_vecs - 1);
+  const uint4* r = in + row * (2 * k_vecs);
+  const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
+  const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + k_vecs + vc, pol);
+  const auto* gp = reinterpret_cast<const __half2*>(&g_raw);
+  const auto* up = reinterpret_cast<const __half2*>(&u_raw);
+  uint4 dst;
+  auto* op = reinterpret_cast<__half2*>(&dst);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 g = __half22float2(gp[k]);
+    const float2 u = __half22float2(up[k]);
+    const float r0 = (g.x / (1.f + __expf(-g.x))) * u.x;
+    const float r1 = (g.y / (1.f + __expf(-g.y))) * u.y;
+    op[k] = __float22half2_rn(make_float2(r0, r1));
+  }
+  l2::st16<l2::Evict::first>(out + idx, dst, pol);
 }
 
 __global__ void __launch_bounds__(256)
@@ -390,12 +455,59 @@ void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* s
   CUDA_CHECK(cudaGetLastError());
 }
 
+void launch_embed_fp16(const float* z, int B, int T, int H, int W, bool apply_post_quant,
+                       const StaticWeights& sw, __half* x_out, cudaStream_t stream) {
+  if (B <= 0 || T <= 0 || H <= 0 || W <= 0) return;
+  if (!z || !x_out) throw std::invalid_argument("vae::embed_fp16: null pointer");
+  const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
+  embed_and_norm0_quant_kernel<false><<<total_rows, 256, 0, stream>>>(
+      z, T, H, W, apply_post_quant, sw, x_out, nullptr, nullptr);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool apply_post_quant,
                               const StaticWeights& sw, __half* x_out, std::int8_t* q_codes, float* q_scale,
                               cudaStream_t stream) {
+  if (B <= 0 || T <= 0 || H <= 0 || W <= 0) return;
+  if (!z || !x_out || !q_codes || !q_scale) throw std::invalid_argument("vae::embed_norm0_quant: null pointer");
   const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
-  embed_and_norm0_quant_kernel<<<total_rows, 256, 0, stream>>>(
+  embed_and_norm0_quant_kernel<true><<<total_rows, 256, 0, stream>>>(
       z, T, H, W, apply_post_quant, sw, x_out, q_codes, q_scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_add_scaled_f16(__half* x, const __half* y, const float* scale, int rows, int dim, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!aligned16(x) || !aligned16(y) || !aligned16(scale))
+    throw std::invalid_argument("vae::add_scaled_f16: pointers must be 16-byte aligned");
+  const std::size_t n_vecs = std::size_t(rows) * (std::size_t(dim) / 8);
+  const unsigned grid = static_cast<unsigned>(blocks_for(n_vecs, 256));
+  auto* xv = reinterpret_cast<uint4*>(x);
+  const auto* yv = reinterpret_cast<const uint4*>(y);
+  const auto* sv = reinterpret_cast<const float4*>(scale);
+  if (dim == 1024)
+    add_scaled_f16_vec8_kernel<1024><<<grid, 256, 0, stream>>>(xv, yv, sv, n_vecs);
+  else if (dim == 2048)
+    add_scaled_f16_vec8_kernel<2048><<<grid, 256, 0, stream>>>(xv, yv, sv, n_vecs);
+  else
+    throw std::invalid_argument("vae::add_scaled_f16: unsupported dim " + std::to_string(dim));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_swiglu_f16(const __half* in, int rows, int ff_dim, __half* out, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!aligned16(in) || !aligned16(out))
+    throw std::invalid_argument("vae::swiglu_f16: pointers must be 16-byte aligned");
+  const std::size_t n_vecs = std::size_t(rows) * (std::size_t(ff_dim) / 8);
+  const unsigned grid = static_cast<unsigned>(blocks_for(n_vecs, 256));
+  const auto* iv = reinterpret_cast<const uint4*>(in);
+  auto* ov = reinterpret_cast<uint4*>(out);
+  if (ff_dim == 4096)
+    swiglu_f16_vec8_kernel<4096><<<grid, 256, 0, stream>>>(iv, n_vecs, ov);
+  else if (ff_dim == 8192)
+    swiglu_f16_vec8_kernel<8192><<<grid, 256, 0, stream>>>(iv, n_vecs, ov);
+  else
+    throw std::invalid_argument("vae::swiglu_f16: unsupported ff_dim " + std::to_string(ff_dim));
   CUDA_CHECK(cudaGetLastError());
 }
 

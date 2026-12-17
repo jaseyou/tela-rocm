@@ -80,6 +80,27 @@ void check_gemm(const Shape& s, int rows) {
   require(e.a.rel <= e.b.rel + e.b.spread, std::string(s.name) + " rows=" + std::to_string(rows) + ": error above the floor of a BF16 result");
 }
 
+void check_gelu_tanh() {
+  constexpr double k_c = 0.7978845608028654;
+  for (const auto [rows, cols] : {std::pair{37, 256}, std::pair{13, 19}}) {
+    const std::size_t n = sz(rows, cols);
+    DeviceBuf<__nv_bfloat16> x(n), memory(n);
+    fill(x.ptr, n, 29u, 4.f);
+    require(tela::linear::bf16::coded_bytes(Input::gelu_tanh, rows, cols) == n * 2u, "gelu_tanh coded bytes");
+    const Coded coded = tela::linear::bf16::quantize(Input::gelu_tanh, x.ptr, rows, cols, memory.ptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto in = x.download(), out = test_gpu::download_vec<__nv_bfloat16>(coded.codes, n);
+    double worst = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double v = test_gpu::scalar_f64(in[i]);
+      const double want = 0.5 * v * (1.0 + std::tanh(k_c * (v + 0.044715 * v * v * v)));
+      worst = std::max(worst, std::fabs(test_gpu::scalar_f64(out[i]) - want) / std::max(std::fabs(want), 1e-3));
+    }
+    std::printf("  gelu_tanh      rows=%-2d cols=%-3d worst rel err %.3e\n", rows, cols, worst);
+    require(worst < 1.5e-2, "bf16 gelu_tanh diverged from FP64 oracle");
+  }
+}
+
 void check_swiglu() {
   const int rows = 37, cols = 14336;
   const std::size_t n = sz(rows, cols);
@@ -202,6 +223,7 @@ int main(int argc, char** argv) {
       check_gemm({"fast_m1", 256, 512, false}, 1);
       check_wide_dynamic_range();
       check_swiglu();
+      check_gelu_tanh();
       check_errors();
       return;
     }
@@ -209,6 +231,7 @@ int main(int argc, char** argv) {
       for (int rows : {k_crush_rows, 37, 1}) check_gemm(shape, rows);
     check_wide_dynamic_range();
     check_swiglu();
+    check_gelu_tanh();
     check_weight_conversion();
     check_errors();
     check_bit_lock();

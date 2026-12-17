@@ -3,6 +3,7 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -130,6 +131,68 @@ int main() {
       });
       require(err.find("byte count mismatch") != std::string::npos, "expected byte count mismatch error, got: " + err);
       require(!fs::exists(p), "failed finish() must not publish truncated file");
+    }
+
+    {
+      require(model::parse_keep_int8_blocks("") == 0, "empty keep_int8_blocks must return 0");
+      require(model::parse_keep_int8_blocks("none") == 0, "none keep_int8_blocks must return 0");
+      require(model::parse_keep_int8_blocks("off") == 0, "off keep_int8_blocks must return 0");
+
+      const std::uint64_t mask = model::parse_keep_int8_blocks("1,31-37,49");
+      const std::uint64_t expected = (std::uint64_t(1) << 1) | (std::uint64_t(0x7Fu) << 31) | (std::uint64_t(1) << 49);
+      require(mask == expected, "keep_int8_blocks bitmask mismatch");
+      require(model::format_keep_int8_blocks(mask) == "1,31-37,49", "keep_int8_blocks round-trip format mismatch");
+      require(model::parse_keep_int8_blocks("0,2..4") ==
+                  ((std::uint64_t(1) << 0) | (std::uint64_t(1) << 2) | (std::uint64_t(1) << 3) | (std::uint64_t(1) << 4)),
+              "keep_int8_blocks dot-range mismatch");
+
+      for (const char* bad : {"-1", "50", "37-31", "1,,2", ",1", "1,", "abc", "1-2-3"}) {
+        require(!error_of([&] { (void)model::parse_keep_int8_blocks(bad); }).empty(),
+                std::string("invalid keep_int8_blocks '") + bad + "' must throw");
+      }
+    }
+
+    {
+      const fs::path p = tmp.dir / "mixed_block0_int8_w4a4.safetensors";
+      write_tiny_st(p, {"model.diffusion_model.adaln_t_table", "model.diffusion_model.token_refiner.final_norm.weight",
+                        "model.diffusion_model.condition_proj.weight",
+                        "model.diffusion_model.blocks.0.attn.qkv_proj.weight",
+                        "model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale",
+                        "model.diffusion_model.blocks.0.attn.qkv_proj.comfy_quant",
+                        "blocks.1.attn.qkv_proj.q_weight"});
+      const Safetensors st(p);
+      require(model::has_w4a4_blocks(st) && model::is_self_contained_w4a4(st),
+              "mixed W4A4 checkpoint with block 0 in INT8 must still detect W4A4");
+      require(!model::has_nvfp4_blocks(st), "mixed W4A4 must not report NVFP4");
+    }
+
+    {
+      const fs::path p = tmp.dir / "mixed_block0_int8_nvfp4.safetensors";
+      std::vector<float> dummy(4, 1.f);
+      std::vector<std::uint8_t> u8w(16, 0x21u);
+      std::vector<std::uint8_t> sf(2, 0x38u);
+      float s2 = 1.0f;
+      std::vector<std::pair<std::string, TensorView>> entries = {
+          {"model.diffusion_model.adaln_t_table",
+           {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(dummy.data()), 16}},
+          {"model.diffusion_model.token_refiner.final_norm.weight",
+           {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(dummy.data()), 16}},
+          {"model.diffusion_model.condition_proj.weight",
+           {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(dummy.data()), 16}},
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.weight",
+           {Dtype::i8, {1, 16}, reinterpret_cast<const std::byte*>(u8w.data()), u8w.size()}},
+          {"model.diffusion_model.blocks.1.attn.qkv_proj.weight",
+           {Dtype::u8, {1, 16}, reinterpret_cast<const std::byte*>(u8w.data()), u8w.size()}},
+          {"model.diffusion_model.blocks.1.attn.qkv_proj.weight_scale",
+           {Dtype::f8_e4m3, {1, 2}, reinterpret_cast<const std::byte*>(sf.data()), sf.size()}},
+          {"model.diffusion_model.blocks.1.attn.qkv_proj.weight_scale_2",
+           {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&s2), sizeof(s2)}},
+      };
+      write_safetensors(p, entries);
+      const Safetensors st(p);
+      require(model::has_nvfp4_blocks(st) && model::is_self_contained_nvfp4(st),
+              "mixed NVFP4 checkpoint with block 0 in INT8 must still detect NVFP4");
+      require(!model::has_w4a4_blocks(st), "mixed NVFP4 must not report W4A4");
     }
   });
 }

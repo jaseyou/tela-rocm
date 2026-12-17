@@ -177,6 +177,7 @@ class RelayDit {
   const std::atomic<bool>* cancel_flag_ = nullptr;
   ArchConfig arch_{};
   bool loaded_ = false;
+  bool parked_ = false;
   std::uint64_t weights_hash_ = 0;
 
   Arena fixed_arena_;

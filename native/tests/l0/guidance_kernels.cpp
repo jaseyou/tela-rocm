@@ -134,8 +134,8 @@ int main() {
       upload(d_u, h_u);
       guidance::cfg_zero_star(d_x, d_c, d_u, 3.5f, true, true, 0, v_n, d_scr, stream);
       const std::vector<float> z0 = download(d_c, v_n);
-      check::require(std::all_of(z0.begin(), z0.end(), [](float v) { return v == 0.f; }),
-                     "cfg_zero_star init_zero zeros the first evaluation");
+      check::require(std::equal(z0.begin(), z0.end(), h_x.begin()),
+                     "cfg_zero_star init_zero sets x0 = x (v = 0) on the first evaluation");
 
       upload(d_c, h_c);
       guidance::cfg_zero_star(d_x, d_c, d_u, 3.5f, true, false, 0, v_n, d_scr, stream);
@@ -149,8 +149,18 @@ int main() {
       }
       const double alpha = dot / (den + 1e-8);
       std::vector<double> ref(v_n);
-      for (std::size_t i = 0; i < v_n; ++i) ref[i] = 3.5 * double(h_c[i]) + (1.0 - 3.5) * alpha * double(h_u[i]);
-      check::require(max_abs_diff(got, ref) < 1e-5, "cfg_zero_star matches FP64 oracle");
+      for (std::size_t i = 0; i < v_n; ++i)
+        ref[i] = 3.5 * double(h_c[i]) + (1.0 - 3.5) * (alpha * double(h_u[i]) + (1.0 - alpha) * double(h_x[i]));
+      check::require(max_abs_diff(got, ref) < 1e-5, "cfg_zero_star matches FP64 velocity-space oracle");
+
+      const std::vector<float> ones(v_n, 1.f);
+      CUDA_CHECK(cudaMemcpyAsync(d_x, ones.data(), v_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_c, ones.data(), v_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_u, ones.data(), v_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+      guidance::cfg_zero_star(d_x, d_c, d_u, 5.f, false, false, 0, v_n, d_scr, stream);
+      const std::vector<float> fp = download(d_c, v_n);
+      for (float v : fp) check::require(std::abs(v - 1.f) < 1e-5f, "cfg_zero_star preserves fixed point x=cond=uncond=1");
+      upload(d_x, h_x);
     }
 
     {
@@ -310,8 +320,11 @@ int main() {
       put(d_u, x);
       guidance::cfg_zero_star(d_x, d_c, d_u, 3.f, false, false, 0, v_n, d_scr, stream);
       const std::vector<float> zs = download(d_c, v_n);
-      for (std::size_t i = 0; i < v_n; ++i)
-        check::require(std::abs(zs[i] - 3.f * h_c[i]) < 1e-5f, "cfg_zero_star zero den keeps cfg_scale * cond");
+      for (std::size_t i = 0; i < v_n; ++i) {
+        const double want = 3.0 * double(h_c[i]) + (1.0 - 3.0) * double(x[i]);
+        check::require(std::abs(double(zs[i]) - want) < 1e-5,
+                       "cfg_zero_star zero den (alpha=0) yields s*cond + (1-s)*x");
+      }
 
       fill(d_c, 0.f);
       put(d_u, std::vector<float>(h_u.begin(), h_u.begin() + v_n));

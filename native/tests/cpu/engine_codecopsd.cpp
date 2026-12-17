@@ -89,8 +89,8 @@ struct PackCase {
     e.sound = {{{std::vector<float>(std::size_t(32) * 2 * g.guides[0].audio.reference_t, 0.1f),
                  g.guides[0].audio.reference_t}},
                {},
-               std::vector<float>(std::size_t(32) * 2 * g.audio_t, 0.1f),
-               g.audio_t};
+               {std::vector<float>(std::size_t(32) * 2 * g.audio_t, 0.1f),
+                g.audio_t}};
   }
   PackCase(const PackCase&) = delete;
   PackCase& operator=(const PackCase&) = delete;

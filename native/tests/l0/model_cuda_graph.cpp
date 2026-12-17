@@ -226,6 +226,7 @@ struct SyntheticDit {
     };
 
     Block shared{};
+    shared.format = fmt;
     shared.qkv = make_linear_weight(b, fmt, 3 * k_inner, hidden, 101u, stream);
     shared.out = make_linear_weight(b, fmt, hidden, k_inner, 202u, stream);
     shared.fc1 = make_linear_weight(b, fmt, 2 * ffn, hidden, 303u, stream);
@@ -921,6 +922,63 @@ void verify_horizon_basis_graph_and_hotswap(const gpu::Facts& facts, cudaStream_
   std::printf("horizon_basis graph & hotswap ok\n");
 }
 
+void verify_mixed_precision_and_graph_hash(const gpu::Facts& facts, cudaStream_t stream) {
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::int4, linear::Path::w4a8, stream);
+
+  Arena int8_arena;
+  Bump m = Bump::measure();
+  m.alloc<std::byte>(linear::weight_bytes(linear::Format::int8, 3 * k_inner, hidden), 256);
+  m.alloc<std::byte>(linear::weight_bytes(linear::Format::int8, hidden, k_inner), 256);
+  m.alloc<std::byte>(linear::weight_bytes(linear::Format::int8, 2 * ffn, hidden), 256);
+  m.alloc<std::byte>(linear::weight_bytes(linear::Format::int8, hidden, ffn), 256);
+  int8_arena.resize(m.bytes());
+  Bump b = Bump::over(int8_arena.at(0), int8_arena.capacity());
+
+  Block int8_blk = dit.model.weights.blocks[0];
+  int8_blk.format = linear::Format::int8;
+  int8_blk.qkv = make_linear_weight(b, linear::Format::int8, 3 * k_inner, hidden, 1111u, stream);
+  int8_blk.out = make_linear_weight(b, linear::Format::int8, hidden, k_inner, 2222u, stream);
+  int8_blk.fc1 = make_linear_weight(b, linear::Format::int8, 2 * ffn, hidden, 3333u, stream);
+  int8_blk.fc2 = make_linear_weight(b, linear::Format::int8, hidden, ffn, 4444u, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  dit.model.weights.blocks[1] = int8_blk;
+  dit.model.weights.blocks[3] = int8_blk;
+
+  const std::vector<float> sigmas = {1.0f, 0.75f, 0.50f, 0.25f, 0.0f};
+  const Request req = make_request(16, 1, 8, 8, 8, sigmas);
+  plan::Settings eager_attn, graph_attn;
+  eager_attn.cuda_graph = plan::CudaGraph::off;
+  graph_attn.cuda_graph = plan::CudaGraph::on;
+
+  prepare(dit.model, req, eager_attn, 0, stream);
+  const Result ref_a = render(dit.model, req, eager_attn, stream);
+  perf::state().reset();
+  prepare(dit.model, req, graph_attn, 0, stream);
+  const Result graph_a = render(dit.model, req, graph_attn, stream);
+  check::require(max_abs_diff(graph_a.video, ref_a.video) == 0.0 && max_abs_diff(graph_a.audio, ref_a.audio) == 0.0,
+                 "mixed INT4+INT8 graph diverged from eager");
+  check::require(perf::state().snapshot().graph.captures == 1 && perf::state().snapshot().graph.replays == 2,
+                 "mixed INT4+INT8 expected 1 capture & 2 replays");
+
+  dit.model.weights.blocks[2] = int8_blk;
+  prepare(dit.model, req, eager_attn, 0, stream);
+  const Result ref_b = render(dit.model, req, eager_attn, stream);
+  check::require(result_sha256(ref_b) != result_sha256(ref_a),
+                 "flipping block 2 from INT4 to INT8 must change outputs");
+
+  perf::state().reset();
+  prepare(dit.model, req, graph_attn, 0, stream);
+  const Result graph_b = render(dit.model, req, graph_attn, stream);
+  check::require(perf::state().snapshot().graph.captures >= 1,
+                 "changing Block::format must invalidate CUDA Graph weight hash and recapture");
+  check::require(max_abs_diff(graph_b.video, ref_b.video) == 0.0 && max_abs_diff(graph_b.audio, ref_b.audio) == 0.0,
+                 "post-format-flip mixed graph diverged from eager");
+  std::printf("mixed_precision_and_graph_hash  sha_a=%s  sha_b=%s  ok\n",
+              result_sha256(ref_a).substr(0, 12).c_str(), result_sha256(ref_b).substr(0, 12).c_str());
+}
+
 }
 
 int main() {
@@ -934,7 +992,9 @@ int main() {
     verify_slg_layer_skip(facts, stream.handle);
     verify_swiglu_quant_toggle(facts, stream.handle);
     verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
-    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
+    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts)) {
       verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
+      verify_mixed_precision_and_graph_hash(facts, stream.handle);
+    }
   });
 }

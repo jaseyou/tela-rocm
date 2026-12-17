@@ -30,7 +30,8 @@ void test_engine_option_keys() {
     require(engine::is_engine_option_key(k), std::string("expected engine key: ") + k);
   }
   for (const char* k : {"video-vae", "video-vae-decode", "image-vae", "audio-vae", "knots", "shift", "refmod",
-                        "spark", "step-cache", "ref-cache", "dwd-adapter", "first-frame", "last-frame", "foo"}) {
+                        "spark", "step-cache", "ref-cache", "dwd-adapter", "first-frame", "last-frame", "av-lambda",
+                        "keep-int8-blocks", "foo"}) {
     require(!engine::is_engine_option_key(k), std::string("expected non-engine key: ") + k);
   }
 }

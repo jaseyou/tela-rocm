@@ -18,8 +18,8 @@
 #include "models/common/plato_key.h"
 #include "models/common/tokenizer.h"
 #include "models/common/vram.h"
-#include "models/qwen3vl/kernels/qwen3vl_kernels.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/kernels/ops.h"
+#include "models/qwen3vl/tokens.h"
 #include "nn/ctx.h"
 #include "nn/flash.h"
 #include "nn/linear.h"
@@ -79,6 +79,16 @@ struct Encoder {
         peer_host_need_bytes(opts.peer_host_need_bytes),
         allow_vram_cache(opts.allow_vram_cache),
         saliency_layers(opts.saliency_layers) {
+    if (opts.precision == WeightPrecision::w4a8) {
+      std::error_code ec;
+      if (!std::filesystem::exists(checkpoint, ec) || ec) {
+        throw std::runtime_error(
+            checkpoint.string() +
+            ": prebuilt W4A8 INT4 text encoder checkpoint not found (--quant text=int4/w4a8); install the prebuilt "
+            "INT4 text encoder, omit --quant text=... to auto-detect, or pass --quant text=w4a16 for on-the-fly CPU "
+            "W4A16 repacking");
+      }
+    }
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
@@ -118,8 +128,9 @@ struct Encoder {
       host = load_w4a8(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::w4a8) {
       throw std::runtime_error(checkpoint.string() +
-                               ": --quant text=w4a8 requires a W4A8 INT4 text encoder checkpoint; export one via "
-                               "`tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>`");
+                               ": --quant text=int4/w4a8 requires a prebuilt W4A8 INT4 text encoder checkpoint; export "
+                               "one via `tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>` or pass "
+                               "`--quant text=w4a16` for on-the-fly CPU W4A16 repacking");
     } else if (opts.precision == WeightPrecision::bf16 ||
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
       host = load_bf16(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
@@ -864,7 +875,8 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
 
 PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_t slot_bytes, int rows,
                         int vision_rows, int total_patches, int prefix_rows, std::size_t clips_count,
-                        bool save_prefix, std::size_t usable_bytes, Nvfp4Mode nvfp4_mode = Nvfp4Mode::native) {
+                        bool save_prefix, std::size_t usable_bytes, Nvfp4Mode nvfp4_mode = Nvfp4Mode::native,
+                        bool require_full_kv = false) {
   PassPlan base;
   const bool is_tight = usable_bytes <= k_tight_vram_bytes;
   const int base_slots = (precision == WeightPrecision::int8 && !is_tight) ? slots : 2;
@@ -887,7 +899,10 @@ PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_
     opts.push_back({.workspace_bytes = measure_pass_workspace(cfg, clamped_rows, vision_rows, total_patches, prefix_rows, p, lm_work),
                     .ring_bytes = std::size_t(ring_n) * slot_bytes, .extra_ms = extra_ms});
   };
-  if (prefix_rows > 0 && save_prefix) {
+  if (prefix_rows > 0 && require_full_kv) {
+    push(false, base_slots, 0.0);
+    push(false, 1, 50.0);
+  } else if (prefix_rows > 0 && save_prefix) {
     push(false, base_slots, 0.0);
     if (clips_count > 1) { push(false, 1, 50.0); push(true, 2, 1e6); push(true, 1, 2e6); }
     else { push(true, 2, 1.0); push(true, 1, 50.0); }
@@ -1265,8 +1280,11 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
   const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
   const std::size_t usable = query_text_usable_bytes(arena.capacity(), cap_bytes);
+  const bool use_cached_kv = (s.prefix_rows == 0 && cached_rows > 0);
+  const bool require_full_kv = use_cached_kv || (s.prefix_rows > 0 && need_kv);
   const PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, int(s.vision.size()),
-                                       total_patches, cached_rows, 1, need_kv, usable, e.nvfp4_mode);
+                                       total_patches, cached_rows, 1, require_full_kv, usable, e.nvfp4_mode,
+                                       require_full_kv);
 
   const Layout l = lay_out(e, s, cached_rows, plan, apply_final_norm);
   if (arena.capacity() < l.placed.peak || (cap_bytes > 0 && arena.capacity() > l.placed.peak))
@@ -1278,7 +1296,15 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
   const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
   const auto* vision = upload(s.vision, idx.alloc<std::int32_t>(s.vision.size()), stream);
-  if (s.prefix_rows == 0 && cached_rows > 0) upload(prefix_kv, at(Layout::prefix_kv), stream);
+  if (use_cached_kv) {
+    const std::size_t actual_bytes = prefix_kv.size() * sizeof(__nv_bfloat16);
+    const std::size_t slot_bytes = l.slots[Layout::prefix_kv].bytes;
+    if (actual_bytes != slot_bytes) {
+      throw std::runtime_error(
+          std::format("text encoder: prefix_kv size mismatch ({} bytes vs {} slot bytes)", actual_bytes, slot_bytes));
+    }
+    upload(prefix_kv, at(Layout::prefix_kv), stream);
+  }
 
   const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2), nullptr}};
   std::unique_ptr<Ring> pinned_ring;
@@ -2020,22 +2046,23 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   for (const Grid& g : clip_tokens[0].grids) total_patches += g.h * g.w;
   const int v_rows = int(prefix_vrows.size()) + int(clip_tokens[0].vision.size());
   const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), resolve_vram_budget(e.vram_budget));
+  const bool has_valid_cache = !sheets.empty() && cached && !cached->kv.empty() && cached->ids == head.ids &&
+                               cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
+                               cached->pixel_digest == head_digest;
+  const bool want_full_kv = save_prefix || has_valid_cache || clips.size() > 1;
   const PassPlan pre_plan =
       make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, prefix_rows + widest, v_rows, total_patches,
-                     prefix_rows, clips.size(), save_prefix, usable, e.nvfp4_mode);
+                     prefix_rows, clips.size(), want_full_kv, usable, e.nvfp4_mode);
   bool eff_save_prefix = save_prefix;
   bool allow_cached = true;
-  if (clips.size() == 1 && prefix_rows > 0 && pre_plan.is_single_kv_slot) {
+  if (prefix_rows > 0 && pre_plan.is_single_kv_slot) {
     eff_save_prefix = false;
     allow_cached = false;
-    perf::state().note("text_single_kv_slot", "vram_budget");
+    if (want_full_kv) perf::state().note("text_single_kv_slot", "vram_budget");
   }
 
   Batch out;
-  const bool is_cached = sheets.empty() ||
-                         (allow_cached && cached && !cached->kv.empty() && cached->ids == head.ids &&
-                          cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
-                          cached->pixel_digest == head_digest);
+  const bool is_cached = sheets.empty() || (allow_cached && has_valid_cache);
   if (!sheets.empty() && is_cached) out.prefix = std::move(*cached);
   out.prefix.rows = prefix_rows;
   out.prefix.ids = head.ids;
@@ -2045,10 +2072,12 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   out.prefix.pixel_digest = head_digest;
 
   EmbedReader embeds(e);
-  const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), eff_save_prefix);
+  const bool can_reuse_kv = !pre_plan.is_single_kv_slot;
+  const std::size_t step =
+      any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), eff_save_prefix || is_cached);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {
-    const bool computes_prefix = first == 0 && !is_cached;
+    const bool computes_prefix = !is_cached && (first == 0 || !can_reuse_kv);
     Stack s;
     if (computes_prefix) {
       append_sheet_rows(s, head, cfg, sheets, embeds, prefix_vkeep);
@@ -2068,9 +2097,9 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
       s.capture_prompt_begin = prompt_begin;
       s.capture_clip_rows = int(clip_kept[first].tags.size());
     }
-    const bool need_kv = eff_save_prefix || (first + step < clips.size());
+    const bool need_kv = can_reuse_kv && (eff_save_prefix || (first + step < clips.size()));
     const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, false, stream);
-    if (computes_prefix) {
+    if (first == 0 && computes_prefix) {
       const std::span<const __nv_bfloat16> prefix_raw(pass.states.data(), std::size_t(s.prefix_rows) * cfg.hidden);
       out.prefix.states = e.plato_key ? e.plato_key->project(prefix_raw, out.prefix.tags, stream, true)
                                       : std::vector<__nv_bfloat16>(prefix_raw.begin(), prefix_raw.end());

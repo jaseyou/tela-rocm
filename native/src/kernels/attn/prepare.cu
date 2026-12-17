@@ -66,7 +66,7 @@ __device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint3
     const float v2 = __bfloat162float(sv[(base_i + 2) * head_dim + ch]) * inv_scale;
     const float v3 = __bfloat162float(sv[(base_i + 3) * head_dim + ch]) * inv_scale;
     if constexpr (path == Path::mma_fp8) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
       vq[g] = ptx::pack_e4m3(v0, v1, v2, v3);
 #else
       vq[g] = 0u;

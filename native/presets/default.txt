@@ -1,4 +1,4 @@
-# Sfumato tela default preset (auto-resolved when --preset and --checkpoint are omitted)
+# Sfumato tela default preset (auto-resolved when --preset is omitted; also applied when --checkpoint names the checkpoint below unless schedule/model-stack overrides opt out)
 checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors
 lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1
 knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0

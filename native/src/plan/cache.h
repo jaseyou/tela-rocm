@@ -55,8 +55,6 @@ class ReuseCache {
   gpu::Event ready_;
   gpu::Event done_;
   gpu::Event step_sync_;
-  gpu::Event h_ready_;
-  gpu::Event h_done_;
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
   int heads_ = 0;

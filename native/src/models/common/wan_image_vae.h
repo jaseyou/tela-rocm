@@ -2,7 +2,7 @@
 
 #include "core/arena.h"
 #include "core/safetensors.h"
-#include "models/wan_vae/kernels/wan_vae_kernels.h"
+#include "models/wan_vae/kernels/ops.h"
 #include "models/wan_vae/wan_vae.h"
 
 #include <cuda_bf16.h>

@@ -96,13 +96,14 @@ __global__ void zero_star_reduce_kernel(const float* __restrict__ x, const float
   if (threadIdx.x == 0) out[0] = s_dot / (s_den + 1e-8);
 }
 
-__global__ void zero_star_apply_kernel(float* __restrict__ cond, const float* __restrict__ uncond, float cfg_scale,
-                                       std::size_t count, const double* __restrict__ alpha_ptr) {
+__global__ void zero_star_apply_kernel(const float* __restrict__ x, float* __restrict__ cond,
+                                       const float* __restrict__ uncond, float cfg_scale, std::size_t count,
+                                       const double* __restrict__ alpha_ptr) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i >= count) return;
   const double alpha = alpha_ptr[0];
   const double s = double(cfg_scale);
-  cond[i] = float(s * double(cond[i]) + (1.0 - s) * alpha * double(uncond[i]));
+  cond[i] = float(s * double(cond[i]) + (1.0 - s) * (alpha * double(uncond[i]) + (1.0 - alpha) * double(x[i])));
 }
 
 __global__ void apg_momentum_kernel(const float* __restrict__ cond, const float* __restrict__ uncond,
@@ -238,13 +239,13 @@ void cfg_zero_star(const float* x, float* cond_io, const float* uncond, float cf
   if (count == 0) return;
   if (!x || !cond_io || !uncond || !scratch) throw std::runtime_error("guidance::cfg_zero_star: null buffer");
   if (init_zero && first_eval) {
-    CUDA_CHECK(cudaMemsetAsync(cond_io + offset, 0, count * sizeof(float), stream));
+    CUDA_CHECK(cudaMemcpyAsync(cond_io + offset, x + offset, count * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     return;
   }
   zero_star_reduce_kernel<<<1, k_threads, 0, stream>>>(x + offset, cond_io + offset, uncond + offset, count, scratch);
   CUDA_CHECK(cudaGetLastError());
   zero_star_apply_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(
-      cond_io + offset, uncond + offset, cfg_scale, count, scratch);
+      x + offset, cond_io + offset, uncond + offset, cfg_scale, count, scratch);
   CUDA_CHECK(cudaGetLastError());
 }
 

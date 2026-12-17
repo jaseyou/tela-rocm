@@ -373,6 +373,7 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
   weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                      heap_.base_address(), resident_blocks_);
   loaded_ = true;
+  parked_ = false;
 }
 
 void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
@@ -389,15 +390,17 @@ void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk, 24.0, 4.0);
   const int target_res = std::clamp(rp.resident_layers, 0, arch_.depth);
   const int target_slots = (target_res < arch_.depth) ? std::max(1, rp.ring_slots) : 0;
-  if (target_res == resident_blocks_ && target_slots == ring_slots_ && !heap_.is_parked()) return;
+  const bool was_parked = parked_ || (resident_blocks_ > 0 && heap_.is_parked());
+  if (target_res == resident_blocks_ && target_slots == ring_slots_ && !was_parked) return;
 
-  const int old_res = resident_blocks_;
+  const int restore_from = was_parked ? 0 : resident_blocks_;
   const std::size_t keep_bytes =
       (target_res < arch_.depth) ? blocks_[static_cast<std::size_t>(target_res)].heap_offset : heap_.used_bytes();
   ring_arena_.release();
   heap_.set_resident(keep_bytes, stream, target_res < arch_.depth ? HostPin::tail : HostPin::unpinned);
+  if (target_res == 0 && target_res < arch_.depth) heap_.pin_host_tail(0);
 
-  for (int i = old_res; i < target_res; ++i) {
+  for (int i = restore_from; i < target_res; ++i) {
     BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     if (!blk.f16_ranges.empty()) {
       quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
@@ -411,6 +414,7 @@ void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   } else {
     ring_pieces_ = {};
   }
+  parked_ = false;
   weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                      heap_.base_address(), resident_blocks_);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/base64.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/ring.h"
@@ -66,13 +67,15 @@ void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t*
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 std::vector<std::uint8_t> make_placeholder_rgb(int w, int h);
-std::string base64_encode(const std::uint8_t* data, std::size_t len);
+inline std::string base64_encode(const std::uint8_t* data, std::size_t len) {
+  return (!data || len == 0) ? std::string{} : tela::base64::encode(data, len);
+}
 bool supports_kitty_graphics(std::string_view proto, std::string_view kitty_window_id, std::string_view term_program,
                              std::string_view term, std::string_view no_color,
                              std::string_view tmux = {}, std::string_view sty = {});
 bool supports_kitty_graphics();
 std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale = 1.0f);
-std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows);
+std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows, std::uint32_t image_id = 0);
 void encode_halfblock_row(const std::uint8_t* rgb, int w, int y0, int y1, std::string& out);
 std::vector<std::uint8_t> sfumato_levels(float fraction, int width = 24);
 std::vector<std::uint8_t> sfumato_encode_levels(int width, double elapsed_s);
@@ -97,6 +100,7 @@ class PreviewHud {
   PreviewHud& operator=(const PreviewHud&) = delete;
 
   void set_output_name(std::string output_name);
+  void set_engine(tela_engine* engine) noexcept { engine_ = engine; }
   void finish();
   HudSnapshot snapshot() const;
   bool has_decoded_preview() const;
@@ -167,7 +171,13 @@ class PreviewHud {
   std::vector<std::uint8_t> preview_rgb_, decoded_preview_rgb_;
   std::string kitty_apc_;
   std::vector<std::vector<std::uint8_t>> preview_frames_;
+  std::vector<std::string> preview_kitty_frames_;
+  std::vector<std::uint8_t> pending_raw_rgb_;
+  int pending_raw_count_ = 0, pending_raw_w_ = 0, pending_raw_h_ = 0, pending_raw_period_ms_ = 220;
+  bool raw_frames_dirty_ = false, kitty_drawn_ = false;
+  int anim_period_ms_ = 220;
   std::size_t anim_idx_ = 0;
+  tela_engine* engine_ = nullptr;
 
   static constexpr std::size_t k_max_buffered_logs = 256;
   std::mutex log_mu_;

@@ -50,28 +50,48 @@ tela quantize \
   -o "$TELA_MODELS/text_encoders/<text_encoder_nvfp4.safetensors>"
 ```
 
-### 3. Capture empirical Hessians & run Full-Hessian GPTQ
+### 3. Capture empirical Hessians & run Full-Hessian GPTQ (production recipe)
 
-**Step A** — Run **2–4 representative `tela render` jobs** pointing at the same `--capture-hessians <dir>` (uses `< 1 GB` extra VRAM and accumulates per-block statistics across runs into `<dir>/block_*.bin` + `manifest.json`). No special capture flag is needed even if you plan to use `--hadamard 16` in Step B:
+**Hard rule — calibrate every checkpoint on its own weights:** Never reuse a `--capture-hessians <dir>` captured on one checkpoint or fine-tune (e.g., a community fine-tune) when quantizing a different checkpoint (e.g., Official Base H3). Cross-checkpoint Hessian transfer causes `+2.5–3.0 dB` audio loudness drift.
+
+**Step A** — Capture per-block Hessians on the **exact target checkpoint** across the full public calibration suite ([`sfumato-ai/tela-calibration-suite`](https://huggingface.co/datasets/sfumato-ai/tela-calibration-suite): **64 AV clips** for audio-video DiTs yielding `>= 100k` audio tokens, or **32 stills** for image DiTs). Each `tela render` run uses `< 1 GB` extra VRAM and accumulates into `<dir>/block_*.bin` + `manifest.json` + `h3-act-scales.safetensors`. No special capture flag is needed even if you plan to use `--hadamard 16` in Step B:
 
 ```bash
+# Repeat across all 64 clips of sfumato-ai/tela-calibration-suite into one fresh dir per checkpoint
 tela render \
-  --checkpoint <base_int8.safetensors> \
+  --checkpoint <target_base_int8.safetensors> \
   --quant dit=int8 --quant text=int8 --spark on \
-  --lora <adapter_bf16.safetensors>:1.0 \
-  --capture-hessians /tmp/tela_hessians \
-  --prompt @/abs/calib_prompt.txt -o /tmp/calib_run1.mp4
+  --capture-hessians /tmp/tela_hessians_<model> \
+  --prompt @/abs/calib_prompt.txt -o /tmp/calib_run.mp4
 ```
 
-**Step B** — Quantize using `--hessians /tmp/tela_hessians` (GPU FP64 Cholesky + Group-ActOrder GPTQ for INT4, or Full-Hessian Schur-Replay GPTQ + rank-32 SVDQuant for NVFP4):
+**Step B** — Quantize using `--hessians /tmp/tela_hessians_<model>` (GPU FP64 Cholesky + Group-ActOrder GPTQ for INT4, or Full-Hessian Schur-Replay GPTQ + rank-32 SVDQuant for NVFP4). Default production recipe is **`K=0` (pure 4-bit)** with **`--av-lambda 0.25`** (`int4`) or **`--av-lambda 0.35`** (`nvfp4`):
 
 ```bash
+# Default universal INT4 (W4A8, K=0, av_lambda=0.25)
+tela quantize \
+  --format int4 \
+  --in <target_base_int8.safetensors> \
+  --hessians /tmp/tela_hessians_<model> \
+  --av-lambda 0.25 \
+  -o "$TELA_MODELS/diffusion_models/<model>-int4.safetensors"
+
+# Default Blackwell NVFP4 (K=0, av_lambda=0.35)
 tela quantize \
   --format nvfp4 \
-  --in <base_int8.safetensors> \
-  --lora <adapter_bf16.safetensors>:1.0 \
-  --hessians /tmp/tela_hessians \
-  -o "$TELA_MODELS/diffusion_models/custom-hessian-nvfp4.safetensors"
+  --in <target_base_int8.safetensors> \
+  --hessians /tmp/tela_hessians_<model> \
+  --av-lambda 0.35 \
+  -o "$TELA_MODELS/diffusion_models/<model>-nvfp4.safetensors"
+
+# Optional power-user mixed-precision keep-list (e.g. K=4 boundary INT8 blocks)
+tela quantize \
+  --format int4 \
+  --in <target_base_int8.safetensors> \
+  --hessians /tmp/tela_hessians_<model> \
+  --av-lambda 0.25 \
+  --keep-int8-blocks 0,1,48,49 \
+  -o "$TELA_MODELS/diffusion_models/<model>-int4-k4.safetensors"
 ```
 
 ## Concrete examples
@@ -100,5 +120,7 @@ tela quantize \
 - **Text encoder quantization MUST pass an explicit `--in` path.** Bare filenames passed to `--in` search `diffusion_models/` only.
 - **Streaming & VRAM:** `tela quantize` accepts `--models <dir>`, `--device <N>`, and `--vram-budget <spec>`. Both DiT and large text encoders stream layer-by-layer cleanly on 8–24 GB GPUs.
 - **Activation scales with `--hessians`:** For DiT `--hessians <dir>`, bundled activation scales (or explicit `--act-scales`) still apply SmoothQuant/AWQ pre-scaling alongside Full-Hessian GPTQ. For text encoders, `--format int4` accepts optional `--act-scales`/`--hessians` (or runs data-free W4A8 when omitted), while `--format nvfp4` uses built-in 4/6 scale search plus optional `--hadamard 16`.
-- **Always use a fresh `--capture-hessians <dir>` when switching checkpoints or LoRAs.** Capture accumulates into an existing directory; stale directories mix unrelated Hessians. Delete the capture folder (`rm -rf /tmp/tela_hessians`) once quantize finishes — Hessian `.bin` files can reach tens of gigabytes.
+- **Always use a fresh `--capture-hessians <dir>` per checkpoint/LoRA — NEVER transfer Hessians across checkpoints.** Capture accumulates into an existing directory; stale directories mix unrelated Hessians, and transferring Hessians from a fine-tune to a base checkpoint (or vice versa) causes `+2.5–3.0 dB` audio loudness drift. Delete the capture folder (`rm -rf /tmp/tela_hessians_*`) once quantize finishes — Hessian `.bin` files can reach tens of gigabytes.
+- **`K=0` default vs `--keep-int8-blocks`:** Pure 4-bit `K=0` with `--av-lambda 0.25` (`int4`) / `0.35` (`nvfp4`) is the default because it stays smallest (`10.97 GiB` / `17.0 GiB` VRAM) and balanced across speech, whisper, and singing. `--keep-int8-blocks` is an optional power-user override; partial mid-block subsets (e.g. `K=8`) can introduce whisper loudness drift via non-monotonic 6-step error cancellation.
+- **Published HuggingFace model cards:** Always include the exact verbatim `tela render --capture-hessians` and `tela quantize` CLI commands, BEFORE vs AFTER video+audio error table vs the exact INT8/BF16 parent, and a link to [`sfumato-ai/tela-calibration-suite`](https://huggingface.co/datasets/sfumato-ai/tela-calibration-suite).
 - **Upfront rejections:** `:branch` on `--lora` in `tela quantize` is rejected (quantize folds only); `--lora` on a text encoder is rejected; `--hadamard` accepts `none`/`off`/`0` or `16`/`on`/`1`.

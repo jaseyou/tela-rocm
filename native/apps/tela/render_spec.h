@@ -52,6 +52,7 @@ struct RenderSpec {
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
+  int output_compression = -1;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
@@ -99,6 +100,7 @@ struct OwnedOutput {
     return v;
   }
 };
+OwnedOutput copy_output(const tela_outputs& out);
 
 struct ScopedTempFiles {
   std::vector<std::filesystem::path> paths;
@@ -182,7 +184,8 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
 std::filesystem::path dub_source_video(const std::vector<std::string>& options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
-                        std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {});
+                        std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {},
+                        int image_compression = -1);
 MetadataMode parse_metadata_mode(std::string_view raw);
 std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
 void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
@@ -225,6 +228,11 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy, const std::string& resolved_ckpt,
                                                  const std::string& target_family,
                                                  std::span<const std::string> job_opts);
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val);
 
 std::string checkpoint_format_label(std::string_view name);
 bool is_probeable_model_entry(const std::filesystem::path& p);

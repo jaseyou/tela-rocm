@@ -80,12 +80,12 @@ void linear_f32(nn::Ctx& c, const float* device, Math math, const nn::Workspace&
 
 void record_stage(std::vector<Stage>* stages, const char* name, const Act& act, cudaStream_t stream) {
   if (!stages) return;
-  gpu::sync_diagnostic(stream);
   Stage stage{name, act.rows, act.cols, std::vector<float>(std::size_t(k_streams) * act.rows * act.cols)};
   for (int s = 0; s < k_streams; ++s) {
-    CUDA_CHECK(cudaMemcpy(&stage.values[std::size_t(s) * act.rows * act.cols], act.at(s),
-                          std::size_t(act.rows) * act.cols * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(&stage.values[std::size_t(s) * act.rows * act.cols], act.at(s),
+                               std::size_t(act.rows) * act.cols * sizeof(float), cudaMemcpyDeviceToHost, stream));
   }
+  gpu::sync_diagnostic(stream);
   stages->push_back(std::move(stage));
 }
 

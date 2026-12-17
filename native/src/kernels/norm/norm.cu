@@ -903,22 +903,21 @@ add_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict_
   if (i < count) dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + src[i]);
 }
 
+template <class Src, class Dst>
 __global__ void __launch_bounds__(block_threads)
-f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::size_t count) {
+cast_kernel(const Src* __restrict__ src, Dst* __restrict__ dst, std::size_t count) {
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i < count) dst[i] = __float2bfloat16_rn(src[i]);
+  if (i < count) dst[i] = tela::from_f32<Dst>(tela::to_f32(src[i]));
 }
 
-__global__ void __launch_bounds__(block_threads)
-bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __restrict__ out, std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i < count) out[i] = __bfloat162float(x[i]);
-}
-
-__global__ void __launch_bounds__(block_threads)
-f16_to_f32_kernel(const __half* __restrict__ src, float* __restrict__ dst, std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i < count) dst[i] = __half2float(src[i]);
+template <class Src, class Dst>
+void launch_cast(const Src* src, Dst* dst, std::size_t count, cudaStream_t stream, const char* op) {
+  if (count == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, std::string(op) + ": null pointer");
+  TELA_CHECK(!tela::overlaps(src, count * sizeof(Src), dst, count * sizeof(Dst)),
+             std::string(op) + ": src overlaps dst");
+  cast_kernel<Src, Dst><<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void __launch_bounds__(block_threads)
@@ -990,30 +989,15 @@ void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cu
 }
 
 void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(src != nullptr && dst != nullptr, "norm::f32_to_bf16: null pointer");
-  TELA_CHECK(!tela::overlaps(src, count * sizeof(float), dst, count * sizeof(__nv_bfloat16)),
-           "norm::f32_to_bf16: src overlaps dst");
-  f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
-  CUDA_CHECK(cudaGetLastError());
+  launch_cast(src, dst, count, stream, "norm::f32_to_bf16");
 }
 
 void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(x != nullptr && out != nullptr, "norm::bf16_to_f32: null pointer");
-  TELA_CHECK(!tela::overlaps(x, count * sizeof(__nv_bfloat16), out, count * sizeof(float)),
-           "norm::bf16_to_f32: x overlaps out");
-  bf16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(x, out, count);
-  CUDA_CHECK(cudaGetLastError());
+  launch_cast(x, out, count, stream, "norm::bf16_to_f32");
 }
 
 void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(src != nullptr && dst != nullptr, "norm::f16_to_f32: null pointer");
-  TELA_CHECK(!tela::overlaps(src, count * sizeof(__half), dst, count * sizeof(float)),
-           "norm::f16_to_f32: src overlaps dst");
-  f16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
-  CUDA_CHECK(cudaGetLastError());
+  launch_cast(src, dst, count, stream, "norm::f16_to_f32");
 }
 
 void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {

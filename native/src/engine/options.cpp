@@ -1,5 +1,6 @@
 #include "engine/options.h"
 
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -67,6 +68,34 @@ void apply_dial(Options& opts, std::string_view key, std::string_view value, boo
   else opts.dials.push_back(spec);
 }
 
+void apply_spectral(Options& opts, std::string_view key, std::string_view value) {
+  const std::string_view spec = trim(value);
+  const std::size_t colon = spec.find(':');
+  const std::string head = ascii_lower(spec.substr(0, colon));
+  const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
+  spectral::Config next;
+  if (head == "on") {
+    next.mode = spectral::Mode::online;
+    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    const std::vector<std::string_view> parts = colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
+    if (parts.size() > 2) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
+    if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
+    if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
+    if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
+      fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
+  } else if (head == "fixed") {
+    next.mode = spectral::Mode::fixed;
+    next.schedule_spec = std::string(trim(rest));
+    if (next.schedule_spec.empty())
+      fail(key, value, "wanted fixed:<schedule>, e.g. fixed:0.65@0,1.0@2 or fixed:30x52@0,46x80@2");
+    spectral::validate_schedule_syntax(next.schedule_spec);
+  } else if (head != "off" || colon != std::string_view::npos) {
+    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]], or fixed:<schedule>");
+  }
+  opts.spectral = std::move(next);
+}
+
 void apply_quant(Options& opts, std::string_view value) {
   const std::size_t eq = value.find('=');
   if (eq == std::string_view::npos || eq == 0 || eq + 1 == value.size() ||
@@ -129,13 +158,15 @@ void apply_prompt_refs(Options& opts, std::string_view key, std::string_view val
 
 void apply_pair(Options& opts, std::string_view pair, RepeatState& seen);
 
-void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool is_auto) {
+void apply_preset_lines(Options& opts, std::string_view value,
+                        std::span<const std::pair<int, std::string>> lines, RepeatState& seen, bool is_auto,
+                        bool skip_checkpoint) {
   const std::filesystem::path path = resolve_preset_path(value);
-  const std::vector<std::pair<int, std::string>> lines = read_preset_lines(value);
   const auto begin_kind = is_auto ? OptionEvent::Kind::auto_preset_begin : OptionEvent::Kind::preset_begin;
   const auto end_kind = is_auto ? OptionEvent::Kind::auto_preset_end : OptionEvent::Kind::preset_end;
   opts.history.push_back({begin_kind, parse::utf8_from_path(path)});
   for (const auto& [line, p] : lines) {
+    if (skip_checkpoint && split_pair(p, true).key == "checkpoint") continue;
     try {
       apply_pair(opts, p, seen);
     } catch (const std::runtime_error& error) {
@@ -146,6 +177,10 @@ void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool
   opts.is_auto_preset = is_auto;
   opts.auto_preset_lora_count = is_auto ? opts.loras.size() : 0;
   opts.history.push_back({end_kind, {}});
+}
+
+void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool is_auto) {
+  apply_preset_lines(opts, value, read_preset_lines(value), seen, is_auto, false);
 }
 
 void apply_pair(Options& opts, std::string_view pair, RepeatState& seen) {
@@ -185,6 +220,57 @@ std::vector<std::filesystem::path> preset_search_dirs(const std::filesystem::pat
   return dirs;
 }
 
+bool ascii_equals_ci(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const auto lower = [](unsigned char c) noexcept {
+      return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    if (lower(static_cast<unsigned char>(a[i])) != lower(static_cast<unsigned char>(b[i]))) return false;
+  }
+  return true;
+}
+
+bool same_checkpoint(const std::filesystem::path& a, const std::filesystem::path& b) {
+  if (a.empty() || b.empty()) return false;
+  if (a == b) return true;
+  const auto split_name = [](const std::filesystem::path& p) {
+    const std::string s = parse::utf8_from_path(p);
+    const std::size_t sep = s.find_last_of("/\\");
+    const std::string_view raw = sep == std::string::npos ? std::string_view{s} : std::string_view{s}.substr(sep + 1);
+    return std::pair{ascii_lower(raw), sep != std::string::npos || parse::has_drive_prefix(s)};
+  };
+  const auto [name_a, has_dir_a] = split_name(a);
+  const auto [name_b, has_dir_b] = split_name(b);
+  if (name_a.empty() || name_a != name_b) return false;
+  if (!has_dir_a || !has_dir_b) return true;
+  std::error_code a_ec, b_ec;
+  const std::filesystem::path ca = std::filesystem::weakly_canonical(a, a_ec);
+  const std::filesystem::path cb = std::filesystem::weakly_canonical(b, b_ec);
+  return !a_ec && !b_ec && ascii_lower(parse::utf8_from_path(ca)) == ascii_lower(parse::utf8_from_path(cb));
+}
+
+std::filesystem::path preset_checkpoint(std::span<const std::pair<int, std::string>> lines) {
+  std::filesystem::path checkpoint;
+  for (const auto& [line, p] : lines) {
+    const auto [k, v, has_eq] = split_pair(p, true);
+    if (k == "checkpoint" && has_eq) checkpoint = parse::path_from_utf8(v);
+  }
+  return checkpoint;
+}
+
+bool overrides_preset_stack(std::string_view key, std::string_view value) noexcept {
+  if (key == "steps" || key == "knots" || key == "sampler" || key == "cfg" || key == "shift") return true;
+  return key == "lora" && (ascii_equals_ci(value, "none") || ascii_equals_ci(value, "off"));
+}
+
+std::filesystem::path resolve_default_preset(const std::filesystem::path& default_preset) {
+  if (default_preset.empty()) return find_default_preset(os::executable_dir());
+  std::error_code ec;
+  return std::filesystem::is_regular_file(default_preset, ec) ? std::filesystem::weakly_canonical(default_preset, ec)
+                                                              : find_default_preset(default_preset);
+}
+
 }
 
 std::filesystem::path resolve_preset_path(std::string_view value) {
@@ -220,6 +306,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
   if (norm == "lora") { apply_lora(opts, norm, value, seen.has_loras); return true; }
   if (norm == "dial") { apply_dial(opts, norm, value, seen.has_dials); return true; }
+  if (norm == "spectral") { apply_spectral(opts, norm, value); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
         {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
@@ -275,11 +362,9 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "preview") {
-    static constexpr std::pair<std::string_view, PreviewMode> k_preview[] = {
-        {"auto", PreviewMode::auto_}, {"", PreviewMode::on}, {"on", PreviewMode::on}, {"1", PreviewMode::on},
-        {"true", PreviewMode::on}, {"off", PreviewMode::off}, {"0", PreviewMode::off}, {"false", PreviewMode::off},
-    };
-    opts.preview = named(norm, value, k_preview, ascii_lower(value));
+    const PreviewSpec spec = parse_preview_spec(norm, value);
+    opts.preview = spec.hud;
+    opts.preview_vae = spec.vae;
     return true;
   }
   if (norm == "residency") { opts.overrides.residency = named(norm, value, gpu::residency_names); return true; }
@@ -345,8 +430,9 @@ std::span<const OptionDef> option_defs() noexcept {
       {"act-scales", OptionKind::host_path, HttpPolicy::deny},
       {"hessians", OptionKind::host_path, HttpPolicy::deny},
       {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
-      {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
+      {"lora", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "loras", true},
       {"dial", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "dials", true, false, true},
+      {"spectral", OptionKind::flag, HttpPolicy::allow},
       {"format", OptionKind::text, HttpPolicy::deny},
       {"hadamard", OptionKind::flag, HttpPolicy::deny},
       {"device", OptionKind::integer, HttpPolicy::deny},
@@ -522,25 +608,45 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
       scan_from = i + 1;
     }
   }
-  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
+  const bool has_existing_session = !has_reset && (!base.preset.empty() || !base.checkpoint.empty());
+  bool has_preset = false;
+  bool has_explicit_checkpoint = false;
+  bool overrides_stack = false;
+  std::filesystem::path explicit_checkpoint = has_reset ? std::filesystem::path{} : base.checkpoint;
   bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
   for (std::size_t i = scan_from; i < pairs.size(); ++i) {
     const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
-    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+    if (k == "preset") has_preset = true;
+    if (k == "checkpoint") {
+      has_explicit_checkpoint = true;
+      explicit_checkpoint = parse::path_from_utf8(v);
+    }
+    if (overrides_preset_stack(k, v)) overrides_stack = true;
     if (k == "upscaler" && has_eq) {
       const std::string low = parse::ascii_lower(v);
       has_active_upscaler = (low != "off" && low != "none" && !low.empty());
     }
   }
+  const bool has_any_checkpoint = has_explicit_checkpoint || (!has_reset && !base.checkpoint.empty());
   std::filesystem::path auto_preset;
-  if (allow_auto_preset && !has_preset_or_ckpt && !has_active_upscaler) {
-    if (!default_preset.empty()) {
-      std::error_code ec;
-      auto_preset = std::filesystem::is_regular_file(default_preset, ec)
-                        ? std::filesystem::weakly_canonical(default_preset, ec)
-                        : find_default_preset(default_preset);
-    } else {
-      auto_preset = find_default_preset(os::executable_dir());
+  std::vector<std::pair<int, std::string>> auto_preset_lines;
+  bool skip_preset_checkpoint = false;
+  if (allow_auto_preset && !has_preset && !has_existing_session && !has_active_upscaler) {
+    const std::filesystem::path preset_file = resolve_default_preset(default_preset);
+    std::error_code ec;
+    const bool preset_exists = !preset_file.empty() && std::filesystem::is_regular_file(preset_file, ec);
+    if (!has_any_checkpoint) {
+      if (preset_exists) auto_preset = preset_file;
+    } else if (preset_exists && has_explicit_checkpoint && !overrides_stack) {
+      try {
+        auto_preset_lines = read_preset_lines(parse::utf8_from_path(preset_file));
+      } catch (const std::exception&) {
+      }
+      if (same_checkpoint(explicit_checkpoint, preset_checkpoint(auto_preset_lines))) {
+        // Skip the preset checkpoint line so its schedule layout survives an explicit matching path.
+        auto_preset = preset_file;
+        skip_preset_checkpoint = true;
+      }
     }
   }
 
@@ -549,11 +655,72 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
     parsed.history.push_back({OptionEvent::Kind::call_break, {}});
   RepeatState seen;
   apply_pairs(parsed, pairs.subspan(0, scan_from), seen);
-  if (!auto_preset.empty()) apply_preset(parsed, parse::utf8_from_path(auto_preset), seen, true);
+  if (!auto_preset.empty()) {
+    if (skip_preset_checkpoint)
+      apply_preset_lines(parsed, parse::utf8_from_path(auto_preset), auto_preset_lines, seen, true, true);
+    else
+      apply_preset(parsed, parse::utf8_from_path(auto_preset), seen, true);
+  }
   apply_pairs(parsed, pairs.subspan(scan_from), seen);
   dedupe_loras(parsed.loras, parsed.auto_preset_lora_count, false);
   apply_env_defaults(parsed);
   return parsed;
+}
+
+PreviewSpec parse_preview_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) return {PreviewMode::on, {PreviewVaeMode::auto_, {}, 0.f}};
+
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+  if (tokens.empty() || tokens[0].empty() || tokens.size() > 2)
+    fail(key, value, "wanted <auto|on|off|linear|vae|path>[:fps=<N>]");
+
+  float parsed_fps = 0.f;
+  const bool has_fps = tokens.size() == 2;
+  if (has_fps) {
+    const std::string_view mod = tokens[1];
+    const std::string mod_low = ascii_lower(mod);
+    if (!mod_low.starts_with("fps="))
+      fail(key, value, "unknown modifier '" + std::string(mod) + "' (expected :fps=<N> or :fps=full)");
+    const std::string_view fps_sv = mod.substr(4);
+    const std::string fps_low = ascii_lower(fps_sv);
+    if (fps_low.empty()) fail(key, value, ":fps value is empty (expected (0, 24] or full)");
+    if (fps_low == "full" || fps_low == "auto") {
+      parsed_fps = 0.f;
+    } else {
+      const float fps = positive<float>(key, value, fps_sv);
+      if (fps > 24.f) fail(key, value, ":fps must be in (0, 24]");
+      parsed_fps = fps;
+    }
+  }
+
+  const std::string_view base = tokens[0];
+  const std::string low = ascii_lower(base);
+  if (low == "auto") return {PreviewMode::auto_, {PreviewVaeMode::auto_, {}, parsed_fps}};
+  if (low == "on" || low == "1" || low == "true") return {PreviewMode::on, {PreviewVaeMode::auto_, {}, parsed_fps}};
+  if (low == "off" || low == "0" || low == "false" || low == "none") {
+    if (has_fps) fail(key, value, ":fps is not valid with preview=" + low);
+    return {PreviewMode::off, {PreviewVaeMode::off, {}, 0.f}};
+  }
+  if (low == "linear") {
+    if (has_fps) fail(key, value, ":fps is not valid with preview=linear");
+    return {PreviewMode::on, {PreviewVaeMode::off, {}, 0.f}};
+  }
+  if (low == "vae") return {PreviewMode::on, {PreviewVaeMode::required, {}, parsed_fps}};
+
+  const bool is_url = fetch::is_url(base);
+  const bool looks_like_path = is_url || low.ends_with(".safetensors") ||
+                               base.find('/') != std::string_view::npos || base.find('\\') != std::string_view::npos ||
+                               parse::has_drive_prefix(base);
+  if (!looks_like_path)
+    fail(key, value, "must be auto, on, off, linear, vae, or a .safetensors path/URL (optional :fps=<N>)");
+  if (is_url) {
+    try {
+      (void)fetch::parse_url(base);
+    } catch (const std::exception& err) {
+      fail(key, value, err.what());
+    }
+  }
+  return {PreviewMode::on, {PreviewVaeMode::explicit_path, parse::path_from_utf8(base), parsed_fps}};
 }
 
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
@@ -631,6 +798,12 @@ void validate_prompt_refs(const Options& opts, const ModelSpec& spec) {
   if (opts.prompt_refs.empty() || spec.supports_prompt_refs) return;
   const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
   throw ValidationError("refs: " + family + " does not support :prompt references", "refs");
+}
+
+void validate_spectral_trace(const Options& opts, const ModelSpec& spec) {
+  if (!opts.spectral.active() || spec.supports_spectral_trace) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  throw ValidationError("spectral: " + family + " does not support --spectral", "spectral");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

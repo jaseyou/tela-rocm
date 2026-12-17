@@ -95,18 +95,6 @@ __device__ __forceinline__ float silu_f32(float x) {
   return x / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {
-  return block_reduce_sum<256>(v, sm8);
-}
-
-__device__ __forceinline__ double warp_reduce_sum_f64(double v) {
-  return warp_reduce_sum(v);
-}
-
-__device__ __forceinline__ double block_reduce_sum_256_f64(double v, double* sm8) {
-  return block_reduce_sum<256>(v, sm8);
-}
-
 __device__ __forceinline__ uint32_t float_order_key(float f) {
   const uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);

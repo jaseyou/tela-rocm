@@ -356,19 +356,38 @@ __global__ void frob_diff_eye_sq_f64_kernel(const double* __restrict__ a, int k,
   if (threadIdx.x == 0) atomicAdd(out, block_total);
 }
 
+__global__ void geom_mean_xw_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms, int k,
+                                    double* __restrict__ out_pair) {
+  double acc_x = 0.0;
+  double acc_w = 0.0;
+  for (int col = threadIdx.x; col < k; col += blockDim.x) {
+    acc_x += log(fmax(static_cast<double>(__bfloat162float(x_rms[col])), 1e-5));
+    acc_w += log(fmax(static_cast<double>(w_rms[col]), 1e-5));
+  }
+  const double sum_x = calib::block_sum_256_f64(acc_x);
+  const double sum_w = calib::block_sum_256_f64(acc_w);
+  if (threadIdx.x == 0) {
+    out_pair[0] = exp(sum_x / double(k));
+    out_pair[1] = exp(sum_w / double(k));
+  }
+}
+
 __global__ void build_smooth_alpha_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms,
+                                          const double* __restrict__ geom_pair,
                                           __nv_bfloat16* __restrict__ smooth_bf16, int k, float alpha,
-                                          bool use_smooth) {
+                                          float smooth_min, float smooth_max, bool use_smooth) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= k) return;
   if (!use_smooth) {
     smooth_bf16[col] = __float2bfloat16_rn(1.0f);
     return;
   }
-  const float xr = fmaxf(__bfloat162float(x_rms[col]), 1e-5f);
-  const float wr = fmaxf(w_rms[col], 1e-5f);
+  const float inv_gx = 1.0f / fmaxf(static_cast<float>(geom_pair[0]), 1e-5f);
+  const float inv_gw = 1.0f / fmaxf(static_cast<float>(geom_pair[1]), 1e-5f);
+  const float xr = fmaxf(__bfloat162float(x_rms[col]), 1e-5f) * inv_gx;
+  const float wr = fmaxf(w_rms[col], 1e-5f) * inv_gw;
   const float sm = (fabsf(alpha - 0.5f) < 1e-6f) ? (sqrtf(xr) / sqrtf(wr)) : (powf(xr, alpha) / powf(wr, 1.0f - alpha));
-  smooth_bf16[col] = __float2bfloat16_rn(fminf(fmaxf(sm, 1e-3f), 1e3f));
+  smooth_bf16[col] = __float2bfloat16_rn(fminf(fmaxf(sm, smooth_min), smooth_max));
 }
 
 __global__ void diag_mean_smooth_f64_kernel(const double* __restrict__ h, const __nv_bfloat16* __restrict__ smooth_bf16,
@@ -733,29 +752,15 @@ __global__ void __launch_bounds__(128)
   std::uint8_t best_sf = 0u;
   if (blk_max > 0.0f) {
     const std::uint8_t sf6 = nvfp4::encode_ue4m3(blk_max / (6.0f * s2));
-    const std::uint8_t sf5 = nvfp4::encode_ue4m3(blk_max / (5.0f * s2));
     const std::uint8_t sf4 = nvfp4::encode_ue4m3(blk_max / (4.0f * s2));
-    const int raw_cands[7] = {
-        int(sf6),
-        int(sf5),
-        int(sf4),
-        max(1, int(sf6) - 1),
-        min(0x7E, int(sf6) + 1),
-        max(1, int(sf4) - 1),
-        min(0x7E, int(sf4) + 1),
-    };
+    const int lo = max(1, int(sf6) - 18);
+    const int hi = min(0x7E, int(sf6) + 2);
+    const int n_range = hi - lo + 1;
+    const int n_cands = n_range + (int(sf4) > hi ? 1 : 0);
     float best_err = 3.4e38f;
     best_sf = sf6;
-    for (int ci = 0; ci < 7; ++ci) {
-      const std::uint8_t sf = static_cast<std::uint8_t>(raw_cands[ci]);
-      bool dup = false;
-      for (int prev = 0; prev < ci; ++prev) {
-        if (raw_cands[prev] == raw_cands[ci]) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup) continue;
+    for (int ci = 0; ci < n_cands; ++ci) {
+      const std::uint8_t sf = static_cast<std::uint8_t>(ci < n_range ? (lo + ci) : int(sf4));
       const float eff = nvfp4::decode_ue4m3(sf) * s2;
       const float inv_eff = eff > 0.0f ? (1.0f / eff) : 0.0f;
       for (int j = 0; j < 16; ++j) sh_tmp[tid][j] = sh_w[tid][j];
@@ -1374,16 +1379,19 @@ double Engine::eval_hessian_rel_err_rp(const float* diff_rp, const float* u_r_f3
 }
 
 void Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
-                                   int k, int grp, double damping, float smooth_alpha, bool use_smooth, bool hadamard,
-                                   bool group_actorder, cudaStream_t stream) {
+                                   int k, int grp, double damping, float smooth_alpha, float smooth_min,
+                                   float smooth_max, bool use_smooth, bool hadamard, bool group_actorder,
+                                   cudaStream_t stream) {
   auto* h0_f32 = reinterpret_cast<float*>(d_mat0_f64_);
   auto* h1_f32 = reinterpret_cast<float*>(d_mat1_f64_);
   const int ng = k / grp;
   if (use_smooth) {
     calib::col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
+    geom_mean_xw_kernel<<<1, k_threads, 0, stream>>>(x_rms_dev, d_w_rms_, k, d_scalar_f64_ + 2);
   }
   build_smooth_alpha_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(
-      x_rms_dev ? x_rms_dev : d_smooth_bf16_, d_w_rms_, d_smooth_bf16_, k, smooth_alpha, use_smooth);
+      x_rms_dev ? x_rms_dev : d_smooth_bf16_, d_w_rms_, d_scalar_f64_ + 2, d_smooth_bf16_, k, smooth_alpha, smooth_min,
+      smooth_max, use_smooth);
   diag_mean_smooth_f64_kernel<<<1, k_threads, 0, stream>>>(h_dev, d_smooth_bf16_, k, d_scalar_f64_);
   smooth_damp_hessian_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
       h_dev, d_smooth_bf16_, h0_f32, k, damping, d_scalar_f64_);
@@ -1486,8 +1494,8 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   CUDA_CHECK(cudaMemcpyAsync(d_clip_ratios_, cfg.clip_ratios.data(), cfg.clip_ratios.size() * sizeof(float),
                              cudaMemcpyHostToDevice, stream));
 
-  prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, grp, cfg.damping, cfg.smooth_alpha, true, true,
-                        cfg.group_actorder, stream);
+  prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, grp, cfg.damping, cfg.smooth_alpha, cfg.smooth_min,
+                        cfg.smooth_max, true, true, cfg.group_actorder, stream);
   const double ref_norm = compute_ref_norm_rp(n, k, nullptr, stream);
 
   Int4LayerOut out;
@@ -1588,6 +1596,42 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   return out;
 }
 
+bool Engine::run_nvfp4_gptq_pass(int n, int k, int rank, float s2, cudaStream_t stream) {
+  CUDA_CHECK(cudaMemcpyAsync(d_res_rp_, d_w_rp_, std::size_t(n) * k * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  if (rank > 0) {
+    sgemm_rm(false, false, n, k, rank, -1.0f, d_up_f32_, rank, d_dn_rp_f32_, k, 1.0f, d_res_rp_, k, true, d_blas_ws_,
+             blas_ws_bytes_, stream);
+  }
+  CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(int), stream));
+
+  constexpr int k_mb = 256;
+  for (int mb = 0; mb < k; mb += k_mb) {
+    const int mb_end = std::min(mb + k_mb, k);
+    const int mb_len = mb_end - mb;
+    for (int c0 = mb; c0 < mb_end; c0 += 16) {
+      const int c1 = c0 + 16;
+      gptq_block16_nvfp4_schur_kernel<<<div_up(n, 128), 128, 0, stream>>>(
+          d_res_rp_, d_hinv_f32_, n, k, c0, mb_len, c0 - mb, s2, d_q_rp_, d_sf_rp_, d_dq_rp_, d_err_blk_, d_failed_);
+      CUDA_CHECK(cudaGetLastError());
+      if (c1 < mb_end) {
+        sgemm_rm(false, false, n, mb_end - c1, 16, -1.0f, d_err_blk_ + (c0 - mb), mb_len,
+                 d_hinv_f32_ + std::size_t(c0) * k + c1, k, 1.0f, d_res_rp_ + c1, k, true, d_blas_ws_, blas_ws_bytes_,
+                 stream);
+      }
+    }
+    if (mb_end < k) {
+      sgemm_rm(false, false, n, k - mb_end, mb_len, -1.0f, d_err_blk_, mb_len,
+               d_hinv_f32_ + std::size_t(mb) * k + mb_end, k, 1.0f, d_res_rp_ + mb_end, k, true, d_blas_ws_,
+               blas_ws_bytes_, stream);
+    }
+  }
+
+  int sat = 0;
+  CUDA_CHECK(cudaMemcpyAsync(&sat, d_failed_, sizeof(int), cudaMemcpyDeviceToHost, stream));
+  gpu::sync_download(stream);
+  return sat != 0;
+}
+
 Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev,
                                             int n, int k, const Nvfp4Config& cfg, cudaStream_t stream) {
   TELA_CHECK(w_dev && h_dev && n > 0 && k > 0 && n <= max_n_ && k <= max_k_,
@@ -1596,8 +1640,8 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
   TELA_CHECK(!cfg.use_smooth || x_rms_dev, "hessian_gptq::calibrate_nvfp4_layer: use_smooth requires x_rms_dev");
 
   const int nb = k / 16;
-  prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, 16, cfg.damping, cfg.smooth_alpha, cfg.use_smooth,
-                        cfg.hadamard16, cfg.group_actorder, stream);
+  prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, 16, cfg.damping, cfg.smooth_alpha, cfg.smooth_min,
+                        cfg.smooth_max, cfg.use_smooth, cfg.hadamard16, cfg.group_actorder, stream);
   float w_amax = 0.0f;
   const double ref_norm = compute_ref_norm_rp(n, k, &w_amax, stream);
 
@@ -1620,69 +1664,82 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
                 d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, 0, stream);
   }
 
-  float s2 = nvfp4::global_scale_from_amax(w_amax * cfg.global_scale_headroom);
   double best_err = std::numeric_limits<double>::infinity();
   std::vector<std::uint8_t> best_q(std::size_t(n) * (k / 2));
   std::vector<std::uint8_t> best_sf(std::size_t(n) * nb);
   std::vector<__nv_bfloat16> best_up(std::size_t(n) * cfg.rank);
   std::vector<__nv_bfloat16> best_dn(std::size_t(cfg.rank) * k);
-  float best_s2 = s2;
+  float best_s2 = nvfp4::global_scale_from_amax(w_amax * cfg.global_scale_headroom);
 
+  const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(n) * k, k_threads)));
   const int iters = std::max(cfg.outer_iters, 1);
+  static constexpr std::array<float, 3> k_s2_mults = {0.92f, 1.05f, 1.00f};
+
   for (int it = 0; it < iters; ++it) {
-    for (int retry = 0; retry < 2; ++retry) {
-      CUDA_CHECK(cudaMemcpyAsync(d_res_rp_, d_w_rp_, std::size_t(n) * k * sizeof(float), cudaMemcpyDeviceToDevice,
-                                 stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_res_rp_, d_w_rp_, std::size_t(n) * k * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    if (cfg.rank > 0) {
+      sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_res_rp_, k, true,
+               d_blas_ws_, blas_ws_bytes_, stream);
+    }
+    CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(float), stream));
+    amax_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k,
+                                                          reinterpret_cast<float*>(d_failed_));
+    CUDA_CHECK(cudaGetLastError());
+    float res_amax = 0.0f;
+    CUDA_CHECK(cudaMemcpyAsync(&res_amax, d_failed_, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+
+    const int n_mults = (res_amax > 0.0f) ? static_cast<int>(k_s2_mults.size()) : 1;
+    float s2_best_it = nvfp4::global_scale_from_amax(res_amax);
+    double best_cand_err = std::numeric_limits<double>::infinity();
+    int best_ci = 0;
+    for (int ci = 0; ci < n_mults; ++ci) {
+      const float mult = (res_amax > 0.0f) ? k_s2_mults[std::size_t(ci)] : 1.0f;
+      float s2_cand = nvfp4::global_scale_from_amax(res_amax * mult);
+      const bool sat = run_nvfp4_gptq_pass(n, k, cfg.rank, s2_cand, stream);
+      if (sat && mult >= 1.05f) {
+        s2_cand *= 1.15f;
+        (void)run_nvfp4_gptq_pass(n, k, cfg.rank, s2_cand, stream);
+      }
+      sub_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
+          d_w_rp_, d_dq_rp_, d_dq_rp_, std::size_t(n) * k);
+      CUDA_CHECK(cudaGetLastError());
       if (cfg.rank > 0) {
-        sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_res_rp_, k, true,
+        sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
                  d_blas_ws_, blas_ws_bytes_, stream);
       }
-      CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(int), stream));
-
-      constexpr int k_mb = 256;
-      for (int mb = 0; mb < k; mb += k_mb) {
-        const int mb_end = std::min(mb + k_mb, k);
-        const int mb_len = mb_end - mb;
-        for (int c0 = mb; c0 < mb_end; c0 += 16) {
-          const int c1 = c0 + 16;
-          gptq_block16_nvfp4_schur_kernel<<<div_up(n, 128), 128, 0, stream>>>(
-              d_res_rp_, d_hinv_f32_, n, k, c0, mb_len, c0 - mb, s2, d_q_rp_, d_sf_rp_, d_dq_rp_, d_err_blk_,
-              d_failed_);
-          CUDA_CHECK(cudaGetLastError());
-          if (c1 < mb_end) {
-            sgemm_rm(false, false, n, mb_end - c1, 16, -1.0f, d_err_blk_ + (c0 - mb), mb_len,
-                     d_hinv_f32_ + std::size_t(c0) * k + c1, k, 1.0f, d_res_rp_ + c1, k, true, d_blas_ws_,
-                     blas_ws_bytes_, stream);
-          }
-        }
-        if (mb_end < k) {
-          sgemm_rm(false, false, n, k - mb_end, mb_len, -1.0f, d_err_blk_, mb_len,
-                   d_hinv_f32_ + std::size_t(mb) * k + mb_end, k, 1.0f, d_res_rp_ + mb_end, k, true, d_blas_ws_,
-                   blas_ws_bytes_, stream);
-        }
+      const double cand_err = eval_hessian_rel_err_rp(d_dq_rp_, d_u_f32_, n, k, ref_norm, stream);
+      if (cand_err < best_cand_err) {
+        best_cand_err = cand_err;
+        s2_best_it = s2_cand;
+        best_ci = ci;
       }
-
-      int sat = 0;
-      CUDA_CHECK(cudaMemcpyAsync(&sat, d_failed_, sizeof(int), cudaMemcpyDeviceToHost, stream));
-      gpu::sync_download(stream);
-      if (sat == 0 || retry == 1) break;
-      s2 *= 1.15f;
     }
 
-    sub_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
-        d_w_rp_, d_dq_rp_, d_dq_rp_, std::size_t(n) * k);
-    CUDA_CHECK(cudaGetLastError());
+    if (best_ci != n_mults - 1) {
+      (void)run_nvfp4_gptq_pass(n, k, cfg.rank, s2_best_it, stream);
+      if (cfg.rank > 0) {
+        sub_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
+            d_w_rp_, d_dq_rp_, d_dq_rp_, std::size_t(n) * k);
+        CUDA_CHECK(cudaGetLastError());
+      }
+    } else if (cfg.rank > 0) {
+      sgemm_rm(false, false, n, k, cfg.rank, 1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
+               d_blas_ws_, blas_ws_bytes_, stream);
+    }
+
+    double err = best_cand_err;
     if (cfg.rank > 0) {
       run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16, d_up_bf16_,
                   d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, std::uint64_t(it + 1), stream);
       sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
                d_blas_ws_, blas_ws_bytes_, stream);
+      err = eval_hessian_rel_err_rp(d_dq_rp_, d_u_f32_, n, k, ref_norm, stream);
     }
 
-    const double err = eval_hessian_rel_err_rp(d_dq_rp_, d_u_f32_, n, k, ref_norm, stream);
     if (err < best_err) {
       best_err = err;
-      best_s2 = s2;
+      best_s2 = s2_best_it;
       if (cfg.group_actorder) {
         permute_col_groups_kernel<std::uint8_t><<<blocks_for(std::size_t(n) * (k / 2), k_threads), k_threads, 0, stream>>>(
             d_q_rp_, d_q_out_, d_inv_perm_, n, k / 2, 8);
@@ -1716,13 +1773,17 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
 }
 
 AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfloat16* x_rms_dev,
-                                              const __nv_bfloat16* x_cal_dev, int m_cal, int n, int k,
-                                              ActQuant act_quant, std::span<const float> alphas, cudaStream_t stream) {
-  TELA_CHECK(w_dev && x_rms_dev && x_cal_dev && m_cal > 0 && n > 0 && k > 0 && !alphas.empty(),
-           "hessian_gptq::search_smooth_alpha: invalid args");
+                                              const __nv_bfloat16* x_cal_dev, int m_vid, int m_aud, float av_lambda,
+                                              int n, int k, ActQuant act_quant, std::span<const float> alphas,
+                                              float smooth_min, float smooth_max, cudaStream_t stream,
+                                              bool hadamard16) {
+  const int m_cal = m_vid + m_aud;
+  TELA_CHECK(w_dev && x_rms_dev && x_cal_dev && m_vid > 0 && m_aud >= 0 && av_lambda >= 0.0f && n > 0 && k > 0 &&
+                 !alphas.empty() && smooth_min > 0.0f && smooth_min <= smooth_max,
+             "hessian_gptq::search_smooth_alpha: invalid args");
   TELA_CHECK(std::size_t(m_cal) * n <= std::size_t(max_n_) * max_k_ &&
-               std::size_t(m_cal) * k <= std::size_t(max_k_) * max_k_,
-           "hessian_gptq::search_smooth_alpha: m_cal exceeds engine scratch");
+                 std::size_t(m_cal) * k <= std::size_t(max_k_) * max_k_,
+             "hessian_gptq::search_smooth_alpha: m_cal exceeds engine scratch");
 
   float* x_buf = d_u_f32_;
   float* y_ref = d_w_rp_;
@@ -1734,15 +1795,23 @@ AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfl
   sgemm_rm(false, true, m_cal, n, k, 1.0f, x_buf, k, w_dev, k, 0.0f, y_ref, n, false, d_blas_ws_, blas_ws_bytes_,
            stream);
 
-  const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(m_cal) * n, k_threads)));
-  CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(y_ref, std::size_t(m_cal) * n, d_scalar_f64_);
+  const std::size_t vid_elems = std::size_t(m_vid) * n;
+  const std::size_t aud_elems = std::size_t(m_aud) * n;
+  const int red_vid = std::min(1024, static_cast<int>(blocks_for(vid_elems, k_threads)));
+  const int red_aud = aud_elems > 0 ? std::min(1024, static_cast<int>(blocks_for(aud_elems, k_threads))) : 0;
+
+  CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, 2 * sizeof(double), stream));
+  frob_norm_sq_kernel<float><<<red_vid, k_threads, 0, stream>>>(y_ref, vid_elems, d_scalar_f64_);
+  if (aud_elems > 0)
+    frob_norm_sq_kernel<float><<<red_aud, k_threads, 0, stream>>>(y_ref + vid_elems, aud_elems, d_scalar_f64_ + 1);
   calib::col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
+  geom_mean_xw_kernel<<<1, k_threads, 0, stream>>>(x_rms_dev, d_w_rms_, k, d_scalar_f64_ + 2);
   CUDA_CHECK(cudaGetLastError());
-  double ref_sq = 0.0;
-  CUDA_CHECK(cudaMemcpyAsync(&ref_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
+
+  double ref_sq[2] = {0.0, 0.0};
+  CUDA_CHECK(cudaMemcpyAsync(ref_sq, d_scalar_f64_, sizeof(ref_sq), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-  ref_sq = std::max(ref_sq, 1e-12);
+  ref_sq[0] = std::max(ref_sq[0], 1e-12);
 
   AlphaSearchResult res;
   res.best_rel_mse = std::numeric_limits<double>::infinity();
@@ -1753,7 +1822,7 @@ AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfl
 
   for (float alpha : alphas) {
     build_smooth_alpha_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(
-        x_rms_dev, d_w_rms_, d_smooth_bf16_, k, alpha, true);
+        x_rms_dev, d_w_rms_, d_scalar_f64_ + 2, d_smooth_bf16_, k, alpha, smooth_min, smooth_max, true);
     bf16_to_f32_div_smooth_kernel<<<blocks_for(std::size_t(m_cal) * k, k_threads), k_threads, 0, stream>>>(
         x_cal_dev, d_smooth_bf16_, x_buf, m_cal, k);
     smooth_copy_w_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
@@ -1767,6 +1836,10 @@ AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfl
       launch_hadamard_rows<float>(w_q, n, k, 256, stream);
       rtn_int4_baseline_kernel<<<n, std::min(ng, k_threads), 0, stream>>>(w_q, w_q, n, k, 256, 0.90f);
     } else {
+      if (hadamard16) {
+        launch_hadamard_rows<float>(x_buf, m_cal, k, 16, stream);
+        launch_hadamard_rows<float>(w_q, n, k, 16, stream);
+      }
       if (act_quant == ActQuant::nvfp4)
         quant_dequant_act_nvfp4_kernel<<<m_cal, k_threads, 0, stream>>>(x_buf, m_cal, k);
       else
@@ -1784,15 +1857,21 @@ AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfl
 
     sgemm_rm(false, true, m_cal, n, k, 1.0f, x_buf, k, w_q, k, 0.0f, y_cur, n, false, d_blas_ws_, blas_ws_bytes_,
              stream);
-    CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-    frob_diff_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(y_ref, y_cur, std::size_t(m_cal) * n,
-                                                                     d_scalar_f64_);
+    CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, 2 * sizeof(double), stream));
+    frob_diff_sq_kernel<float><<<red_vid, k_threads, 0, stream>>>(y_ref, y_cur, vid_elems, d_scalar_f64_);
+    if (aud_elems > 0) {
+      frob_diff_sq_kernel<float><<<red_aud, k_threads, 0, stream>>>(y_ref + vid_elems, y_cur + vid_elems, aud_elems,
+                                                                    d_scalar_f64_ + 1);
+    }
     CUDA_CHECK(cudaGetLastError());
-    double diff_sq = 0.0;
-    CUDA_CHECK(cudaMemcpyAsync(&diff_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
+    double diff_sq[2] = {0.0, 0.0};
+    CUDA_CHECK(cudaMemcpyAsync(diff_sq, d_scalar_f64_, sizeof(diff_sq), cudaMemcpyDeviceToHost, stream));
     gpu::sync_download(stream);
 
-    const double rel_mse = diff_sq / ref_sq;
+    const double mse_v = diff_sq[0] / ref_sq[0];
+    const double rel_mse =
+        (aud_elems > 0 && ref_sq[1] > 1e-12) ? (mse_v + static_cast<double>(av_lambda) * (diff_sq[1] / ref_sq[1]))
+                                             : mse_v;
     res.alphas.push_back(alpha);
     res.rel_mses.push_back(rel_mse);
     if (rel_mse < res.best_rel_mse) {

@@ -1,14 +1,19 @@
 #include "check.h"
 #include "core/check.h"
+#include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
+#include "models/qwen3vl/tokens.h"
 #include "test_gpu_utils.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -213,6 +218,81 @@ void check_nvfp4_dequant_and_swiglu(Rng& rng) {
   }
 }
 
+void check_multiclip_cached_prefix_kv_no_overflow(Rng& rng) {
+  namespace te = tela::text_encoder;
+  check::ScratchDir dir("qwen3vl_prefix_kv_overflow");
+  const auto ckpt = dir.dir / "tiny_qwen3vl.safetensors";
+
+  constexpr int k_vocab = 64, k_hidden = 256, k_layers = 8, k_q_dim = 512, k_kv_dim = 256, k_ffn = 512;
+  std::deque<std::vector<std::byte>> bufs;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto push = [&](std::string name, std::vector<std::int64_t> sh, const std::vector<__nv_bfloat16>& src) {
+    const std::size_t nbytes = src.size() * sizeof(__nv_bfloat16);
+    auto& b = bufs.emplace_back(nbytes);
+    std::memcpy(b.data(), src.data(), nbytes);
+    tensors.push_back({std::move(name), TensorView{Dtype::bf16, std::move(sh), b.data(), nbytes}});
+  };
+
+  push("model.embed_tokens.weight", {k_vocab, k_hidden}, test_gpu::rand_bf16(rng, sz(k_vocab, k_hidden), 0.25));
+  const std::vector<__nv_bfloat16> ones_h(k_hidden, __float2bfloat16_rn(1.f));
+  const std::vector<__nv_bfloat16> ones_d(128, __float2bfloat16_rn(1.f));
+  for (int l = 0; l < k_layers; ++l) {
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    push(p + "input_layernorm.weight", {k_hidden}, ones_h);
+    push(p + "post_attention_layernorm.weight", {k_hidden}, ones_h);
+    push(p + "self_attn.q_norm.weight", {128}, ones_d);
+    push(p + "self_attn.k_norm.weight", {128}, ones_d);
+    push(p + "self_attn.q_proj.weight", {k_q_dim, k_hidden}, test_gpu::rand_bf16(rng, sz(k_q_dim, k_hidden), 0.15));
+    push(p + "self_attn.k_proj.weight", {k_kv_dim, k_hidden}, test_gpu::rand_bf16(rng, sz(k_kv_dim, k_hidden), 0.15));
+    push(p + "self_attn.v_proj.weight", {k_kv_dim, k_hidden}, test_gpu::rand_bf16(rng, sz(k_kv_dim, k_hidden), 0.15));
+    push(p + "self_attn.o_proj.weight", {k_hidden, k_q_dim}, test_gpu::rand_bf16(rng, sz(k_hidden, k_q_dim), 0.15));
+    push(p + "mlp.gate_proj.weight", {k_ffn, k_hidden}, test_gpu::rand_bf16(rng, sz(k_ffn, k_hidden), 0.15));
+    push(p + "mlp.up_proj.weight", {k_ffn, k_hidden}, test_gpu::rand_bf16(rng, sz(k_ffn, k_hidden), 0.15));
+    push(p + "mlp.down_proj.weight", {k_hidden, k_ffn}, test_gpu::rand_bf16(rng, sz(k_hidden, k_ffn), 0.15));
+  }
+  write_safetensors(ckpt, tensors);
+
+  auto enc = te::open(ckpt, check::repo("native/assets/qwen2-tokenizer"),
+                      {.precision = te::WeightPrecision::bf16, .allow_pin = false, .load_vision = false});
+
+  auto make_tokens = [](std::initializer_list<std::int32_t> ids, float pos0) {
+    te::Tokens t;
+    t.ids.assign(ids);
+    t.tags.assign(t.ids.size(), 1);
+    t.positions.resize(t.ids.size() * 3);
+    for (std::size_t i = 0; i < t.ids.size(); ++i) {
+      const float p = pos0 + float(i);
+      t.positions[3 * i + 0] = p;
+      t.positions[3 * i + 1] = p;
+      t.positions[3 * i + 2] = p;
+    }
+    t.next = pos0 + float(t.ids.size());
+    return t;
+  };
+
+  const te::Tokens head = make_tokens({1, 2, 3, 4, 5, 6, 7, 8}, 0.f);
+  const std::vector<std::uint8_t> rgb(32 * 32 * 3, 128);
+  const te::Picture sheets[1] = {{rgb.data(), 32, 32, {}, 0}};
+  const te::Tokens ctoks[2] = {make_tokens({9, 10, 11, 12}, head.next), make_tokens({13, 14, 15, 16}, head.next)};
+  const te::Clip clips[2] = {{.prompt = "clip0"}, {.prompt = "clip1"}};
+
+  const te::Batch fresh = te::encode(*enc, head, sheets, ctoks, clips, std::nullopt, 0, true);
+  require(!fresh.prefix.kv.empty() && fresh.prompts.size() == 2, "fresh multi-clip encode must populate prefix.kv");
+
+  const te::Batch reused = te::encode(*enc, head, sheets, ctoks, clips, fresh.prefix, 0, false);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  require(reused.prompts.size() == 2 && reused.prefix.kv.empty(),
+          "cached multi-clip encode with save_prefix=false must return 2 prompts and clear prefix.kv");
+  for (std::size_t i = 0; i < 2; ++i) {
+    const auto st = test_gpu::compare_parity(reused.prompts[i].states.data(), fresh.prompts[i].states.data(),
+                                             fresh.prompts[i].states.size(), true);
+    std::printf("  [PASS] multiclip cached prefix_kv save_prefix=false clip=%zu rel_l2=%.3e max_abs=%.3e\n",
+                i, st.rel_l2, st.max_abs);
+    require(st.rel_l2 < 1e-2 && st.max_abs < 5e-2,
+            "multiclip cached prefix_kv diverged vs fresh encode (possible arena overflow)");
+  }
+}
+
 }
 
 int main() {
@@ -230,5 +310,6 @@ int main() {
     check_accumulate_col_sq_bf16(rng, 37, cfg.hidden);
     check_accumulate_col_sq_bf16(rng, 19, cfg.ffn);
     check_nvfp4_dequant_and_swiglu(rng);
+    check_multiclip_cached_prefix_kv_no_overflow(rng);
   });
 }

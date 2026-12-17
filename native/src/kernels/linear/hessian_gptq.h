@@ -30,6 +30,8 @@ struct Int4Config {
   int outer_iters = k_default_outer_iters;
   double damping = 0.01;
   float smooth_alpha = 0.5f;
+  float smooth_min = 0.125f;
+  float smooth_max = 16.0f;
   bool group_actorder = true;
   bool compute_baseline = true;
   std::vector<float> clip_ratios = {0.76f, 0.80f, 0.84f, 0.87f, 0.90f, 0.92f, 0.94f, 0.96f, 0.98f, 1.00f};
@@ -51,6 +53,8 @@ struct Nvfp4Config {
   int outer_iters = 1;
   double damping = 0.01;
   float smooth_alpha = 0.0f;
+  float smooth_min = 0.25f;
+  float smooth_max = 4.0f;
   bool use_smooth = false;
   bool hadamard16 = false;
   bool group_actorder = true;
@@ -105,8 +109,9 @@ class Engine {
                                       int k, const Nvfp4Config& cfg, cudaStream_t stream);
 
   AlphaSearchResult search_smooth_alpha(const float* w_dev, const __nv_bfloat16* x_rms_dev,
-                                        const __nv_bfloat16* x_cal_dev, int m_cal, int n, int k, ActQuant act_quant,
-                                        std::span<const float> alphas, cudaStream_t stream);
+                                        const __nv_bfloat16* x_cal_dev, int m_vid, int m_aud, float av_lambda, int n,
+                                        int k, ActQuant act_quant, std::span<const float> alphas, float smooth_min,
+                                        float smooth_max, cudaStream_t stream, bool hadamard16 = false);
 
  private:
   void ozaki_syrk_sub_lower_f64(int m, int bs, double* a22_base, int ld_a, cudaStream_t stream);
@@ -114,8 +119,9 @@ class Engine {
                       double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
   bool factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, float* uinv_out_f32, int k, cudaStream_t stream);
   void prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n, int k,
-                             int grp, double damping, float smooth_alpha, bool use_smooth, bool hadamard,
-                             bool group_actorder, cudaStream_t stream);
+                             int grp, double damping, float smooth_alpha, float smooth_min, float smooth_max,
+                             bool use_smooth, bool hadamard, bool group_actorder, cudaStream_t stream);
+  bool run_nvfp4_gptq_pass(int n, int k, int rank, float s2, cudaStream_t stream);
   double compute_ref_norm_rp(int n, int k, float* w_amax_out, cudaStream_t stream);
   std::vector<__nv_bfloat16> download_smooth_scale(int k, cudaStream_t stream);
   void run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,

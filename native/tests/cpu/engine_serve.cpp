@@ -1168,6 +1168,66 @@ void test_controlnet_http_preflight() {
 
   const std::vector<std::string> valid = {"controlnet=union.safetensors:1.0:0.0:1.0", "control=depth.mp4"};
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
+
+  const engine::Family* other_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) != "h3" && f.validate) { other_fam = &f; break; }
+  require(other_fam != nullptr, "a non-h3 family is registered");
+  const engine::ModelSpec no_spectral{.family = other_fam->name, .supports_spectral_trace = false};
+  const std::vector<std::string> toggled = {"spectral=on", "spectral=off"};
+  cli::preflight_validate_options(toggled, other_fam, &no_spectral);
+  const std::vector<std::string> enabled = {"spectral=on:0.005"};
+  bool threw = false;
+  try {
+    cli::preflight_validate_options(enabled, other_fam, &no_spectral);
+  } catch (const cli::BadRequest& e) {
+    threw = true;
+    require(e.status == 400 && std::string_view(e.what()).find("does not support") != std::string_view::npos,
+            std::string("expected 400 'does not support', got: ") + e.what());
+  }
+  require(threw, "spectral=on on a model without support is rejected upfront");
+}
+
+void test_spectral_http_policy() {
+  const engine::Family* h3_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) == "h3") { h3_fam = &f; break; }
+  require(h3_fam != nullptr, "h3 family registered");
+
+  const auto in_family = [&](std::string_view key) {
+    for (const engine::OptionDef& def : h3_fam->options())
+      if (def.key == key) return true;
+    return false;
+  };
+  const engine::OptionDef* def = engine::find_option("spectral", nullptr);
+  require(def != nullptr && def->kind == engine::OptionKind::flag && def->http == engine::HttpPolicy::allow,
+          "spectral is a flag option allowed over HTTP");
+  require(!in_family("spectral"), "spectral lives in the engine table, not the h3 family table");
+  for (const std::string_view key : {"spectral-trace", "spectral-delta", "spectral-min-scale", "spectral-schedule", "spectral-calib"})
+    require(engine::find_option(key, nullptr) == nullptr, "the retired option is gone: " + std::string(key));
+
+  const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true,
+                                      .supports_spectral_trace = true};
+  for (const nlohmann::json& body : {nlohmann::json{{"prompt", "p"}, {"spectral", true}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", false}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "fixed:0.65@0,1.0@2"}}}) {
+    cli::RenderSpec sp;
+    cli::parse_spec_json(body, sp, cli::SpecPolicy::http_upload, h3_fam);
+    cli::preflight_validate_options(sp.options, h3_fam, &tela_video);
+  }
+  const std::vector<std::string> valid = {"spectral=fixed:30x54@0,38x68@1"};
+  cli::preflight_validate_options(valid, h3_fam, &tela_video);
+  for (const char* bad : {"spectral=fixed:garbage", "spectral=fixed:0.65@0,"}) {
+    bool threw = false;
+    try {
+      cli::preflight_validate_options(std::vector<std::string>{bad}, h3_fam, &tela_video);
+    } catch (const cli::BadRequest& e) {
+      threw = true;
+      require(e.status == 400 && std::string_view(e.what()).find("spectral") != std::string_view::npos,
+              std::string("expected 400 naming spectral for ") + bad + ", got: " + e.what());
+    }
+    require(threw, std::string(bad) + " is rejected upfront with HTTP 400");
+  }
 }
 
 void test_extend_media_modifiers() {
@@ -1228,6 +1288,45 @@ void test_extend_media_modifiers() {
   const std::size_t cut = value.find(":39:at=-39:no-audio:soft");
   require(cut != std::string::npos && fs::path(value.substr(0, cut)).extension() == ".mp4",
           "HTTP resolve_media materializes the video upload and reattaches --extend modifiers");
+}
+
+void test_lora_http_option_policy() {
+  const engine::OptionDef* def = engine::find_option("lora", nullptr);
+  require(def != nullptr && def->http == engine::HttpPolicy::bare_model_id && def->repeatable,
+          "lora is registered over HTTP as a repeatable bare model id, matching serve.md");
+
+  const TempDir tmp("tela_lora_http");
+  cli::ScopedTempFiles temps;
+  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+
+  for (const char* cleared : {"none", "off"}) {
+    cli::RenderSpec spec;
+    cli::apply_spec_field(spec, "lora", cleared, cli::SpecPolicy::http_upload, nullptr, &resolver);
+    require(spec.options.size() == 1 && spec.options[0] == std::string("lora=") + cleared,
+            std::string("HTTP lora=") + cleared + " clears the startup LoRA stack");
+  }
+
+  cli::RenderSpec spec;
+  cli::apply_spec_field(spec, "lora", "style_boost.safetensors:0.8:branch", cli::SpecPolicy::http_upload, nullptr,
+                        &resolver);
+  require(spec.options.size() == 1 && spec.options[0] == "lora=style_boost.safetensors:0.8:branch",
+          "HTTP lora keeps a bare file name plus strength/branch suffixes");
+  cli::apply_spec_field(spec, "lora", "detail_pass.safetensors:0.5:fold", cli::SpecPolicy::http_upload, nullptr,
+                        &resolver);
+  require(spec.options.size() == 2, "HTTP lora is repeatable, so a second entry appends instead of replacing");
+
+  for (const char* bad : {"../evil.safetensors", "/etc/evil.safetensors", "C:\\evil.safetensors",
+                          "sub/dir/lora.safetensors"}) {
+    bool threw = false;
+    try {
+      cli::RenderSpec bad_spec;
+      cli::apply_spec_field(bad_spec, "lora", bad, cli::SpecPolicy::http_upload, nullptr, &resolver);
+    } catch (const cli::BadRequest& e) {
+      threw = e.status == 400 &&
+              std::string_view(e.what()).find("bare model identifier") != std::string_view::npos;
+    }
+    require(threw, std::string("HTTP lora=") + bad + " is rejected as a non-bare model id");
+  }
 }
 
 void test_structured_refs_inpaint_and_refmods() {
@@ -1360,12 +1459,922 @@ void test_structured_refs_inpaint_and_refmods() {
   server.stop();
 }
 
+socket_t open_sse_and_read_header(int port, const std::string& path) {
+  httplib::Error conn_err = httplib::Error::Success;
+  const auto fd = httplib::detail::create_client_socket(
+      "127.0.0.1", "", port, AF_INET, false, false, nullptr, 5, 0, 5, 0, 5, 0, "", conn_err);
+  require(fd != INVALID_SOCKET, "raw SSE TCP connect failed");
+  const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  std::size_t off = 0;
+  while (off < req.size()) {
+    const auto n = ::send(fd, req.data() + off, static_cast<int>(req.size() - off), 0);
+    require(n > 0, "raw SSE TCP send failed");
+    off += static_cast<std::size_t>(n);
+  }
+  std::string buf;
+  char tmp[1024];
+  while (buf.find("event:") == std::string::npos) {
+    const auto n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
+    require(n > 0, "raw SSE closed before initial event arrived: " + buf);
+    buf.append(tmp, static_cast<std::size_t>(n));
+  }
+  return fd;
+}
+
+void test_torture_abrupt_sse_disconnects() {
+  TempDir tmp("serve_torture_sse_40");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool entered = false;
+  bool release = false;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    if (on_progress) on_progress(25);
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return release; });
+    }
+    write_bytes(spec.out, "MP4");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 32);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto post = c.Post("/v1/videos", R"({"prompt":"hold-for-sse","frames":4})", "application/json");
+  require(post && post->status == 202, "enqueue video for 40 SSE disconnects");
+  const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return entered; });
+  }
+
+  // 40 abrupt raw-socket SSE disconnects in 2 waves of 20 against a 32-thread pool (zero sleep).
+  for (int wave = 0; wave < 2; ++wave) {
+    constexpr int k_wave = 20;
+    std::barrier wave_gate(k_wave);
+    std::vector<std::thread> clients;
+    std::atomic<bool> wave_ok{true};
+    clients.reserve(k_wave);
+    for (int i = 0; i < k_wave; ++i) {
+      clients.emplace_back([&] {
+        try {
+          const socket_t fd = open_sse_and_read_header(server.port(), "/v1/videos/" + vid + "/events");
+          wave_gate.arrive_and_wait();
+          httplib::detail::close_socket(fd);
+        } catch (...) {
+          wave_ok.store(false, std::memory_order_relaxed);
+          wave_gate.arrive_and_wait();
+        }
+      });
+    }
+    for (auto& th : clients) th.join();
+    require(wave_ok.load(), "SSE disconnect wave failed");
+  }
+
+  // While the video job is STILL blocked, /health must respond promptly (pool not starved!).
+  httplib::Client probe("127.0.0.1", server.port());
+  probe.set_read_timeout(5, 0);
+  const auto health = probe.Get("/health");
+  require(health && health->status == 200, "/health hung after 40 abrupt SSE disconnects (thread pool starved)");
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    release = true;
+  }
+  cv.notify_all();
+  server.stop();
+}
+
+void test_torture_stop_with_active_sse_and_queued_jobs() {
+  TempDir tmp("serve_torture_stop");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool entered = false;
+  bool cancelled = false;
+  std::vector<std::string> started_prompts;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] {
+    std::lock_guard<std::mutex> lk(mu);
+    cancelled = true;
+    cv.notify_all();
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      started_prompts.push_back(spec.prompt);
+    }
+    if (on_progress) on_progress(10);
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return cancelled; });
+    }
+    throw std::runtime_error("cancelled");
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto r0 = c.Post("/v1/videos", R"({"prompt":"active-job","frames":4})", "application/json");
+  require(r0 && r0->status == 202, "enqueue active job");
+  const std::string active_id = nlohmann::json::parse(r0->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return entered; });
+  }
+  for (const char* p : {"queued-1", "queued-2", "queued-3"}) {
+    const auto rq = c.Post("/v1/videos", nlohmann::json{{"prompt", p}, {"frames", 4}}.dump(), "application/json");
+    require(rq && rq->status == 202, "enqueue queued job");
+  }
+
+  // Keep an active SSE connection open while calling server.stop().
+  const socket_t sse_fd = open_sse_and_read_header(server.port(), "/v1/videos/" + active_id + "/events");
+  std::promise<bool> sse_eof;
+  auto sse_fut = sse_eof.get_future();
+  std::thread sse_reader([&] {
+    char buf[512];
+    for (;;) {
+      const auto n = ::recv(sse_fd, buf, static_cast<int>(sizeof(buf)), 0);
+      if (n <= 0) break;
+    }
+    httplib::detail::close_socket(sse_fd);
+    sse_eof.set_value(true);
+  });
+
+  const auto t0 = std::chrono::steady_clock::now();
+  server.stop();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  require(stop_ms < 5000, "server.stop() took too long with active SSE: " + std::to_string(stop_ms) + "ms");
+  require(sse_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "active SSE did not close on stop()");
+  sse_reader.join();
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    require(cancelled, "server.stop() must invoke backend.cancel()");
+    require(started_prompts.size() == 1 && started_prompts[0] == "active-job",
+            "queued jobs must never start after server.stop()");
+  }
+}
+
+void test_torture_concurrent_images_and_delete_videos() {
+  TempDir tmp("serve_torture_img_del");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool vid_entered = false;
+  bool vid_release = false;
+  bool img_entered = false;
+  bool img_release = false;
+  std::atomic<int> cancel_calls{0};
+  fs::path cancelled_vid_path;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] { cancel_calls.fetch_add(1, std::memory_order_acq_rel); };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    if (spec.frames == 1) {
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        img_entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return img_release; });
+      }
+      write_bytes(spec.out, "PNG");
+      return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 64, 64, 0, 0};
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cancelled_vid_path = spec.out;
+      vid_entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return vid_release; });
+    }
+    // Even if backend finishes writing output after DELETE cancelled it, ServerCore must remove the leaked artifact!
+    write_bytes(spec.out, "MP4_LEAK_GUARD");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  const auto rv = c.Post("/v1/videos", R"({"prompt":"vid-to-delete","frames":4})", "application/json");
+  require(rv && rv->status == 202, "enqueue video for concurrent image + delete");
+  const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return vid_entered; });
+  }
+
+  std::promise<int> img_status;
+  auto img_fut = img_status.get_future();
+  std::thread img_thr([&] {
+    httplib::Client ci("127.0.0.1", server.port());
+    const auto ri = ci.Post("/v1/images/generations", R"({"prompt":"concurrent-img","size":"64x64"})", "application/json");
+    img_status.set_value(ri ? ri->status : 0);
+  });
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return img_entered; });
+  }
+
+  // DELETE /v1/videos/{id} while /v1/images is actively rendering must NOT trigger spurious backend.cancel().
+  const auto del = c.Delete("/v1/videos/" + vid);
+  require(del && del->status == 200, "DELETE /v1/videos/{id} returns 200");
+  require(cancel_calls.load(std::memory_order_acquire) == 0,
+          "DELETE /v1/videos/{id} must not cancel an in-flight /v1/images render");
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    img_release = true;
+    vid_release = true;
+  }
+  cv.notify_all();
+  require(img_fut.get() == 200, "concurrent /v1/images/generations must succeed with 200");
+  img_thr.join();
+
+  // Wait for worker to finish the cancelled job by submitting a fence video job and stopping cleanly.
+  server.stop();
+  require(!cancelled_vid_path.empty() && !fs::exists(cancelled_vid_path),
+          "cancelled video job must delete its output file even if render returned normally");
+}
+
+void test_torture_cancel_during_set_and_needs_reconfigure() {
+  TempDir tmp("serve_torture_reconfig_cancel");
+  std::mutex mu;
+  std::condition_variable cv;
+  std::atomic<bool> cancel_flag{false};
+  bool in_set = false;
+  std::vector<std::string> last_opts;
+  int completed = 0;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] {
+    cancel_flag.store(true, std::memory_order_release);
+    cv.notify_all();
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    // Mirrors execute_render + CancelScope: reset stale cancel flag at start, run set/reconfigure, fail cleanly if cancelled.
+    struct Guard {
+      std::atomic<bool>& flag;
+      ~Guard() noexcept { flag.store(false, std::memory_order_release); }
+    } g{cancel_flag};
+    cancel_flag.store(false, std::memory_order_release);
+    if (spec.prompt == "cancel-in-set") {
+      std::unique_lock<std::mutex> lk(mu);
+      in_set = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return cancel_flag.load(std::memory_order_acquire); });
+      last_opts.clear();
+      throw std::runtime_error("tela_set cancelled");
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      require(!cancel_flag.load(std::memory_order_acquire), "stale cancel flag leaked into next reconfigure/render");
+      last_opts = spec.options;
+      ++completed;
+    }
+    write_bytes(spec.out, "MP4_OK");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  const auto r1 = c.Post("/v1/videos", R"({"prompt":"cancel-in-set","frames":4})", "application/json");
+  require(r1 && r1->status == 202, "enqueue job that will cancel during set");
+  const std::string id1 = nlohmann::json::parse(r1->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return in_set; });
+  }
+  const auto del = c.Delete("/v1/videos/" + id1);
+  require(del && del->status == 200, "DELETE cancels job during set/reconfigure");
+
+  const auto r2 = c.Post("/v1/videos", R"({"prompt":"after-cancel","frames":4,"steps":4})", "application/json");
+  require(r2 && r2->status == 202, "enqueue recovery job after cancel");
+  const std::string id2 = nlohmann::json::parse(r2->body).at("id").get<std::string>();
+  const auto sse2 = c.Get("/v1/videos/" + id2 + "/events");
+  require(sse2 && sse2->status == 200 && sse2->body.find("event: completed") != std::string::npos,
+          "recovery job after cancel-in-set must complete cleanly");
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    require(completed == 1, "expected exactly 1 completed recovery render");
+  }
+  server.stop();
+}
+
+void test_torture_unlocked_mp4_mux_barrier() {
+  TempDir tmp("serve_torture_mux_barrier");
+
+  // 1. Verify cli::copy_output creates an independent OwnedOutput snapshot safe after source mutation.
+  std::vector<std::uint8_t> src_rgb(4u * 4u * 3u * 2u, 0xABu);
+  std::vector<float> src_pcm(64u * 2u, 0.25f);
+  tela_outputs raw{};
+  raw.frames = src_rgb.data();
+  raw.frame_count = 2;
+  raw.width = 4;
+  raw.height = 4;
+  raw.audio = src_pcm.data();
+  raw.audio_samples = 64;
+  raw.audio_rate = 32000;
+  const cli::OwnedOutput owned = cli::copy_output(raw);
+  std::fill(src_rgb.begin(), src_rgb.end(), 0u);
+  std::fill(src_pcm.begin(), src_pcm.end(), -1.0f);
+  const tela_outputs view = owned.view();
+  require(view.frames != nullptr && view.frames[0] == 0xABu && view.frames[src_rgb.size() - 1] == 0xABu,
+          "OwnedOutput frames must survive source mutation");
+  require(view.audio != nullptr && view.audio_samples == 64 && view.audio[0] == 0.25f,
+          "OwnedOutput audio must survive source mutation");
+
+  // 2. Deterministic std::barrier(2) proving POST /free acquires render_mu while MP4 mux is unlocked in progress.
+  std::mutex render_mu;
+  std::barrier mux_gate(2);
+  std::atomic<bool> free_ran_during_mux{false};
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.free_vram = [&]() -> std::pair<std::uint64_t, std::uint64_t> {
+    std::lock_guard<std::mutex> lk(render_mu);
+    free_ran_during_mux.store(true, std::memory_order_release);
+    mux_gate.arrive_and_wait();
+    return {20000, 24000};
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(render_mu);
+      // Engine GPU render + copy_output completes here; render_mu is released before mux!
+    }
+    mux_gate.arrive_and_wait();
+    write_bytes(spec.out, "MP4_UNLOCKED");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 2, 4, 4, 64, 32000};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto rv = c.Post("/v1/videos", R"({"prompt":"unlocked-mux","frames":2})", "application/json");
+  require(rv && rv->status == 202, "enqueue unlocked-mux video");
+  const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
+
+  const auto rf = c.Post("/free", "", "application/json");
+  require(rf && rf->status == 200 && free_ran_during_mux.load(std::memory_order_acquire),
+          "POST /free must acquire render_mu concurrently with unlocked MP4 mux");
+  const auto sse = c.Get("/v1/videos/" + vid + "/events");
+  require(sse && sse->status == 200 && sse->body.find("event: completed") != std::string::npos,
+          "unlocked-mux video completes after barrier");
+  server.stop();
+}
+
+void test_openai_100_parity_images_and_cors() {
+  TempDir tmp("tela_openai_img_parity");
+  const fs::path diff_dir = tmp.dir / "models" / "diffusion_models";
+  fs::create_directories(diff_dir);
+  write_stub_safetensors(diff_dir / "minimax-h3-img.safetensors", {"blocks.0.attn.qkv_proj.weight"});
+
+  const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
+  std::mutex cap_mu;
+  std::vector<cli::RenderSpec> seen_specs;
+  int fail_on_call = 0;
+  int call_idx = 0;
+
+  std::vector<std::uint8_t> noisy_rgb(64u * 64u * 3u);
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::size_t idx = (std::size_t(y) * 64u + std::size_t(x)) * 3u;
+      const std::uint32_t h = static_cast<std::uint32_t>(x * 2654435761u ^ y * 2246822519u);
+      noisy_rgb[idx + 0] = static_cast<std::uint8_t>((h >> 16) & 0xFFu);
+      noisy_rgb[idx + 1] = static_cast<std::uint8_t>((h >> 8) & 0xFFu);
+      noisy_rgb[idx + 2] = static_cast<std::uint8_t>(h & 0xFFu);
+    }
+  }
+  tela_outputs noisy_out{};
+  noisy_out.frames = noisy_rgb.data();
+  noisy_out.frame_count = 1;
+  noisy_out.width = 64;
+  noisy_out.height = 64;
+
+  require(has_ffmpeg(), "ffmpeg required on PATH for output_compression test");
+  {
+    const fs::path jpg_lo = tmp.dir / "q10.jpg";
+    const fs::path jpg_hi = tmp.dir / "q95.jpg";
+    const fs::path webp_lo = tmp.dir / "q10.webp";
+    const fs::path webp_hi = tmp.dir / "q95.webp";
+    engine::write_image(noisy_out, jpg_lo, {}, 10);
+    engine::write_image(noisy_out, jpg_hi, {}, 95);
+    engine::write_image(noisy_out, webp_lo, {}, 10);
+    engine::write_image(noisy_out, webp_hi, {}, 95);
+    require(fs::file_size(jpg_lo) < fs::file_size(jpg_hi),
+            "write_image JPEG compression=10 must be strictly smaller than compression=95");
+    require(fs::file_size(webp_lo) < fs::file_size(webp_hi),
+            "write_image WebP compression=10 must be strictly smaller than compression=95");
+    const engine::Picture back_j = engine::read_picture(jpg_lo);
+    const engine::Picture back_w = engine::read_picture(webp_lo);
+    require(back_j.width == 64 && back_j.height == 64 && back_w.width == 64 && back_w.height == 64,
+            "compressed JPEG/WebP images decode cleanly");
+  }
+
+  cli::RenderBackend backend;
+  backend.models_dir = tmp.dir / "models";
+  backend.default_model = "minimax-h3-img.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.cors_origin = "https://sdk.example.com";
+  backend.max_image_artifacts = 8;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    int my_call = 0;
+    {
+      std::lock_guard<std::mutex> lk(cap_mu);
+      my_call = ++call_idx;
+      seen_specs.push_back(spec);
+      if (fail_on_call > 0 && my_call == fail_on_call) throw std::runtime_error("injected n-render failure");
+    }
+    if (spec.output_compression >= 0) {
+      cli::write_output_media(noisy_out, spec.out, {}, 24.0, {}, {}, spec.output_compression);
+    } else {
+      write_bytes(spec.out, "IMG_" + std::to_string(spec.seed));
+    }
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  const auto opt = c.Options("/v1/images/generations", httplib::Headers{{"Origin", "https://sdk.example.com"}});
+  require(opt && opt->status == 204, "OPTIONS preflight returns 204");
+  const std::string allow_hdrs = opt->get_header_value("Access-Control-Allow-Headers");
+  for (const char* hdr : {"OpenAI-Organization", "OpenAI-Project", "x-stainless-arch", "x-stainless-lang",
+                          "x-stainless-os", "x-stainless-package-version", "x-stainless-retry-count",
+                          "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-timeout"}) {
+    require(allow_hdrs.find(hdr) != std::string::npos,
+            std::string("CORS Access-Control-Allow-Headers missing ") + hdr + " (got: " + allow_hdrs + ")");
+  }
+
+  const auto r_b1 = c.Post("/v1/images/generations",
+                           R"({"prompt":"portrait","safety_identifier":"u_hash_1","complexity":"high"})",
+                           "application/json");
+  require(r_b1 && r_b1->status == 200, "safety_identifier and complexity accepted on JSON generations");
+  const auto j_b1 = nlohmann::json::parse(r_b1->body);
+  require(j_b1["model"] == "minimax-h3-img.safetensors" && j_b1["background"] == "opaque",
+          "ImagesResponse emits resolved model and background=opaque");
+
+  const int calls_before_bad = call_idx;
+  for (const char* bad_n : {R"({"prompt":"x","n":4294967297})", R"({"prompt":"x","n":0})",
+                            R"({"prompt":"x","n":11})", R"({"prompt":"x","n":true})",
+                            R"({"prompt":"x","n":1.5})"}) {
+    const auto r = c.Post("/v1/images/generations", bad_n, "application/json");
+    require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == "n",
+            std::string("invalid n must fail with 400 param=n: ") + bad_n);
+  }
+  for (const char* bad_c : {R"({"prompt":"x","output_compression":4294967297})",
+                            R"({"prompt":"x","output_compression":-1})",
+                            R"({"prompt":"x","output_compression":101})",
+                            R"({"prompt":"x","output_compression":true})",
+                            R"({"prompt":"x","output_compression":50.5})"}) {
+    const auto r = c.Post("/v1/images/generations", bad_c, "application/json");
+    require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == "output_compression",
+            std::string("invalid output_compression must fail with 400 param=output_compression: ") + bad_c);
+  }
+  require(call_idx == calls_before_bad, "invalid n/output_compression must never invoke backend");
+
+  {
+    seen_specs.clear();
+    const auto r_n3 = c.Post("/v1/images/generations",
+                             R"({"prompt":"batch","n":3,"seed":100,"response_format":"b64_json"})",
+                             "application/json");
+    require(r_n3 && r_n3->status == 200, "n=3 b64_json returns 200");
+    const auto j_n3 = nlohmann::json::parse(r_n3->body);
+    require(j_n3["data"].size() == 3 && seen_specs.size() == 3, "n=3 renders 3 images");
+    require(seen_specs[0].seed == 100 && seen_specs[1].seed == 101 && seen_specs[2].seed == 102,
+            "n=3 derives deterministic incremented seeds 100, 101, 102");
+    require(cli::base64::decode(j_n3["data"][0]["b64_json"].get<std::string>()) == "IMG_100" &&
+                cli::base64::decode(j_n3["data"][2]["b64_json"].get<std::string>()) == "IMG_102",
+            "n=3 returns distinct per-image b64_json payloads");
+
+    seen_specs.clear();
+    const auto r_s64_1 = c.Post("/v1/images/generations",
+                                R"({"prompt":"seed64-1","n":1,"seed":5000000000})", "application/json");
+    require(r_s64_1 && r_s64_1->status == 200 && seen_specs.size() == 1 && seen_specs[0].seed == 5000000000ULL,
+            "64-bit seed 5000000000 preserved intact on n=1");
+    seen_specs.clear();
+    const auto r_s64_2 = c.Post("/v1/images/generations",
+                                R"({"prompt":"seed64-2","n":2,"seed":5000000000})", "application/json");
+    require(r_s64_2 && r_s64_2->status == 200 && seen_specs.size() == 2 &&
+                seen_specs[0].seed == 5000000000ULL && seen_specs[1].seed == 5000000001ULL,
+            "64-bit seed 5000000000 increments to 5000000001 on n=2 without 32-bit truncation");
+
+    const auto r_url = c.Post("/v1/images/generations",
+                              R"({"prompt":"batch-url","n":2,"seed":50,"response_format":"url"})",
+                              "application/json");
+    require(r_url && r_url->status == 200, "n=2 url returns 200");
+    const auto j_url = nlohmann::json::parse(r_url->body);
+    require(j_url["data"].size() == 2, "n=2 url returns 2 URL entries");
+    for (const auto& item : j_url["data"]) {
+      const std::string u = item["url"].get<std::string>();
+      const auto g = c.Get(u.substr(u.find("/v1/images/")));
+      require(g && g->status == 200, "each n=2 URL artifact streams 200");
+    }
+
+    const std::size_t files_before_unwind = count_dir_files(tmp.dir / "work");
+    {
+      std::lock_guard<std::mutex> lk(cap_mu);
+      fail_on_call = call_idx + 2;
+    }
+    const auto r_fail = c.Post("/v1/images/generations",
+                               R"({"prompt":"unwind","n":3,"response_format":"url"})",
+                               "application/json");
+    {
+      std::lock_guard<std::mutex> lk(cap_mu);
+      fail_on_call = 0;
+    }
+    require(r_fail && r_fail->status == 500, "mid-batch failure returns 500");
+    require(count_dir_files(tmp.dir / "work") == files_before_unwind,
+            "failed n=3 batch must unwind cleanly with zero leaked temp/staged artifacts");
+  }
+
+  {
+    const auto r_lo = c.Post("/v1/images/generations",
+                             R"({"prompt":"comp","output_format":"jpeg","output_compression":10})",
+                             "application/json");
+    const auto r_hi = c.Post("/v1/images/generations",
+                             R"({"prompt":"comp","output_format":"jpeg","output_compression":95})",
+                             "application/json");
+    require(r_lo && r_lo->status == 200 && r_hi && r_hi->status == 200, "HTTP output_compression JPEG 200");
+    const std::string bytes_lo = cli::base64::decode(nlohmann::json::parse(r_lo->body)["data"][0]["b64_json"].get<std::string>());
+    const std::string bytes_hi = cli::base64::decode(nlohmann::json::parse(r_hi->body)["data"][0]["b64_json"].get<std::string>());
+    require(bytes_lo.size() < bytes_hi.size(), "HTTP output_compression=10 produces smaller JPEG than 95");
+  }
+
+  {
+    seen_specs.clear();
+    const std::string b = "----TelaNoFilenameEdit";
+    const std::string body =
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"Model\"\r\n\r\nminimax-h3-img\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nrelight\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n2\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"safety_identifier\"\r\n\r\nsid_9\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"complexity\"\r\n\r\nmedium\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"image\"\r\nContent-Type: image/png\r\n\r\n" +
+        fake_png + "\r\n--" + b + "--\r\n";
+    const auto r_nf = c.Post("/v1/images/edits", body, "multipart/form-data; boundary=" + b);
+    require(r_nf && r_nf->status == 200, "filename-less multipart image tuple returns 200: " + (r_nf ? r_nf->body : "null"));
+    const auto j_nf = nlohmann::json::parse(r_nf->body);
+    require(j_nf["data"].size() == 2 && j_nf["model"] == "minimax-h3-img.safetensors",
+            "multipart n=2 + case-insensitive Model returns 2 items and resolved model");
+    require(!seen_specs.empty() && seen_specs[0].refs.size() == 1 && fs::path(seen_specs[0].refs[0]).extension() == ".png",
+            "filename-less multipart image materialized as .png");
+
+    const std::string evil_body =
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nevil\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\n/etc/passwd\r\n--" + b + "--\r\n";
+    const auto r_evil = c.Post("/v1/images/edits", evil_body, "multipart/form-data; boundary=" + b);
+    require(r_evil && r_evil->status == 400, "filename-less local path in image field must still return 400");
+  }
+
+  server.stop();
+}
+
+void test_openai_100_parity_videos_and_remix() {
+  TempDir tmp("tela_openai_vid_parity");
+  const fs::path diff_dir = tmp.dir / "models" / "diffusion_models";
+  fs::create_directories(diff_dir);
+  write_stub_safetensors(diff_dir / "minimax-h3-ref2va-int4.safetensors",
+                         {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"});
+
+  const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
+  const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
+  const std::string rgba_png = cli::base64::decode(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool hold = false;
+  bool entered = false;
+  bool fail_next = false;
+  std::vector<cli::RenderSpec> captured_specs;
+  std::string captured_remix_ref_bytes;
+  float custom_fps = 16.f;
+
+  cli::RenderBackend backend;
+  backend.models_dir = tmp.dir / "models";
+  backend.default_model = "minimax-h3-ref2va-int4.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.job_ttl_s = 1800;
+  backend.resolve_spec = [&](std::string_view) -> std::optional<engine::ModelSpec> {
+    return engine::ModelSpec{.family = "h3", .default_fps = custom_fps, .supports_video = true, .supports_image = true};
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      captured_specs.push_back(spec);
+      if (spec.prompt == "remix-after-parent-delete" && !spec.refs.empty()) {
+        std::ifstream in(spec.refs[0], std::ios::binary);
+        captured_remix_ref_bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      }
+      if (fail_next) {
+        fail_next = false;
+        throw std::runtime_error("simulated video failure");
+      }
+    }
+    if (spec.prompt == "hold-video") {
+      std::unique_lock<std::mutex> lk(mu);
+      entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return !hold; });
+    }
+    write_bytes(spec.out, fake_mp4);
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.1, 0.0, 0.0, 0.5, 0.2, 0.1, false,
+                             spec.frames > 0 ? spec.frames : 64, spec.width > 0 ? spec.width : 720,
+                             spec.height > 0 ? spec.height : 1280, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  auto wait_status = [&](const std::string& id, std::string_view want) -> nlohmann::json {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nlohmann::json last;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = c.Get("/v1/videos/" + id);
+      require(g && g->status == 200, "GET /v1/videos/{id} 200");
+      last = nlohmann::json::parse(g->body);
+      if (last["status"].get<std::string>() == want) return last;
+      std::this_thread::yield();
+    }
+    return last;
+  };
+
+  require(c.Get("/v1/models/a/b")->status == 404, "GET /v1/models/a/b returns 404");
+  require(c.Get("/v1/videos/vid_1/unknown")->status == 404, "GET /v1/videos/{id}/unknown returns 404");
+  require(c.Post("/v1/videos/vid_1/unknown", "{}", "application/json")->status == 404,
+          "POST /v1/videos/{id}/unknown returns 404 (not 405)");
+  require(c.Delete("/v1/videos/vid_1/unknown")->status == 404, "DELETE /v1/videos/{id}/unknown returns 404");
+  require(c.Get("/v1/videos/vid_1/a/content")->status == 404, "GET /v1/videos/a/b/content returns 404");
+  const auto r_remix_get = c.Get("/v1/videos/vid_1/remix");
+  require(r_remix_get && r_remix_get->status == 405 && r_remix_get->get_header_value("Allow") == "POST",
+          "GET /v1/videos/{id}/remix returns 405 Allow: POST");
+  const auto r_vid_post = c.Post("/v1/videos/vid_1", "{}", "application/json");
+  require(r_vid_post && r_vid_post->status == 405 && r_vid_post->get_header_value("Allow") == "GET, DELETE",
+          "POST /v1/videos/{id} returns 405 Allow: GET, DELETE");
+
+  {
+    const auto r_def = c.Post("/v1/videos", R"({"prompt":"default-fields"})", "application/json");
+    require(r_def && r_def->status == 202, "omitted size/seconds returns 202");
+    const auto j_def = nlohmann::json::parse(r_def->body);
+    require(j_def["prompt"] == "default-fields" && !j_def["size"].get<std::string>().empty() &&
+                j_def["seconds"].get<std::string>() != "0",
+            "Video object emits prompt, non-empty size, and non-zero seconds while queued");
+    require(wait_status(j_def["id"].get<std::string>(), "completed")["status"] == "completed", "default-fields completed");
+
+    const auto r_fps = c.Post("/v1/videos", R"({"prompt":"fps16","frames":48})", "application/json");
+    require(r_fps && r_fps->status == 202, "48 frames at 16fps returns 202");
+    const auto j_fps = nlohmann::json::parse(r_fps->body);
+    require(j_fps["seconds"] == "3", "rec.fps from mspec->default_fps (16fps) yields 48/16 = '3' seconds");
+    require(wait_status(j_fps["id"].get<std::string>(), "completed")["status"] == "completed", "fps16 completed");
+  }
+
+  {
+    const std::string b = "----TelaVidMulti";
+    const std::string data_uri = "data:image/png;base64," + cli::base64::encode(fake_png);
+
+    const std::string mp_body =
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"Model\"\r\n\r\nminimax-h3-ref2va-int4\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nfull-multipart-vid\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n16\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"input_reference\"\r\nContent-Type: image/png\r\n\r\n" +
+        fake_png + "\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"input_reference[image_url]\"\r\n\r\n" + data_uri + "\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"video\"; filename=\"guide.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" +
+        fake_mp4 + "\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"canvas\"; filename=\"cv.png\"\r\nContent-Type: image/png\r\n\r\n" +
+        fake_png + "\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
+        rgba_png + "\r\n--" + b + "--\r\n";
+    const auto r_mp = c.Post("/v1/videos", mp_body, "multipart/form-data; boundary=" + b);
+    require(r_mp && r_mp->status == 202, "multipart videos returns 202: " + (r_mp ? r_mp->body : "null"));
+    const std::string mp_id = nlohmann::json::parse(r_mp->body)["id"].get<std::string>();
+    require(wait_status(mp_id, "completed")["status"] == "completed", "multipart video completed");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      const cli::RenderSpec& sp = captured_specs.back();
+      require(sp.model == "minimax-h3-ref2va-int4.safetensors", "case-insensitive multipart Model resolved");
+      require(sp.refs.size() == 3 && fs::path(sp.refs[0]).extension() == ".png" &&
+                  fs::path(sp.refs[1]).extension() == ".png" && fs::path(sp.refs[2]).extension() == ".mp4",
+              "multipart video captured filename-less input_reference, input_reference[image_url], and -F video=@");
+      require(!cli::find_option_value(sp.options, "canvas").empty(), "upload_only OptionDef canvas materialized via multipart");
+      const std::string mv = cli::find_option_value(sp.options, "mask");
+      require(mv.find("mask_alpha_") != std::string::npos, "multipart video mask wired through wire_mask RGBA conversion");
+    }
+
+    const std::string mp_fid =
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"input_reference[file_id]\"\r\n\r\nfile-abc\r\n--" + b + "--\r\n";
+    const auto r_fid = c.Post("/v1/videos", mp_fid, "multipart/form-data; boundary=" + b);
+    require(r_fid && r_fid->status == 400 && nlohmann::json::parse(r_fid->body)["error"]["code"] == "invalid_value",
+            "multipart input_reference[file_id] rejected with 400 invalid_value");
+
+    const std::string mp_bad_file =
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n--" +
+        b + "\r\nContent-Disposition: form-data; name=\"steps\"; filename=\"s.txt\"\r\nContent-Type: text/plain\r\n\r\n4\r\n--" +
+        b + "--\r\n";
+    const auto r_bf = c.Post("/v1/videos", mp_bad_file, "multipart/form-data; boundary=" + b);
+    require(r_bf && r_bf->status == 400, "file upload on non-upload_only option rejected with 400");
+
+    const auto r_jobj = c.Post(
+        "/v1/videos",
+        nlohmann::json{{"prompt", "json-ref-obj"}, {"frames", 16}, {"input_reference", {{"image_url", data_uri}}}}.dump(),
+        "application/json");
+    require(r_jobj && r_jobj->status == 202, "JSON input_reference object {image_url} returns 202");
+    require(wait_status(nlohmann::json::parse(r_jobj->body)["id"].get<std::string>(), "completed")["status"] == "completed",
+            "json-ref-obj completed");
+    const auto r_jfid = c.Post(
+        "/v1/videos",
+        nlohmann::json{{"prompt", "json-ref-fid"}, {"input_reference", {{"file_id", "file-123"}}}}.dump(),
+        "application/json");
+    require(r_jfid && r_jfid->status == 400 && nlohmann::json::parse(r_jfid->body)["error"]["code"] == "invalid_value",
+            "JSON input_reference {file_id} returns 400 invalid_value");
+  }
+
+  {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      fail_next = true;
+    }
+    const auto r_fail = c.Post("/v1/videos", R"({"prompt":"will-fail","frames":16})", "application/json");
+    require(r_fail && r_fail->status == 202, "enqueue failing job");
+    const std::string id_fail = nlohmann::json::parse(r_fail->body)["id"].get<std::string>();
+    const auto j_fail = wait_status(id_fail, "failed");
+    require(j_fail["completed_at"].is_null() && j_fail["expires_at"].is_number_integer(),
+            "failed Video keeps completed_at=null and still populates expires_at");
+    const auto g_fail_hdr = c.Get("/v1/videos/" + id_fail);
+    require(g_fail_hdr && g_fail_hdr->get_header_value("openai-poll-after-ms").empty(),
+            "terminal failed Video omits openai-poll-after-ms");
+    const auto fail_content = c.Get("/v1/videos/" + id_fail + "/content");
+    require(fail_content && fail_content->status == 400 &&
+                nlohmann::json::parse(fail_content->body)["error"]["code"] == "video_failed",
+            "GET /content on failed job returns 400 code=video_failed");
+    const auto fail_remix = c.Post("/v1/videos/" + id_fail + "/remix", R"({"prompt":"remix-fail"})", "application/json");
+    require(fail_remix && fail_remix->status == 400, "POST /remix on failed job returns 400");
+  }
+
+  {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      hold = true;
+      entered = false;
+    }
+    const auto r_hold = c.Post("/v1/videos", R"({"prompt":"hold-video","size":"640x480","frames":32})", "application/json");
+    require(r_hold && r_hold->status == 202, "enqueue held video");
+    const std::string id_hold = nlohmann::json::parse(r_hold->body)["id"].get<std::string>();
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return entered; });
+    }
+    const auto g_poll = c.Get("/v1/videos/" + id_hold);
+    require(g_poll && g_poll->status == 200 && g_poll->get_header_value("openai-poll-after-ms") == "1000",
+            "GET /v1/videos/{id} emits openai-poll-after-ms: 1000 while in_progress");
+    const auto c_409 = c.Get("/v1/videos/" + id_hold + "/content");
+    require(c_409 && c_409->status == 409 && c_409->get_header_value("x-should-retry") == "false",
+            "GET /content while in_progress returns 409 with x-should-retry: false");
+    const auto d_409 = c.Delete("/v1/videos/" + id_hold);
+    require(d_409 && d_409->status == 409 && d_409->get_header_value("x-should-retry") == "false",
+            "DELETE while in_progress without cancel hook returns 409 with x-should-retry: false");
+    const auto r_inprog_remix = c.Post("/v1/videos/" + id_hold + "/remix", R"({"prompt":"too-early"})", "application/json");
+    require(r_inprog_remix && r_inprog_remix->status == 400, "POST /remix while in_progress returns 400");
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      hold = false;
+    }
+    cv.notify_all();
+    const auto done_parent = wait_status(id_hold, "completed");
+    require(done_parent["status"] == "completed", "held parent video completed");
+    const auto g_done = c.Get("/v1/videos/" + id_hold);
+    require(g_done && g_done->get_header_value("openai-poll-after-ms").empty(),
+            "completed Video omits openai-poll-after-ms");
+
+    require(c.Post("/v1/videos/vid_missing/remix", R"({"prompt":"x"})", "application/json")->status == 404,
+            "POST /remix on missing video returns 404");
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      hold = true;
+      entered = false;
+    }
+    const auto r_blk = c.Post("/v1/videos", R"({"prompt":"hold-video","frames":16})", "application/json");
+    require(r_blk && r_blk->status == 202, "enqueue blocker video");
+    const std::string id_blk = nlohmann::json::parse(r_blk->body)["id"].get<std::string>();
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return entered; });
+    }
+    const auto r_rmx = c.Post("/v1/videos/" + id_hold + "/remix",
+                              R"({"prompt":"remix-after-parent-delete"})", "application/json");
+    require(r_rmx && r_rmx->status == 202, "POST /v1/videos/{id}/remix returns 202: " + (r_rmx ? r_rmx->body : "null"));
+    const auto j_rmx = nlohmann::json::parse(r_rmx->body);
+    require(j_rmx["remixed_from_video_id"] == id_hold && j_rmx["size"] == "640x480" &&
+                j_rmx["prompt"] == "remix-after-parent-delete",
+            "remix Video records remixed_from_video_id, prompt, and inherits parent size");
+    const std::string id_rmx = j_rmx["id"].get<std::string>();
+
+    const auto del_parent = c.Delete("/v1/videos/" + id_hold);
+    require(del_parent && del_parent->status == 200, "DELETE parent video while remix is queued succeeds");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      hold = false;
+    }
+    cv.notify_all();
+    require(wait_status(id_blk, "completed")["status"] == "completed", "blocker video completed");
+    require(wait_status(id_rmx, "completed")["status"] == "completed", "remix video completed after parent deletion");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      require(captured_remix_ref_bytes == fake_mp4,
+              "remix backend received intact copied parent MP4 bytes even after parent DELETE");
+    }
+
+    const auto r_mp_parent = c.Post("/v1/videos", R"({"prompt":"mp-parent","size":"1.0mp","frames":16})", "application/json");
+    require(r_mp_parent && r_mp_parent->status == 202, "enqueue 1.0mp parent video");
+    const std::string id_mp_parent = nlohmann::json::parse(r_mp_parent->body)["id"].get<std::string>();
+    require(wait_status(id_mp_parent, "completed")["status"] == "completed", "1.0mp parent completed");
+
+    const std::size_t files_before_bad_rmx = count_dir_files(tmp.dir / "work");
+    const auto r_bad_rmx = c.Post("/v1/videos/" + id_mp_parent + "/remix", R"({"prompt":"x","unknown_key":1})",
+                                  "application/json");
+    require(r_bad_rmx && r_bad_rmx->status == 400, "invalid remix request fails with 400");
+    require(count_dir_files(tmp.dir / "work") == files_before_bad_rmx,
+            "invalid remix request must not copy parent video or leak temp files");
+
+    const auto r_mp_rmx = c.Post("/v1/videos/" + id_mp_parent + "/remix", R"({"prompt":"mp-remix"})", "application/json");
+    require(r_mp_rmx && r_mp_rmx->status == 202, "remix of 1.0mp parent returns 202");
+    const std::string id_mp_rmx = nlohmann::json::parse(r_mp_rmx->body)["id"].get<std::string>();
+    require(wait_status(id_mp_rmx, "completed")["status"] == "completed", "1.0mp remix completed");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      const cli::RenderSpec& sp = captured_specs.back();
+      require(sp.size == "1.0mp" && cli::find_option_value(sp.options, "megapixels") == "1.0",
+              "remix inherits 1.0mp size with megapixels=1.0 option intact");
+    }
+  }
+
+  server.stop();
+
+  {
+    cli::RenderBackend ttl_backend;
+    ttl_backend.default_model = "h3-test";
+    ttl_backend.work_dir = tmp.dir / "work_ttl";
+    ttl_backend.job_ttl_s = 2;
+    ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+      write_bytes(spec.out, fake_mp4);
+      return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
+    };
+    cli::HttpServer ttl_server(std::move(ttl_backend), "127.0.0.1", 0, 4);
+    ttl_server.start();
+    httplib::Client tc("127.0.0.1", ttl_server.port());
+    const auto r_exp = tc.Post("/v1/videos", R"({"prompt":"expire-me","frames":16})", "application/json");
+    require(r_exp && r_exp->status == 202, "enqueue expiring job");
+    const std::string exp_id = nlohmann::json::parse(r_exp->body)["id"].get<std::string>();
+    std::int64_t exp_ts = 0;
+    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < wait_end) {
+      const auto g = tc.Get("/v1/videos/" + exp_id);
+      const auto j = nlohmann::json::parse(g->body);
+      if (j["status"] == "completed") {
+        exp_ts = j["expires_at"].get<std::int64_t>();
+        break;
+      }
+      std::this_thread::yield();
+    }
+    require(exp_ts > 0, "expiring job completed with expires_at");
+    while (cli::unix_now() < exp_ts) std::this_thread::yield();
+    const auto ev_exp = tc.Get("/v1/videos/" + exp_id + "/events");
+    require(ev_exp && ev_exp->status == 404, "GET /events on expired video job reaps and returns 404");
+    const auto del_exp = tc.Delete("/v1/videos/" + exp_id);
+    require(del_exp && del_exp->status == 404, "DELETE on expired video job reaps and returns 404");
+    ttl_server.stop();
+  }
+}
+
 }
 
 int main() {
   return check::run("engine_serve", [] {
     test_canvas_upload_suffix();
     test_extend_media_modifiers();
+    test_lora_http_option_policy();
     test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();
@@ -1377,5 +2386,13 @@ int main() {
     test_serve_json_log_sink_and_lifecycle();
     test_controlnet_http_preflight();
     test_structured_refs_inpaint_and_refmods();
+    test_torture_abrupt_sse_disconnects();
+    test_torture_stop_with_active_sse_and_queued_jobs();
+    test_torture_concurrent_images_and_delete_videos();
+    test_torture_cancel_during_set_and_needs_reconfigure();
+    test_torture_unlocked_mp4_mux_barrier();
+    test_openai_100_parity_images_and_cors();
+    test_openai_100_parity_videos_and_remix();
+    test_spectral_http_policy();
   });
 }

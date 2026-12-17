@@ -57,11 +57,19 @@ NOTE_SHADOW_RE = re.compile(
 RAW_PERF_LOG_RE = re.compile(r'\b(?:log|notice)\s*\(\s*"\[tela:perf(?::warn)?\]')
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
-INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
-STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 DEVICE_SYNC_RE = re.compile(r"\bcudaDeviceSynchronize\s*\(")
 HOT_SYNC_ALLOC_RE = re.compile(
-    r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree|cudaMallocAsync|cudaFreeAsync|cudaMallocManaged)\s*\("
+    r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree|cudaMallocAsync|cudaFreeAsync|cudaMallocManaged"
+    r"|cudaMemcpy|cudaMemset|cudaMemcpy2D|cudaMemset2D)\s*\("
+)
+UNCHECKED_CUDA_CALL_RE = re.compile(
+    r"\b(cudaEventRecord|cudaStreamWaitEvent|cudaGraphLaunch|cudaGraphInstantiate\w*"
+    r"|cudaLaunchHostFunc|cublasLtMatmul)\s*\("
+)
+NULL_STREAM_ARG_RE = re.compile(
+    r"^(?:nullptr|NULL|0(?:u|ul|ull|l|ll)?|cudaStreamDefault"
+    r"|(?:static_cast|reinterpret_cast)\s*<\s*cudaStream_t\s*>\s*\(\s*(?:nullptr|NULL|0)\s*\))$",
+    re.IGNORECASE,
 )
 HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow)?\s*\(")
@@ -536,17 +544,123 @@ def is_telemetry_reason(lines: list[str], idx: int) -> bool:
     )
 
 
+def _first_call_arg(masked: str, open_paren_pos: int) -> str:
+    n = len(masked)
+    i = open_paren_pos + 1
+    paren = 1
+    brace = bracket = angle = 0
+    start = i
+    while i < n and paren > 0:
+        ch = masked[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+            if paren == 0:
+                return masked[start:i].strip()
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "<" and paren == 1 and brace == 0 and bracket == 0:
+            angle += 1
+        elif ch == ">" and angle > 0 and paren == 1 and brace == 0 and bracket == 0:
+            angle -= 1
+        elif ch == "," and paren == 1 and brace == 0 and bracket == 0 and angle == 0:
+            return masked[start:i].strip()
+        i += 1
+    return ""
+
+
+def _is_cuda_call_checked(masked: str, call_start: int, open_paren_pos: int) -> bool:
+    stmt_start = max(
+        masked.rfind(";", 0, call_start),
+        masked.rfind("{", 0, call_start),
+        masked.rfind("}", 0, call_start),
+    ) + 1
+    prefix = masked[stmt_start:call_start]
+    # Track unmatched '(' in the current statement prefix to handle multi-line wrappers.
+    open_stack: list[int] = []
+    for pos, ch in enumerate(prefix):
+        if ch == "(":
+            open_stack.append(pos)
+        elif ch == ")" and open_stack:
+            open_stack.pop()
+    if open_stack:
+        # Reject explicit static_cast<void>(cudaEventRecord(...)).
+        before_paren = prefix[: open_stack[-1]].rstrip()
+        if re.search(r"\bstatic_cast\s*<\s*void\s*>$", before_paren):
+            return False
+        return True
+
+    trimmed = prefix.rstrip()
+    if re.search(r"(?:cudaError_t|cublasStatus_t)\s*$", trimmed):
+        return True
+    if re.search(r"(?:=|return|&&|\|\||!|==|!=|\?|:)\s*$", trimmed):
+        return True
+
+    call_end = _skip_balanced(masked, open_paren_pos, "(", ")")
+    tail = masked[call_end:].lstrip()
+    if tail.startswith(("==", "!=")):
+        return True
+    return False
+
+
+def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
+    """Detect unchecked critical CUDA/cuBLASLt calls and literal null-stream cudaLaunchHostFunc()."""
+    findings: list[Finding] = []
+    for m in UNCHECKED_CUDA_CALL_RE.finditer(masked):
+        fn = m.group(1)
+        open_pos = m.end() - 1
+        ln = masked.count("\n", 0, m.start()) + 1
+        if is_allowed(raw_lines, ln - 1):
+            continue
+        if fn == "cudaLaunchHostFunc":
+            arg0 = _first_call_arg(masked, open_pos)
+            if NULL_STREAM_ARG_RE.fullmatch(arg0):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "default-stream-host-func",
+                        "cudaLaunchHostFunc() on literal null/default stream serializes all legacy streams; pass an explicit stream",
+                    )
+                )
+        if not _is_cuda_call_checked(masked, m.start(), open_pos):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unchecked-cuda-error",
+                    f"unchecked {fn}() return value; wrap in CUDA_CHECK()/check_lt() or inspect cudaError_t",
+                )
+            )
+    return findings
+
+
 def scan_file(
     path: Path,
     root: Path = ROOT,
     device_ranges: list[tuple[int, int]] | None = None,
     lines: list[str] | None = None,
+    comment_free: str | None = None,
+    masked: str | None = None,
 ) -> list[Finding]:
     rel = path.relative_to(root).as_posix()
-    if lines is None:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if lines is None or comment_free is None or masked is None:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if lines is None:
+            lines = text.splitlines()
+        if comment_free is None or masked is None:
+            comment_free, masked = strip_comments_and_mask(text)
+    cf_lines = comment_free.split("\n")
+    mk_lines = masked.split("\n")
     out: list[Finding] = []
-    in_block = in_encode = False
+    in_encode = False
     is_hot = rel.startswith(HOT_DIRS)
     is_dit = bool(DIT_FILE_RE.match(rel)) or rel.startswith(DIT_PREFIXES)
     is_pin = rel.startswith(PIN_DIRS)
@@ -558,17 +672,8 @@ def scan_file(
         return any(lo <= line_no <= hi for lo, hi in dev_spans)
 
     for idx, raw in enumerate(lines):
-        s = raw.strip()
-        if in_block:
-            in_block = "*/" not in s
-            continue
-        if s.startswith("/*"):
-            in_block = "*/" not in s
-            continue
-        if not s or s.startswith("//"):
-            continue
-        no_comment = INLINE_BLOCK_COMMENT_RE.sub("", raw.split("//", 1)[0])
-        code = STRING_RE.sub('""', no_comment)
+        no_comment = cf_lines[idx] if idx < len(cf_lines) else ""
+        code = mk_lines[idx] if idx < len(mk_lines) else ""
         if not code.strip():
             continue
 
@@ -664,6 +769,7 @@ def scan_file(
                     "raw [tela:perf] log inside DiT/common/nn code; route through perf::state()",
                 )
             )
+    out.extend(find_unchecked_cuda_calls(rel, masked, lines))
     return out
 
 
@@ -680,6 +786,7 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
     scan_roots = (root / "native" / "src", root / "native" / "apps", root / "native" / "include")
     files: list[tuple[Path, str]] = []
     funcs_by_file: dict[str, list[CudaFunc]] = {}
+    cf_by_file: dict[str, str] = {}
     masked_by_file: dict[str, str] = {}
     raw_lines_by_file: dict[str, list[str]] = {}
 
@@ -691,12 +798,13 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 continue
             rel = path.relative_to(root).as_posix()
             files.append((path, rel))
+            text = path.read_text(encoding="utf-8", errors="replace")
+            cf, mk = strip_comments_and_mask(text)
+            cf_by_file[rel] = cf
+            masked_by_file[rel] = mk
+            raw_lines_by_file[rel] = text.splitlines()
             if path.suffix in {".cu", ".cuh"}:
-                text = path.read_text(encoding="utf-8", errors="replace")
-                cf, mk = strip_comments_and_mask(text)
                 funcs_by_file[rel] = index_cuda_functions(cf, mk)
-                masked_by_file[rel] = mk
-                raw_lines_by_file[rel] = text.splitlines()
 
     wait_by_file, wait_global = resolve_pdl_waits(funcs_by_file)
 
@@ -718,16 +826,25 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
             counts["codecs_files"] += 1
 
         dev_spans = [(fn.start_line, fn.end_line) for fn in funcs_by_file.get(rel, ())]
-        findings.extend(scan_file(path, root=root, device_ranges=dev_spans, lines=raw_lines_by_file.get(rel)))
+        findings.extend(
+            scan_file(
+                path,
+                root=root,
+                device_ranges=dev_spans,
+                lines=raw_lines_by_file.get(rel),
+                comment_free=cf_by_file.get(rel),
+                masked=masked_by_file.get(rel),
+            )
+        )
 
-        if rel in masked_by_file:
+        if path.suffix in {".cu", ".cuh"}:
             findings.extend(
                 find_msvc_nested_lambda_captures(
                     rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans
                 )
             )
 
-        if rel in masked_by_file and rel != "native/src/kernels/common/pdl.cuh" and "pdl_launch" in masked_by_file[rel]:
+        if path.suffix in {".cu", ".cuh"} and rel != "native/src/kernels/common/pdl.cuh" and "pdl_launch" in masked_by_file[rel]:
             raw_lines = raw_lines_by_file[rel]
             for start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
                 if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):

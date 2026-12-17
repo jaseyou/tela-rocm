@@ -6,6 +6,7 @@
 #include "engine/media.h"
 #include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/dit_spectral.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
@@ -455,9 +456,12 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
                                  : engine::pack(*src_encoded, s.eff, s.eff_pack));
     s.request.control_latent = std::move(s.control_latent);
     s.request.control = opts.controlnet.schedule;
+    s.request.spectral = opts.spectral;
+    model::coarse::check_request(s.request);
     out.pack_ms += since_ms(mark);
     return;
   }
+  if (opts.spectral.active()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
 
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
@@ -747,6 +751,11 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     throw engine::ValidationError(
         "prefix-latent: requires a single physical window; lower --frames/--size or raise --window-frames",
         "prefix-latent");
+  if (opts.spectral.active()) {
+    if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
+    model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,
+                               s.geometry.width / model::latent_pixels, steps);
+  }
   if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
     throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
                              "lower --frames or --size, or raise --vram-budget");

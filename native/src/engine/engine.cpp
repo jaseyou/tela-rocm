@@ -117,6 +117,21 @@ void publish_residency_status(tela_engine& e) noexcept {
   e.cached_status = st;
 }
 
+struct CancelScope {
+  tela_engine& eng;
+  Pipeline* pipe;
+  CancelScope(tela_engine& e, Pipeline* p) noexcept : eng(e), pipe(p) {
+    eng.cancelled.store(false, std::memory_order_release);
+    if (pipe) pipe->set_cancel_flag(&eng.cancelled);
+  }
+  ~CancelScope() noexcept {
+    if (pipe) pipe->set_cancel_flag(nullptr);
+    eng.cancelled.store(false, std::memory_order_release);
+  }
+  CancelScope(const CancelScope&) = delete;
+  CancelScope& operator=(const CancelScope&) = delete;
+};
+
 void commit_engine_state(tela_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
                          const gpu::Profile& profile, const Family* up_fam, ModelSpec up_spec, Options up_opts,
                          std::uint64_t up_ckpt_bytes, bool standalone_up) {
@@ -306,11 +321,6 @@ fs::path resolve_quantize_input(const Options& opts) {
 
 std::span<const Family> families() { return detail::builtin_families(); }
 
-const Family* probe_family(const Safetensors& ckpt) {
-  const auto probed = probe_all_families(ckpt, nullptr);
-  return probed ? probed->family : nullptr;
-}
-
 std::optional<ProbedModel> probe_model(const fs::path& path) {
   if (path.empty()) return std::nullopt;
   try {
@@ -425,6 +435,7 @@ void set(tela_engine& e, const char* const* options, int count) {
     validate_control(next, primary_spec, true);
     validate_dials(next, primary_spec);
     validate_prompt_refs(next, primary_spec);
+    validate_spectral_trace(next, primary_spec);
     if (target->validate) target->validate(next);
   } else {
     try {
@@ -452,6 +463,7 @@ void set(tela_engine& e, const char* const* options, int count) {
     validate_control(next, primary_spec, true);
     validate_dials(next, primary_spec);
     validate_prompt_refs(next, primary_spec);
+    validate_spectral_trace(next, primary_spec);
     if (target->validate) target->validate(next);
     resolved_up = resolve_and_validate_upscaler(next, primary_spec);
   }
@@ -472,15 +484,13 @@ void set(tela_engine& e, const char* const* options, int count) {
       recreate_stream_on_device(e, next.device);
       e.options.device = next.device;
     }
-    e.pipeline->set_cancel_flag(&e.cancelled);
     try {
+      const CancelScope cancel_scope(e, e.pipeline.get());
       e.pipeline->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
     } catch (...) {
-      e.pipeline->set_cancel_flag(nullptr);
       if (device_changed) e.is_ready = false;
       throw;
     }
-    e.pipeline->set_cancel_flag(nullptr);
     commit_engine_state(e, target, nullptr, std::move(next), profile, resolved_up.family, resolved_up.spec,
                         std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
     ram_guard.commit();
@@ -512,18 +522,16 @@ void set(tela_engine& e, const char* const* options, int count) {
   }
 
   auto next_pipe = target->create();
-  next_pipe->set_cancel_flag(&e.cancelled);
   try {
+    const CancelScope cancel_scope(e, next_pipe.get());
     next_pipe->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
   } catch (...) {
-    next_pipe->set_cancel_flag(nullptr);
     teardown_pipeline(next_pipe.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
     e.is_ready = false;
     throw;
   }
-  next_pipe->set_cancel_flag(nullptr);
   commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile, resolved_up.family, resolved_up.spec,
                       std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
   ram_guard.commit();
@@ -538,23 +546,12 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
   if (e.upscaler_family && in.frames > 0) {
     validate_upscaler_dimensionality(in.frames, e.upscaler_spec);
   }
+  const CancelScope cancel_scope(e, e.pipeline.get());
   if (e.needs_reconfigure) {
-    e.pipeline->set_cancel_flag(&e.cancelled);
     e.pipeline->configure(e.options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
-    e.pipeline->set_cancel_flag(nullptr);
     e.needs_reconfigure = false;
   }
   gpu::DutyScope duty_scope(e.options.gpu_limit);
-
-  e.cancelled.store(false, std::memory_order_release);
-  e.pipeline->set_cancel_flag(&e.cancelled);
-  struct CancelReset {
-    tela_engine& eng;
-    ~CancelReset() noexcept {
-      if (eng.pipeline) eng.pipeline->set_cancel_flag(nullptr);
-      eng.cancelled.store(false, std::memory_order_release);
-    }
-  } cancel_reset{e};
 
   RenderResult base;
   RenderMeta base_meta;

@@ -96,9 +96,11 @@ bool SeedVr2Dit::free_vram(cudaStream_t stream) {
   win_even_.buf.release();
   win_odd_.buf.release();
   cached_win_t_ = cached_win_h_ = cached_win_w_ = cached_win_txt_ = 0;
-  if (loaded_ && !heap_.is_parked()) {
+  if (loaded_ && !parked_) {
+    const bool was_mapped = !heap_.is_parked();
     heap_.park(stream, HostPin::unpinned);
-    return true;
+    parked_ = true;
+    return was_mapped;
   }
   return false;
 }
@@ -120,25 +122,30 @@ void SeedVr2Dit::release_vram() noexcept {
   ring_slots_ = 0;
   cached_win_t_ = cached_win_h_ = cached_win_w_ = cached_win_txt_ = 0;
   loaded_ = false;
+  parked_ = false;
   host_pin_degraded_ = false;
   single_ring_slot_ = false;
 }
 
 void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
-  if (!heap_.is_parked()) return;
+  if (!parked_ && (resident_blocks_ == 0 || !heap_.is_parked())) return;
   clear_graph_cache();
-  heap_.restore(stream);
+  const bool all_res = (resident_blocks_ >= arch_.depth);
+  const std::size_t keep_bytes =
+      all_res ? heap_.used() : blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
+  heap_.set_resident(keep_bytes, stream, all_res ? HostPin::unpinned : HostPin::tail);
+  if (!all_res && resident_blocks_ == 0) heap_.pin_host_tail(0);
   for (int i = 0; i < resident_blocks_; ++i) {
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     if (!blk.f16_ranges.empty()) {
       quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
     }
   }
-  if (resident_blocks_ < arch_.depth) {
-    heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
+  if (!all_res) {
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   }
+  parked_ = false;
   weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
                                              static_cast<std::uint64_t>(arch_.dim),
                                              static_cast<std::uint64_t>(arch_.mm_layers),

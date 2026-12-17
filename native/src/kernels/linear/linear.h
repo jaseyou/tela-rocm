@@ -52,6 +52,8 @@ enum class Input : std::uint8_t {
   swiglu,
   gelu_tanh,
 };
+inline constexpr std::pair<std::string_view, Input> input_names[] = {
+    {"plain", Input::plain}, {"swiglu", Input::swiglu}, {"gelu_tanh", Input::gelu_tanh}};
 
 struct Coded {
   const void* codes = nullptr;

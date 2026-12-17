@@ -4,7 +4,7 @@
 #include "core/check.h"
 #include "core/ring.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 #include "nn/ctx.h"
 
 #include <cstdio>

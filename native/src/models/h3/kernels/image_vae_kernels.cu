@@ -89,58 +89,6 @@ embed_image_tiles_kernel(const float* __restrict__ z, int batch_tiles, int h_lat
   }
 }
 
-inline bool aligned16(const void* p) noexcept { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u; }
-
-__global__ void __launch_bounds__(k_img_block)
-add_scaled_f16_vec8_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float4* __restrict__ scale,
-                           std::size_t n_vecs) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_vecs) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const int vc = int(idx & 127u);
-  const uint4 x_raw = l2::ld_rw<l2::Evict::first>(x + idx, pol);
-  const uint4 y_raw = l2::ld_stream<l2::Evict::first>(y + idx, pol);
-  const float4 s0 = scale[vc * 2];
-  const float4 s1 = scale[vc * 2 + 1];
-  const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
-  const auto* xp = reinterpret_cast<const __half2*>(&x_raw);
-  const auto* yp = reinterpret_cast<const __half2*>(&y_raw);
-  uint4 dst;
-  auto* op = reinterpret_cast<__half2*>(&dst);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float2 xv = __half22float2(xp[k]);
-    const float2 yv = __half22float2(yp[k]);
-    op[k] = __float22half2_rn(make_float2(fmaf(yv.x, sv[2 * k], xv.x), fmaf(yv.y, sv[2 * k + 1], xv.y)));
-  }
-  l2::st16<l2::Evict::first>(x + idx, dst, pol);
-}
-
-__global__ void __launch_bounds__(k_img_block)
-swiglu_f16_vec8_kernel(const uint4* __restrict__ in, std::size_t n_vecs, uint4* __restrict__ out) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_vecs) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const std::size_t row = idx >> 9;
-  const std::size_t vc = idx & 511u;
-  const uint4* r = in + (row << 10);
-  const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
-  const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + 512u + vc, pol);
-  const auto* gp = reinterpret_cast<const __half2*>(&g_raw);
-  const auto* up = reinterpret_cast<const __half2*>(&u_raw);
-  uint4 dst;
-  auto* op = reinterpret_cast<__half2*>(&dst);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float2 g = __half22float2(gp[k]);
-    const float2 u = __half22float2(up[k]);
-    const float r0 = (g.x / (1.f + __expf(-g.x))) * u.x;
-    const float r1 = (g.y / (1.f + __expf(-g.y))) * u.y;
-    op[k] = __float22half2_rn(make_float2(r0, r1));
-  }
-  l2::st16<l2::Evict::first>(out + idx, dst, pol);
-}
-
 __global__ void __launch_bounds__(k_img_block)
 unpatchify_image_tiles_vec8_kernel(const uint4* __restrict__ proj, int batch_tiles, int th_lat, int tw_lat,
                                    uint4* __restrict__ tiles_px) {
@@ -178,26 +126,6 @@ void launch_embed_image_tiles(const float* z, int batch_tiles, int h_lat, int w_
   const int rows = batch_tiles * (h_lat * w_lat + k_img_suffix_tokens);
   embed_image_tiles_kernel<<<rows, k_img_block, 0, stream>>>(z, batch_tiles, h_lat, w_lat, post_q_w, post_q_b,
                                                              x_emb_w, x_emb_b, reg_tokens, x_out);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_add_scaled_f16(__half* x, const __half* y, const float* scale, int rows, cudaStream_t stream) {
-  if (rows <= 0) return;
-  if (!aligned16(x) || !aligned16(y) || !aligned16(scale))
-    throw std::invalid_argument("image_vae::add_scaled_f16: pointers must be 16-byte aligned");
-  const std::size_t n_vecs = std::size_t(rows) * (k_img_dim / k_f16_vec);
-  add_scaled_f16_vec8_kernel<<<blocks_for(n_vecs, k_img_block), k_img_block, 0, stream>>>(
-      reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), reinterpret_cast<const float4*>(scale), n_vecs);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_swiglu_f16(const __half* in, int rows, __half* out, cudaStream_t stream) {
-  if (rows <= 0) return;
-  if (!aligned16(in) || !aligned16(out))
-    throw std::invalid_argument("image_vae::swiglu_f16: pointers must be 16-byte aligned");
-  const std::size_t n_vecs = std::size_t(rows) * (k_img_ff_dim / k_f16_vec);
-  swiglu_f16_vec8_kernel<<<blocks_for(n_vecs, k_img_block), k_img_block, 0, stream>>>(
-      reinterpret_cast<const uint4*>(in), n_vecs, reinterpret_cast<uint4*>(out));
   CUDA_CHECK(cudaGetLastError());
 }
 

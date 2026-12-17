@@ -592,6 +592,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
                            const output_name::Fields* preview_fields = nullptr) {
   if (open_guard.hud) {
     had_preview = true;
+    open_guard.hud->set_engine(engine.handle);
     open_guard.hud->set_output_name(name);
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
@@ -604,6 +605,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
   if (is_preview_enabled(tela_preview_mode(engine.handle), 2)) {
     clip_hud = std::make_unique<PreviewHud>(name, preview_scale);
+    clip_hud->set_engine(engine.handle);
     relay.hud = clip_hud.get();
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
     else tela_set_progress(engine.handle, PreviewHud::callback, clip_hud.get());
@@ -611,18 +613,6 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   HudDetachGuard clip_guard{engine.handle, clip_hud};
   had_preview = clip_hud != nullptr;
   return engine.render(inputs);
-}
-
-OwnedOutput copy_output(const tela_outputs& out) {
-  OwnedOutput owned;
-  owned.meta = out;
-  if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
-    const std::size_t n = std::size_t(out.frame_count) * out.width * out.height * 3;
-    owned.frames.assign(out.frames, out.frames + n);
-  }
-  if (out.audio && out.audio_samples > 0)
-    owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
-  return owned;
 }
 
 std::string asset_stem(std::string_view spec) {
@@ -1119,7 +1109,6 @@ void run_shots(const RenderCli& cli) {
       throw std::runtime_error(tag + "cannot use --decode=off in --shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
-    check_audio_ref_mode(eff_refs.audios.size(), cli.spec.options);
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
     if (sf.first != "off" && !fs::exists(sf.first))
       throw std::runtime_error(tag + "no such first frame " + sf.first);
@@ -1130,6 +1119,7 @@ void run_shots(const RenderCli& cli) {
       for (const std::string& o : list)
         if (const std::string k = parse::split_pair(o, true).key; k != "checkpoint" && k != "preset")
           check_opts.push_back(o);
+    check_audio_ref_mode(eff_refs.audios.size(), check_opts);
     if (!ff_key.empty() && (sf.chains_prev || sf.first != "off"))
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
     if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
@@ -1170,16 +1160,12 @@ void run_shots(const RenderCli& cli) {
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
-    std::vector<std::string> delta = sh.spec.options;
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
-    if (!ff_key.empty()) {
-      const std::string ff = sf.chains_prev ? (prev_last_frame.empty() ? "off" : prev_last_frame.string()) : sf.first;
-      delta.push_back(ff_key + "=" + ff);
-    }
-    if (!lf_key.empty()) delta.push_back(lf_key + "=" + sf.last);
+    const std::string ff =
+        sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame)) : sf.first;
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
-    delta.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
-    engine.set(delta);
+    engine.set(build_shot_options(cli.spec.options, sh.spec.options, ff_key, ff, lf_key, sf.last,
+                                  prompt_refs_value(eff_refs)));
 
     const int eff_frames =
         (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;

@@ -364,14 +364,35 @@ class TelaComposableNodesTest(unittest.TestCase):
         self.assertEqual(inherited_model, "default-model")
 
     def test_refs_inpaint_advanced_payloads(self):
-        import numpy as np
+        try:
+            import numpy as np
+            from PIL import Image as _pil_check  # noqa: F401
+        except ImportError:
+            np = None
 
-        rgba = np.zeros((1, 8, 8, 4), dtype=np.float32)
-        mask = np.ones((1, 8, 8), dtype=np.float32)
+        if np is not None:
+            rgba = np.zeros((1, 8, 8, 4), dtype=np.float32)
+            mask = np.ones((1, 8, 8), dtype=np.float32)
+        else:
+            from types import SimpleNamespace
+
+            rgba = SimpleNamespace(ndim=4, shape=(1, 8, 8, 4))
+            mask = SimpleNamespace(ndim=3, shape=(1, 8, 8))
+        patch_ctx = (
+            mock.patch.multiple(
+                tela_nodes,
+                _tensor_to_data_uri=lambda _t, _i=0: "data:image/png;base64,iVBORw0KGgo=",
+                _mask_to_data_uri=lambda _m: "data:image/png;base64,iVBORw0KGgo=",
+            )
+            if np is None
+            else mock.DEFAULT
+        )
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
             tf.write(b"fake-mp4")
             vid_path = tf.name
         try:
+            if np is None:
+                patch_ctx.start()
             (refs,) = tela_nodes.TelaRefs().build(
                 image=rgba,
                 image_size="1mp",
@@ -408,6 +429,8 @@ class TelaComposableNodesTest(unittest.TestCase):
             for denied in ("preset", "lora", "dwd-adapter", "image-vae", "quant"):
                 self.assertNotIn(denied, adv)
         finally:
+            if np is None:
+                patch_ctx.stop()
             os.unlink(vid_path)
 
     def test_refmod_list_and_free_vram(self):

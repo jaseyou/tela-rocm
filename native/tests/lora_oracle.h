@@ -237,6 +237,16 @@ inline std::vector<double> swiglu_f64(std::span<const double> x, int rows, int h
   return out;
 }
 
+inline std::vector<double> gelu_tanh_f64(std::span<const double> x) {
+  constexpr double k_sqrt_2_over_pi = 0.79788456080286535588;
+  std::vector<double> out(x.size());
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    const double v = x[i];
+    out[i] = 0.5 * v * (1.0 + std::tanh(k_sqrt_2_over_pi * (v + 0.044715 * v * v * v)));
+  }
+  return out;
+}
+
 inline void add_branch_f64(std::vector<double>& y, int rows, int ldy, std::span<const double> x, int cols,
                            std::span<const double> delta, int out_rows, int row_offset, double scale,
                            std::span<const double> gate_row = {}) {

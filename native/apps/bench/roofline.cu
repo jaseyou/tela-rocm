@@ -953,7 +953,7 @@ void measure_vae_hbm(BenchCtx& ctx) {
     DevMem d_in(in_b * n_slots), d_out(out_b * n_slots);
     fill_f16(d_in.ptr, (in_b * n_slots) / 2, 0.3f, ctx.stream);
     auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-      vae::launch_swiglu_f16(d_in.as<__half>(slot * in_b), rows, d_out.as<__half>(slot * out_b), s);
+      vae::launch_swiglu_f16(d_in.as<__half>(slot * in_b), rows, ff, d_out.as<__half>(slot * out_b), s);
     });
     ctx.record_hbm("img_vae::swiglu_f16", std::to_string(rows) + "x4096", 3ull * rows * ff * sizeof(__half), t);
   }

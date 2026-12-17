@@ -14,7 +14,7 @@
 #include "models/krea2/kernels/ops.h"
 #include "models/krea2/options.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 
 #include <algorithm>
 #include <atomic>

@@ -939,11 +939,11 @@ __global__ void __launch_bounds__(256, 1)
   }
 }
 
-template <bool ActS8, bool IsSwiGLU, int GroupSize>
+template <bool ActS8, Input In, int GroupSize>
 __global__ void __launch_bounds__(kWarpsQuant * 32)
     quantize_act_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
                         std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_codes,
-                        __half* __restrict__ s_x_gn, __nv_bfloat16* __restrict__ swiglu_out, int rows, int cols,
+                        __half* __restrict__ s_x_gn, __nv_bfloat16* __restrict__ act_out, int rows, int cols,
                         int scale_stride) {
   constexpr int kLanesPerGrp = GroupSize / 8;
   constexpr int kGrpsPerBlock = (kWarpsQuant * 32) / kLanesPerGrp;
@@ -956,11 +956,11 @@ __global__ void __launch_bounds__(kWarpsQuant * 32)
   for (int g = gw; g < groups; g += kGrpsPerBlock) {
     const int col = g * GroupSize + tg * 8;
     float v[8];
-    read_input8(IsSwiGLU ? Input::swiglu : Input::plain, x, row, col, cols, v);
-    if constexpr (IsSwiGLU) {
+    read_input8(In, x, row, col, cols, v);
+    if constexpr (In != Input::plain) {
       uint4 raw;
       pack_bf16_8(v, raw);
-      *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col) = raw;
+      *reinterpret_cast<uint4*>(act_out + std::size_t(row) * cols + col) = raw;
       unpack_bf16(raw, v);
     }
     if (smooth_scale) {
@@ -1094,7 +1094,7 @@ std::size_t coded_bytes_impl(Input input, int rows, int cols, int rank, int grou
   off = round_up(off + code_bytes, std::size_t(128));
   off = round_up(off + std::size_t(cols / grp) * stride * sizeof(__half), std::size_t(128));
   off = round_up(off + std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(128));
-  if (input == Input::swiglu) off = round_up(off + std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(128));
+  if (input != Input::plain) off = round_up(off + std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(128));
   return off;
 }
 
@@ -1110,8 +1110,8 @@ Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, con
   auto* codes = bump.take<CodeT>(ActS8 ? (std::size_t(rows) * cols) : (std::size_t(rows) * (cols / 2)));
   auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
   auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * w.rank);
-  __nv_bfloat16* swiglu_buf =
-      (input == Input::swiglu) ? bump.take<__nv_bfloat16>(std::size_t(rows) * cols) : nullptr;
+  __nv_bfloat16* act_buf =
+      (input != Input::plain) ? bump.take<__nv_bfloat16>(std::size_t(rows) * cols) : nullptr;
 
   if (rows > 0) {
     const bool fused_128 = !ActS8 && input == Input::plain && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
@@ -1143,17 +1143,20 @@ Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, con
 #endif
       auto launch_act = [&]<int G>() {
         if (input == Input::swiglu)
-          quantize_act_kernel<ActS8, true, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
-              x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
+          quantize_act_kernel<ActS8, Input::swiglu, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+              x, w.smooth_scale, codes, s_x, act_buf, rows, cols, stride);
+        else if (input == Input::gelu_tanh)
+          quantize_act_kernel<ActS8, Input::gelu_tanh, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+              x, w.smooth_scale, codes, s_x, act_buf, rows, cols, stride);
         else
-          quantize_act_kernel<ActS8, false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+          quantize_act_kernel<ActS8, Input::plain, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
               x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
       };
       if (grp == 256) launch_act.template operator()<256>();
       else if (grp == 128) launch_act.template operator()<128>();
       else launch_act.template operator()<64>();
       CUDA_CHECK(cudaGetLastError());
-      run_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, lora_t, stream);
+      run_lora_down(input != Input::plain ? act_buf : x, w, rows, lora_t, stream);
     }
   }
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
@@ -1231,6 +1234,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
         CUDA_CHECK(cudaGetLastError());
       }
     } else {
+      if (w.lora_down != nullptr && !smooth_out)
+        throw std::runtime_error(std::string(kTag) + " quantize_norm: unfused lora_down requires non-null smooth_out");
 #ifndef TELA_W4A4_BUILDING_SHARED
       if (w.lora_down != nullptr)
         perf::state().note(ActS8 ? "w4a8_unfused_quant_norm" : "int4_unfused_quant_norm",
@@ -1291,7 +1296,7 @@ namespace detail {
 void launch_quantize_act(const __nv_bfloat16* x, const __nv_bfloat16* smooth_scale, std::uint8_t* codes, __half* s_x,
                          int rows, int cols, int scale_stride, int group_size, cudaStream_t stream) {
   auto launch = [&]<int G>() {
-    quantize_act_kernel<false, false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+    quantize_act_kernel<false, Input::plain, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
         x, smooth_scale, codes, s_x, nullptr, rows, cols, scale_stride);
   };
   if (group_size == 256) launch.template operator()<256>();

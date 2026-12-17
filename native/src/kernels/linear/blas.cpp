@@ -1,6 +1,7 @@
 #include "kernels/linear/blas.h"
 
 #include "core/check.h"
+#include "kernels/common/launch.cuh"
 
 #include <cuda_fp16.h>
 
@@ -413,58 +414,11 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
 
 }
 
-namespace {
+int device_sm(int dev) { return kernels::device_cc(dev); }
 
-int resolve_device(int dev) {
-  if (dev >= 0) return dev;
-  int cur = 0;
-  CUDA_CHECK(cudaGetDevice(&cur));
-  return cur;
-}
+int device_smem_optin_bytes(int dev) { return kernels::device_smem_per_block_optin(dev); }
 
-}  // namespace
-
-int device_sm(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  dev = resolve_device(dev);
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
-  return sm;
-}
-
-int device_smem_optin_bytes(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  dev = resolve_device(dev);
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int bytes = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
-
-std::size_t device_l2_bytes(int dev) {
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  static std::atomic<std::size_t> cache[k_max_devices]{};
-  if (dev >= 0 && dev < k_max_devices) {
-    const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int l2 = 0;
-  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
+std::size_t device_l2_bytes(int dev) { return kernels::device_l2_bytes(dev); }
 
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;

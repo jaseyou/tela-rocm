@@ -23,6 +23,7 @@ inline std::string usage_text() {
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"
+      "                   [--spectral [off|on[:<delta>[:<min_scale>]]|fixed:<schedule>]]\n"
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]] [--dial none|<name|path>[:strength[:hold]] ...]\n"
       "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--plato-key <path>] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
@@ -36,12 +37,12 @@ inline std::string usage_text() {
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
-      "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
+      "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--av-lambda <f>] [--keep-int8-blocks <csv>] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
       "quant: repeatable --quant <part>=<type>:\n"
       "       dit=bf16|int8|w4a4|w4a8|nvfp4|nvfp4a8  (default: int8; w4a8 for INT4 ckpts; nvfp4 for NVFP4 ckpts)\n"
       "       attn=fp4|fp8|int8  attn-dense=f16|fp4|fp8|int8  attn-sparse=fp4|fp8|int8\n"
-      "       vae-video-enc=int8|fp16  vae-video-dec=int8|int8:bf16|int4  text=auto|int8|int4|w4a8|nvfp4|nvfp4a8  (default: auto)\n"
+      "       vae-video-enc=int8|fp16  vae-video-dec=int8|int8:bf16|int4|fp16  text=auto|int8|int4|w4a8|w4a16|nvfp4|nvfp4a8|bf16  (default: auto)\n"
       "dial:  repeatable --dial <name|path>[:strength[:hold]] applies steering vectors (bare names search dials/ then loras/dials/;\n"
       "       :hold orthogonalizes other dials; --dial none clears; JSON accepts \"dial\" or \"dials\" array)\n"
       "ref:   --ref <path>[:<size>|:match|:max][:w<range>] (:match, the default for image refs, fits the generated\n"
@@ -56,7 +57,8 @@ inline std::string usage_text() {
       "       [--prefix-latent <prev.safetensors> --prefix-frames <17n+5> [--history-frames <17n+5>] [--spectral-ref-latent <root.safetensors>]] [--decode-latent <stitched.safetensors>]\n"
       "       [--spectral-clamp <0..1>] [--join-match <0..1>] [--context-hf-damp <0..1>]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
-      "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
+      "speed: --spark [on|off] enables sparse attention; --spectral [on|off|fixed:<schedule>] runs coarse-to-fine DCT diffusion, default off, e.g. --spectral on or --spectral fixed:0.65@0,1.0@2\n"
+      "hud:   --preview <auto|on|off|linear|vae|path>[:fps=<N>] (default auto: live HUD on TTY; auto-downloads 9.9 MB taeh3_decoder_int8.safetensors or uses taeh3.safetensors / linear fallback)\n"
       "       --preview-scale <0.5..4> (default 1: scale live preview and final Kitty image)\n"
       "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/tela), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_FFMPEG, TELA_FFPROBE, TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY, TELA_OFFLINE, HF_TOKEN, CIVITAI_TOKEN";
 }
@@ -110,9 +112,13 @@ struct FlagCursor {
 inline int requested_preview_mode(const std::vector<std::string>& options) {
   int mode = TELA_PREVIEW_AUTO;
   for (const std::string& o : options) {
-    if (!o.starts_with("preview=")) continue;
-    const std::string v = ascii_lower(o.substr(8));
-    mode = v == "auto" ? TELA_PREVIEW_AUTO : (v == "off" || v == "0" || v == "false") ? TELA_PREVIEW_OFF : TELA_PREVIEW_ON;
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (k == "reset" && (!has_eq || v.empty() || ascii_lower(v) == "on" || v == "1" || ascii_lower(v) == "true")) {
+      mode = TELA_PREVIEW_AUTO;
+      continue;
+    }
+    if (k != "preview") continue;
+    mode = static_cast<int>(engine::parse_preview_spec("preview", v).hud);
   }
   return mode;
 }

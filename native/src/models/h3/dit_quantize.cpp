@@ -3,6 +3,7 @@
 
 #include "core/log.h"
 #include "core/math.h"
+#include "core/parse.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -13,6 +14,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -30,12 +33,17 @@ namespace {
 using bf16 = __nv_bfloat16;
 using Clock = std::chrono::steady_clock;
 
-constexpr std::string_view k_h3_probe_layer = "blocks.0.attn.qkv_proj";
 constexpr std::array<std::string_view, 2> k_h3_roots = {detail::root, ""};
-constexpr int k_nvfp4_cache_schema_version = 4;
+constexpr int k_nvfp4_cache_schema_version = 5;
 constexpr std::string_view k_nvfp4_calib_name = linear::nvfp4::k_calib_name_v2;
-constexpr std::string_view k_nvfp4_hess_calib_name = "hessian_nvfp4_schur_r32";
+constexpr std::string_view k_nvfp4_hess_calib_name = "hessian_nvfp4_schur_r32_v2";
 constexpr std::size_t k_fold_gemm_scratch_bytes = std::size_t(64) << 20;
+constexpr int k_max_act_sample_rows = 512;
+constexpr float k_default_av_lambda_nvfp4 = 0.35f;
+constexpr float k_default_av_lambda_int4 = 0.25f;
+constexpr float k_default_av_ratio_cap = 6.0f;
+constexpr std::string_view k_convrot256_json =
+    R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
 
 quant::ActScalesSpec h3_act_scales_spec(bool is_image_model) noexcept {
   if (is_image_model) {
@@ -62,6 +70,8 @@ struct QuantConfig {
   int max_rank = 0;
   int hadamard = 0;
   bool use_hess = false;
+  float av_lambda = k_default_av_lambda_int4;
+  std::uint64_t keep_int8_mask = 0;
   std::string_view tag = "w4a4";
   std::string_view cal_name = {};
 
@@ -69,13 +79,16 @@ struct QuantConfig {
     QuantConfig cfg;
     cfg.format = fmt;
     cfg.use_hess = !opts.hessians_dir.empty();
+    cfg.keep_int8_mask = opts.keep_int8_blocks_mask;
     if (fmt == quant::Format::w4a4) {
       cfg.int4_opts = linear::int4::default_calibrate_options();
       if (cfg.use_hess) cfg.int4_opts.hessians_dir = opts.hessians_dir;
       cfg.group_size = cfg.int4_opts.group_size;
+      cfg.av_lambda = opts.av_lambda >= 0.f ? opts.av_lambda : k_default_av_lambda_int4;
     } else {
       cfg.hadamard = opts.nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
       cfg.max_rank = linear::nvfp4::k_default_rank;
+      cfg.av_lambda = opts.av_lambda >= 0.f ? opts.av_lambda : k_default_av_lambda_nvfp4;
       cfg.tag = "nvfp4";
       cfg.cal_name = cfg.use_hess ? k_nvfp4_hess_calib_name : k_nvfp4_calib_name;
     }
@@ -83,15 +96,28 @@ struct QuantConfig {
   }
 
   bool is_nvfp4() const { return format == quant::Format::nvfp4; }
+  bool keep_int8(int block_idx) const noexcept {
+    return block_idx >= 0 && block_idx < 64 && ((keep_int8_mask >> block_idx) & 1ull) != 0;
+  }
+  linear::Format block_format(int block_idx) const noexcept {
+    return keep_int8(block_idx) ? linear::Format::int8 : (is_nvfp4() ? linear::Format::nvfp4 : linear::Format::int4);
+  }
+  std::string first_quant_probe_layer() const {
+    for (int b = 0; b < block_count; ++b)
+      if (!keep_int8(b)) return "blocks." + std::to_string(b) + ".attn.qkv_proj";
+    return "blocks.0.attn.qkv_proj";
+  }
   const char* hadamard_label() const { return hadamard == linear::nvfp4::k_block_elems ? "16" : "none"; }
   std::string nvfp4_schema_tag(std::string_view hess_id) const {
     std::string out = quant::nvfp4_cache_tag(hadamard, max_rank, k_nvfp4_cache_schema_version, cal_name);
-    if (use_hess) out += "hess=" + std::string(hess_id) + "|";
+    if (use_hess) out += std::format("hess={}|av_lam={:.4g}|", hess_id, av_lambda);
+    if (keep_int8_mask != 0) out += "keep_int8=" + format_keep_int8_blocks(keep_int8_mask) + "|";
     return out;
   }
 };
 
 struct LayerPayload {
+  linear::Format format = linear::Format::int4;
   std::span<const std::byte> weight, scale, scale2, smooth, lora_up, lora_down;
   int rank = 0;
   int group_size = 0;
@@ -133,8 +159,10 @@ void log_load_summary(const QuantConfig& cfg, std::string_view label, const std:
                       int resident) {
   const std::string fname = path.filename().string();
   if (cfg.is_nvfp4()) {
-    const bool smoothed = !views.empty() && !views[0].smooth.empty();
-    const int rank = views.empty() ? 0 : views[0].rank;
+    const auto it = std::find_if(views.begin(), views.end(),
+                                 [](const LayerPayload& v) { return v.format == linear::Format::nvfp4; });
+    const bool smoothed = it != views.end() && !it->smooth.empty();
+    const int rank = it != views.end() ? it->rank : 0;
     log(cfg.tag, std::format("{} ({:.2f} GiB · {:.2f} s · r={} · hadamard={} · smooth={} · resident={}/{} · {})", label,
                              gib, secs, rank, cfg.hadamard_label(), smoothed ? "on" : "off", resident, block_count, fname));
   } else if (cache_key.empty()) {
@@ -157,15 +185,18 @@ void log_cache_miss(const QuantConfig& cfg, std::string_view cache_key, int resi
 
 void log_export_summary(const QuantConfig& cfg, const std::filesystem::path& out_path,
                         const std::filesystem::path& act_scales_path, const lora::Stack& stack, double gib, double secs) {
+  const std::string keep_tag =
+      cfg.keep_int8_mask != 0 ? (" · keep_int8=" + format_keep_int8_blocks(cfg.keep_int8_mask)) : std::string{};
   if (cfg.is_nvfp4()) {
     const auto folded = static_cast<std::size_t>(std::count_if(
         stack.files.begin(), stack.files.end(), [](const lora::File& lf) { return lf.apply == lora::Apply::fold; }));
-    log(cfg.tag, std::format("exported self-contained ({:.2f} GiB · {} · r={} · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
-                             gib, cfg.cal_name, cfg.max_rank, cfg.hadamard_label(), act_scales_path.filename().string(),
-                             folded, secs, out_path.string()));
+    const std::string src_label = cfg.use_hess ? "hessian_av" : act_scales_path.filename().string();
+    log(cfg.tag, std::format("exported self-contained ({:.2f} GiB · {} · r={} · hadamard={} · act_scales={} · folded_loras={}{} · {:.2f} s · {})",
+                             gib, cfg.cal_name, cfg.max_rank, cfg.hadamard_label(), src_label,
+                             folded, keep_tag, secs, out_path.string()));
   } else {
-    log(cfg.tag, std::format("exported self-contained ({:.2f} GiB · g={} · r={} · {:.2f} s · {})", gib, cfg.group_size,
-                             cfg.max_rank, secs, out_path.string()));
+    log(cfg.tag, std::format("exported self-contained ({:.2f} GiB · g={} · r={}{} · {:.2f} s · {})", gib, cfg.group_size,
+                             cfg.max_rank, keep_tag, secs, out_path.string()));
   }
 }
 
@@ -184,9 +215,25 @@ std::vector<quant::LinearSpec> build_block_specs(std::span<const lora::Linear> b
   return specs;
 }
 
-std::size_t layer_weight_bytes(const QuantConfig& cfg, const quant::LinearSpec& sp, int rank, int grp, bool has_smooth) {
-  return cfg.is_nvfp4() ? linear::nvfp4::weight_bytes(sp.rows, sp.cols, has_smooth, rank)
-                        : linear::int4::weight_bytes(sp.rows, sp.cols, rank, grp);
+std::size_t layer_weight_bytes(const quant::LinearSpec& sp, linear::Format fmt, int rank, int grp, bool has_smooth) {
+  if (fmt == linear::Format::int8) return linear::weight_bytes(linear::Format::int8, sp.rows, sp.cols);
+  return fmt == linear::Format::nvfp4 ? linear::nvfp4::weight_bytes(sp.rows, sp.cols, has_smooth, rank)
+                                      : linear::int4::weight_bytes(sp.rows, sp.cols, rank, grp);
+}
+
+std::optional<std::string_view> detect_h3_quant_prefix(const Safetensors& file, quant::Format format) {
+  for (int b = 0; b < block_count; ++b) {
+    const std::string probe = "blocks." + std::to_string(b) + ".attn.qkv_proj";
+    if (const auto pfx = quant::detect_block_prefix(file, format, probe, k_h3_roots); pfx) return pfx;
+  }
+  return std::nullopt;
+}
+
+LayerPayload inspect_int8_layer(const Safetensors& file, const std::string& pfx, const quant::LinearSpec& sp) {
+  const TensorView& w = expect_tensor(file, pfx + ".weight", Dtype::i8, {sp.rows, sp.cols});
+  const TensorView& ws = expect_tensor(file, pfx + ".weight_scale", Dtype::f32, {sp.rows, 1});
+  quant::verify_convrot_256(file, pfx, sp.cols);
+  return {linear::Format::int8, view_bytes(w), view_bytes(ws), {}, {}, {}, {}, 0, 256};
 }
 
 LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
@@ -208,7 +255,8 @@ LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::
   expect_tensor(file, pfx + ".lora_up", Dtype::bf16, {sp.rows, rank});
   const TensorView& ld = expect_tensor(file, pfx + ".lora_down", Dtype::bf16, {rank, sp.cols});
   const TensorView& sm = expect_tensor(file, pfx + ".smooth_scale", Dtype::bf16, {sp.cols});
-  return {view_bytes(qw), view_bytes(ws), {}, view_bytes(sm), view_bytes(lu), view_bytes(ld), rank, grp};
+  return {linear::Format::int4, view_bytes(qw), view_bytes(ws), {}, view_bytes(sm), view_bytes(lu), view_bytes(ld),
+          rank, grp};
 }
 
 LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
@@ -228,7 +276,8 @@ LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem:
   const bool valid_s2 = ws2.shape.empty() || (ws2.shape.size() == 1 && ws2.shape[0] == 1);
   if (ws2.dtype != Dtype::f32 || !valid_s2 || ws2.bytes != sizeof(float))
     throw std::runtime_error(path.string() + ": NVFP4 weight_scale_2 mismatch on " + pfx);
-  LayerPayload out{view_bytes(w), view_bytes(ws), view_bytes(ws2), {}, {}, {}, 0, linear::nvfp4::k_block_elems};
+  LayerPayload out{linear::Format::nvfp4, view_bytes(w), view_bytes(ws), view_bytes(ws2), {}, {}, {}, 0,
+                   linear::nvfp4::k_block_elems};
   if (file.has(pfx + ".smooth_scale"))
     out.smooth = view_bytes(expect_tensor(file, pfx + ".smooth_scale", Dtype::bf16, {sp.cols}));
   const bool has_lu = file.has(pfx + ".lora_up");
@@ -245,21 +294,52 @@ LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem:
   return out;
 }
 
+std::optional<std::string> find_int8_prefix(const Safetensors& file, std::string_view quant_root,
+                                            const std::string& key) {
+  for (std::string_view root : std::array<std::string_view, 3>{detail::root, quant_root, ""}) {
+    const std::string pfx = std::string(root) + key;
+    if (file.has(pfx + ".weight") && file.at(pfx + ".weight").dtype == Dtype::i8 && file.has(pfx + ".weight_scale") &&
+        file.has(pfx + ".comfy_quant"))
+      return pfx;
+  }
+  return std::nullopt;
+}
+
 std::vector<LayerPayload> inspect_layers(QuantConfig& cfg, const Safetensors& file, const std::filesystem::path& path,
                                          std::span<const quant::LinearSpec> specs) {
   if (cfg.is_nvfp4()) cfg.hadamard = quant::detail::parse_nvfp4_hadamard(file, path);
-  const auto pfx_opt = quant::detect_block_prefix(file, cfg.format, k_h3_probe_layer, k_h3_roots);
+  const auto pfx_opt = detect_h3_quant_prefix(file, cfg.format);
   if (!pfx_opt) {
     throw std::runtime_error(path.string() +
-                             (cfg.is_nvfp4() ? ": missing NVFP4 block tensors (blocks.0.attn.qkv_proj.weight_scale_2)"
-                                             : ": missing W4A4 block tensors (blocks.0.attn.qkv_proj.q_weight)"));
+                             (cfg.is_nvfp4() ? ": missing NVFP4 block tensors (*.weight_scale_2)"
+                                             : ": missing W4A4 block tensors (*.q_weight)"));
   }
   std::vector<LayerPayload> views;
   views.reserve(specs.size());
-  for (const quant::LinearSpec& sp : specs) {
-    const std::string pfx = std::string(*pfx_opt) + sp.key;
-    views.push_back(cfg.is_nvfp4() ? inspect_nvfp4_layer(file, path, pfx, sp) : inspect_w4a4_layer(file, path, pfx, sp));
+  int quant_blocks = 0;
+  for (int b = 0; b < block_count; ++b) {
+    linear::Format blk_fmt = linear::Format::int8;
+    for (int j = 0; j < 4; ++j) {
+      const quant::LinearSpec& sp = specs[std::size_t(b) * 4 + j];
+      const std::string qpfx = std::string(*pfx_opt) + sp.key;
+      LayerPayload lp;
+      if (cfg.is_nvfp4() && file.has(qpfx + ".weight_scale_2")) {
+        lp = inspect_nvfp4_layer(file, path, qpfx, sp);
+      } else if (!cfg.is_nvfp4() && file.has(qpfx + ".q_weight")) {
+        lp = inspect_w4a4_layer(file, path, qpfx, sp);
+      } else if (const auto i8_pfx = find_int8_prefix(file, *pfx_opt, sp.key); i8_pfx) {
+        lp = inspect_int8_layer(file, *i8_pfx, sp);
+      } else {
+        throw std::runtime_error(path.string() + ": missing or unrecognized block tensors on " + sp.key);
+      }
+      if (j == 0) blk_fmt = lp.format;
+      else if (lp.format != blk_fmt)
+        throw std::runtime_error(path.string() + ": inconsistent linear formats inside blocks." + std::to_string(b));
+      views.push_back(lp);
+    }
+    if (blk_fmt != linear::Format::int8) ++quant_blocks;
   }
+  if (quant_blocks == 0) throw std::runtime_error(path.string() + ": checkpoint has zero 4-bit blocks");
   return views;
 }
 
@@ -283,7 +363,14 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
     }
   };
 
-  if (!cfg.is_nvfp4()) {
+  if (p.format == linear::Format::int8) {
+    linear::Weight out = detail::wrap_weight(out_mem, linear::Format::int8, sp.rows, sp.cols);
+    enqueue_codes(out.codes);
+    batch.push_back({out.scale, slice(p.scale)});
+    detail::upload_batch(l, batch);
+    return out;
+  }
+  if (p.format == linear::Format::int4) {
     linear::Weight out = linear::int4::place_weight(out_mem, sp.rows, sp.cols, p.rank, p.group_size);
     enqueue_codes(out.codes);
     batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
@@ -314,10 +401,12 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   return out;
 }
 
-void write_host_payload(SafetensorsStreamWriter& writer, quant::Format fmt, const LayerPayload& p) {
+void write_host_payload(SafetensorsStreamWriter& writer, const LayerPayload& p) {
   writer.write_host(p.weight.data(), p.weight.size());
   writer.write_host(p.scale.data(), p.scale.size());
-  if (fmt == quant::Format::nvfp4) {
+  if (p.format == linear::Format::int8) {
+    writer.write_host(k_convrot256_json.data(), k_convrot256_json.size());
+  } else if (p.format == linear::Format::nvfp4) {
     writer.write_host(p.scale2.data(), p.scale2.size());
     writer.write_host(p.smooth.data(), p.smooth.size());
     if (!p.lora_up.empty()) {
@@ -332,11 +421,19 @@ void write_host_payload(SafetensorsStreamWriter& writer, quant::Format fmt, cons
 }
 
 void append_layer_specs(const QuantConfig& cfg, std::span<const quant::LinearSpec> specs, std::vector<TensorSpec>& out) {
-  if (!cfg.is_nvfp4()) {
-    if (cfg.group_size != 64 && cfg.group_size != 128 && cfg.group_size != 256)
-      throw std::runtime_error("w4a4 writer: unsupported group_size " + std::to_string(cfg.group_size));
-    out.reserve(out.size() + specs.size() * 5);
-    for (const quant::LinearSpec& sp : specs) {
+  if (!cfg.is_nvfp4() && cfg.group_size != 64 && cfg.group_size != 128 && cfg.group_size != 256)
+    throw std::runtime_error("w4a4 writer: unsupported group_size " + std::to_string(cfg.group_size));
+  out.reserve(out.size() + specs.size() * 6);
+  for (const quant::LinearSpec& sp : specs) {
+    if (cfg.keep_int8(sp.block_idx)) {
+      const std::string base = std::string(detail::root) + sp.key;
+      out.push_back({base + ".weight", "I8", {sp.rows, sp.cols}, std::uint64_t(sp.rows) * sp.cols});
+      out.push_back({base + ".weight_scale", "F32", {sp.rows, 1}, std::uint64_t(sp.rows) * sizeof(float)});
+      out.push_back({base + ".comfy_quant", "U8", {static_cast<std::int64_t>(k_convrot256_json.size())},
+                     k_convrot256_json.size()});
+      continue;
+    }
+    if (!cfg.is_nvfp4()) {
       if (sp.cols % cfg.group_size != 0)
         throw std::runtime_error("w4a4 writer: k (" + std::to_string(sp.cols) + ") not divisible by group_size " +
                                  std::to_string(cfg.group_size));
@@ -347,22 +444,19 @@ void append_layer_specs(const QuantConfig& cfg, std::span<const quant::LinearSpe
       out.push_back({sp.key + ".lora_up", "BF16", {sp.rows, lr}, std::uint64_t(sp.rows) * lr * 2});
       out.push_back({sp.key + ".lora_down", "BF16", {lr, sp.cols}, std::uint64_t(lr) * sp.cols * 2});
       out.push_back({sp.key + ".smooth_scale", "BF16", {sp.cols}, std::uint64_t(sp.cols) * 2});
-    }
-    return;
-  }
-  out.reserve(out.size() + specs.size() * (cfg.max_rank > 0 ? 6 : 4));
-  for (const quant::LinearSpec& sp : specs) {
-    const std::string base = "model." + sp.full_key;
-    out.push_back({base + ".weight", "U8", {sp.rows, sp.cols / 2}, std::uint64_t(sp.rows) * (sp.cols / 2)});
-    out.push_back({base + ".weight_scale", "F8_E4M3", {sp.rows, sp.cols / linear::nvfp4::k_block_elems},
-                   std::uint64_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems)});
-    out.push_back({base + ".weight_scale_2", "F32", {1}, sizeof(float)});
-    out.push_back({base + ".smooth_scale", "BF16", {sp.cols}, std::uint64_t(sp.cols) * sizeof(bf16)});
-    if (cfg.max_rank > 0) {
-      out.push_back(
-          {base + ".lora_up", "BF16", {sp.rows, cfg.max_rank}, std::uint64_t(sp.rows) * cfg.max_rank * sizeof(bf16)});
-      out.push_back(
-          {base + ".lora_down", "BF16", {cfg.max_rank, sp.cols}, std::uint64_t(cfg.max_rank) * sp.cols * sizeof(bf16)});
+    } else {
+      const std::string base = "model." + sp.full_key;
+      out.push_back({base + ".weight", "U8", {sp.rows, sp.cols / 2}, std::uint64_t(sp.rows) * (sp.cols / 2)});
+      out.push_back({base + ".weight_scale", "F8_E4M3", {sp.rows, sp.cols / linear::nvfp4::k_block_elems},
+                     std::uint64_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems)});
+      out.push_back({base + ".weight_scale_2", "F32", {1}, sizeof(float)});
+      out.push_back({base + ".smooth_scale", "BF16", {sp.cols}, std::uint64_t(sp.cols) * sizeof(bf16)});
+      if (cfg.max_rank > 0) {
+        out.push_back(
+            {base + ".lora_up", "BF16", {sp.rows, cfg.max_rank}, std::uint64_t(sp.rows) * cfg.max_rank * sizeof(bf16)});
+        out.push_back(
+            {base + ".lora_down", "BF16", {cfg.max_rank, sp.cols}, std::uint64_t(cfg.max_rank) * sp.cols * sizeof(bf16)});
+      }
     }
   }
 }
@@ -370,48 +464,70 @@ void append_layer_specs(const QuantConfig& cfg, std::span<const quant::LinearSpe
 std::vector<std::pair<std::string, std::string>> build_metadata(const QuantConfig& cfg, bool self_contained,
                                                                 const std::filesystem::path& act_scales_path,
                                                                 std::string_view schema_tag) {
+  std::vector<std::pair<std::string, std::string>> meta;
   if (cfg.is_nvfp4()) {
-    return {{"format", "nvfp4"}, {"self_contained", self_contained ? "true" : "false"},
+    meta = {{"format", "nvfp4"}, {"self_contained", self_contained ? "true" : "false"},
             {"block_size", std::to_string(linear::nvfp4::k_block_elems)}, {"scale_dtype", "F8_E4M3"},
             {"hadamard", cfg.hadamard_label()}, {"svd_rank", std::to_string(cfg.max_rank)},
             {"calibration", std::string(cfg.cal_name)}, {"cache_tag", std::string(schema_tag)},
-            {"weight_scale_search", "awq_4over6"}, {"act_scales", act_scales_path.filename().string()}};
+            {"weight_scale_search", "awq_4over6"},
+            {"act_scales", cfg.use_hess ? "hessian_av" : act_scales_path.filename().string()}};
+  } else {
+    const auto& o = cfg.int4_opts;
+    const bool diag_gptq = !cfg.use_hess && o.diag_gptq && o.gamma > 0.f && cfg.group_size == 256;
+    meta = {
+        {"calibrator", cfg.use_hess ? "native_full_hessian_gptq" : (diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn")},
+        {"clip_w", cfg.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", o.clip_w))},
+        {"damping", std::format("{:.3g}", o.damping)}, {"diag_gptq", diag_gptq ? "true" : "false"},
+        {"format", self_contained ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1"}, {"gamma", std::format("{:.3g}", o.gamma)},
+        {"group_size", std::to_string(cfg.group_size)}, {"hadamard", "walsh"}, {"iters", std::to_string(o.iters)},
+        {"rank", std::to_string(cfg.max_rank)}, {"smooth_alpha", std::format("{:.3g}", o.alpha)},
+        {"smooth_stat", "rms"}, {"symmetric_7", "False"},
+    };
+    if (cfg.use_hess) meta.emplace_back("group_actorder", "true");
+    if (!cfg.use_hess && !act_scales_path.empty()) meta.emplace_back("act_scales", act_scales_path.filename().string());
+    if (cfg.use_hess) meta.emplace_back("act_scales", "hessian_av");
+    if (self_contained) meta.emplace_back("self_contained", "true");
   }
-  const auto& o = cfg.int4_opts;
-  const bool diag_gptq = !cfg.use_hess && o.diag_gptq && o.gamma > 0.f && cfg.group_size == 256;
-  std::vector<std::pair<std::string, std::string>> meta = {
-      {"calibrator", cfg.use_hess ? "native_full_hessian_gptq" : (diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn")},
-      {"clip_w", cfg.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", o.clip_w))},
-      {"damping", std::format("{:.3g}", o.damping)}, {"diag_gptq", diag_gptq ? "true" : "false"},
-      {"format", self_contained ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1"}, {"gamma", std::format("{:.3g}", o.gamma)},
-      {"group_size", std::to_string(cfg.group_size)}, {"hadamard", "walsh"}, {"iters", std::to_string(o.iters)},
-      {"rank", std::to_string(cfg.max_rank)}, {"smooth_alpha", std::format("{:.3g}", o.alpha)},
-      {"smooth_stat", "rms"}, {"symmetric_7", "False"},
-  };
-  if (cfg.use_hess) meta.emplace_back("group_actorder", "true");
-  if (!act_scales_path.empty()) meta.emplace_back("act_scales", act_scales_path.filename().string());
-  if (self_contained) meta.emplace_back("self_contained", "true");
+  if (cfg.use_hess) meta.emplace_back("av_lambda", std::format("{:.4g}", cfg.av_lambda));
+  if (cfg.keep_int8_mask != 0) meta.emplace_back("keep_int8_blocks", format_keep_int8_blocks(cfg.keep_int8_mask));
   return meta;
+}
+
+std::filesystem::path hessian_anchor_file(const std::filesystem::path& hess_dir) {
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(hess_dir / "video/manifest.json", ec) && !ec)
+    return hess_dir / "video/manifest.json";
+  return hess_dir / "manifest.json";
 }
 
 CachePlan resolve_cache_plan(const QuantConfig& cfg, const std::filesystem::path& checkpoint, const lora::Stack& stack,
                              const std::filesystem::path& act_scales_path, const W4A4LoadOptions& opts) {
+  const std::filesystem::path key_scales = cfg.use_hess ? hessian_anchor_file(opts.hessians_dir) : act_scales_path;
   if (!cfg.is_nvfp4()) {
+    std::string tag_override;
+    if (cfg.use_hess || cfg.keep_int8_mask != 0) {
+      const std::string hess_tag = cfg.use_hess ? quant::detail::hash_hessian_manifests(opts.hessians_dir) : std::string{};
+      tag_override = std::format("h3_w4a4_v5|g={}|r={}|hess={}|av_lam={:.4g}|keep_int8={}|", cfg.group_size,
+                                 cfg.max_rank, hess_tag, cfg.av_lambda, format_keep_int8_blocks(cfg.keep_int8_mask));
+    }
     const std::string key =
-        quant::build_cache_key(checkpoint, stack, act_scales_path, opts.adapter_overlay, {}, &cfg.int4_opts);
+        quant::build_cache_key(checkpoint, stack, key_scales, opts.adapter_overlay, tag_override, &cfg.int4_opts);
     return {key, linear::int4::default_cache_path(key), {}};
   }
   const std::string hess_tag = cfg.use_hess ? quant::detail::hash_hessian_manifests(opts.hessians_dir) : std::string{};
   const std::string schema_tag = cfg.nvfp4_schema_tag(hess_tag);
-  const std::string cal_key = cfg.use_hess ? (std::string(cfg.cal_name) + ":" + hess_tag) : std::string(cfg.cal_name);
-  const std::string key = quant::build_nvfp4_cache_key(checkpoint, stack, act_scales_path, opts.adapter_overlay,
+  std::string cal_key = cfg.use_hess ? std::format("{}:{}:{:.4g}", cfg.cal_name, hess_tag, cfg.av_lambda)
+                                     : std::string(cfg.cal_name);
+  if (cfg.keep_int8_mask != 0) cal_key += ":k8=" + format_keep_int8_blocks(cfg.keep_int8_mask);
+  const std::string key = quant::build_nvfp4_cache_key(checkpoint, stack, key_scales, opts.adapter_overlay,
                                                        cfg.hadamard, cfg.max_rank, k_nvfp4_cache_schema_version, cal_key);
   return {key, linear::int4::default_cache_path(key, "nvfp4"), schema_tag};
 }
 
 struct CalibSession {
   const QuantConfig& cfg;
-  Safetensors act_file;
+  std::optional<Safetensors> act_file;
   quant::LayerBounds bounds;
   bool populate_device = false;
   StagingBufs stage;
@@ -419,12 +535,14 @@ struct CalibSession {
   std::unique_ptr<linear::hessian_gptq::Engine> hess_eng;
   std::unique_ptr<linear::int4::Calibrator> int4_cal;
   bf16* d_x_rms = nullptr;
+  bf16* d_x_cal = nullptr;
   float* d_tri_f32 = nullptr;
   double* d_h_f64 = nullptr;
 
   CalibSession(const QuantConfig& c, const quant::LayerBounds& b, const std::filesystem::path& hess_dir,
                const std::filesystem::path& act_path, bool pop_dev)
-      : cfg(c), act_file(act_path), bounds(b), populate_device(pop_dev) {
+      : cfg(c), bounds(b), populate_device(pop_dev) {
+    if (!cfg.use_hess) act_file.emplace(act_path);
     if (cfg.is_nvfp4()) {
       if (!cfg.use_hess || populate_device) {
         stage.ws_bytes = std::size_t(b.max_rows) * (b.max_cols / linear::nvfp4::k_block_elems);
@@ -436,7 +554,7 @@ struct CalibSession {
       stage.sm_bytes = std::size_t(b.max_cols) * sizeof(bf16);
     }
     if (cfg.use_hess) {
-      hess_src = detail::HessianSource::open(hess_dir);
+      hess_src.emplace(detail::HessianSource::open(hess_dir));
       const int hr = cfg.is_nvfp4() ? std::max(cfg.max_rank, 32) : cfg.max_rank;
       hess_eng = std::make_unique<linear::hessian_gptq::Engine>(b.max_rows, b.max_cols, hr);
     } else if (!cfg.is_nvfp4()) {
@@ -449,7 +567,9 @@ struct CalibSession {
                         stage.total_bytes() + (std::size_t(384) << 20);
     if (hess_eng) {
       total += hess_eng->vram_bytes() + hessian::upper_tri_elems(bounds.max_cols) * sizeof(float) +
-               std::size_t(bounds.max_cols) * bounds.max_cols * sizeof(double) + (std::size_t(128) << 20);
+               std::size_t(bounds.max_cols) * bounds.max_cols * sizeof(double) +
+               round_up(std::size_t(k_max_act_sample_rows) * bounds.max_cols * sizeof(bf16), std::size_t(256)) +
+               (std::size_t(128) << 20);
     }
     return total;
   }
@@ -466,6 +586,8 @@ struct CalibSession {
     d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(bounds.max_cols) * sizeof(bf16), 256));
     stage.alloc(scratch);
     if (hess_eng) {
+      d_x_cal = static_cast<bf16*>(
+          scratch.alloc(std::size_t(k_max_act_sample_rows) * bounds.max_cols * sizeof(bf16), 256));
       d_tri_f32 = static_cast<float*>(scratch.alloc(hessian::upper_tri_elems(bounds.max_cols) * sizeof(float), 256));
       d_h_f64 = static_cast<double*>(scratch.alloc(std::size_t(bounds.max_cols) * bounds.max_cols * sizeof(double), 256));
     }
@@ -473,37 +595,103 @@ struct CalibSession {
 
   linear::Weight emit_host(detail::Load& l, const quant::LinearSpec& sp, const LayerPayload& payload, void* out_mem,
                            SafetensorsStreamWriter& writer) {
-    write_host_payload(writer, cfg.format, payload);
+    write_host_payload(writer, payload);
     return populate_device ? upload_layer(l, nullptr, cfg, sp, payload, stage, out_mem) : linear::Weight{};
+  }
+
+  linear::Weight emit_kept_int8(detail::Load& l, const lora::Linear& lin, const quant::LinearSpec& sp, void* out_mem,
+                                SafetensorsStreamWriter& writer) {
+    const linear::Format stored = detail::check_linear(l, lin);
+    const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
+    if (!is_patched && stored == linear::Format::int8) {
+      const std::string rel = detail::strip_diffusion_prefix(lin.key);
+      const detail::ResolvedTensor rw = detail::resolve_tensor(l, rel + ".weight");
+      const detail::ResolvedTensor rs = detail::resolve_tensor(l, rel + ".weight_scale");
+      if (!rw.swap_row_halves && !rs.swap_row_halves) {
+        const LayerPayload payload{linear::Format::int8, view_bytes(rw.file->at(rw.name)),
+                                   view_bytes(rs.file->at(rs.name)), {}, {}, {}, {}, 0, 256};
+        return emit_host(l, sp, payload, out_mem, writer);
+      }
+    }
+    detail::load_folded_fp32(l, lin);
+    const linear::Weight dev_w = detail::wrap_weight(out_mem, linear::Format::int8, sp.rows, sp.cols);
+    linear::quantize_weight(linear::Format::int8, l.values,
+                            is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt, dev_w,
+                            l.stream);
+    writer.write_dev(dev_w.codes, std::size_t(sp.rows) * sp.cols, l.stream);
+    writer.write_dev(dev_w.scale, std::size_t(sp.rows) * sizeof(float), l.stream);
+    writer.write_host(k_convrot256_json.data(), k_convrot256_json.size());
+    return dev_w;
   }
 
   linear::Weight calibrate_hessian(detail::Load& l, const quant::LinearSpec& sp, void* out_mem,
                                    SafetensorsStreamWriter& writer) {
-    const std::vector<float> tri = hess_src->load_tri(sp.key, sp.cols);
+    const auto [tri, x_rms] = hess_src->load_layer(sp.key, sp.cols, cfg.av_lambda, k_default_av_ratio_cap);
+    detail::upload(l, d_x_rms, x_rms.data(), x_rms.size() * sizeof(bf16));
     detail::upload(l, d_tri_f32, tri.data(), tri.size() * sizeof(float));
     hessian::unpack_upper_tri_f64_dev(d_tri_f32, d_h_f64, sp.cols, l.stream);
-    if (!cfg.is_nvfp4()) {
-      const linear::hessian_gptq::Int4Config hcfg{
-          .rank = sp.rank, .group_size = cfg.group_size, .outer_iters = cfg.int4_opts.iters,
-          .damping = cfg.int4_opts.damping, .smooth_alpha = cfg.int4_opts.alpha, .compute_baseline = false};
-      const auto res = hess_eng->calibrate_int4_layer(l.values, d_x_rms, d_h_f64, sp.rows, sp.cols, hcfg, l.stream);
-      return emit_host(l, sp, {vec_bytes(res.q_weight), vec_bytes(res.w_scale), {}, vec_bytes(res.smooth_scale),
-                               vec_bytes(res.lora_up), vec_bytes(res.lora_down), sp.rank, cfg.group_size}, out_mem, writer);
+
+    float smooth_alpha = cfg.is_nvfp4() ? 0.20f : cfg.int4_opts.alpha;
+    const detail::ActSamples samples = hess_src->load_act_samples(sp.key, sp.cols);
+    if (samples.m_vid > 0) {
+      detail::upload(l, d_x_cal, samples.rows.data(), samples.rows.size() * sizeof(bf16));
+      if (cfg.is_nvfp4()) {
+        static constexpr std::array<float, 5> k_nv_alphas = {0.0f, 0.10f, 0.20f, 0.30f, 0.40f};
+        smooth_alpha = hess_eng
+                           ->search_smooth_alpha(l.values, d_x_rms, d_x_cal, samples.m_vid, samples.m_aud, cfg.av_lambda,
+                                                 sp.rows, sp.cols, linear::hessian_gptq::ActQuant::nvfp4, k_nv_alphas,
+                                                 0.25f, 4.0f, l.stream, cfg.hadamard == linear::nvfp4::k_block_elems)
+                           .best_alpha;
+      } else {
+        static constexpr std::array<float, 4> k_i4_alphas = {0.20f, 0.30f, 0.40f, 0.50f};
+        smooth_alpha = hess_eng
+                           ->search_smooth_alpha(l.values, d_x_rms, d_x_cal, samples.m_vid, samples.m_aud, cfg.av_lambda,
+                                                 sp.rows, sp.cols, linear::hessian_gptq::ActQuant::int8_h256,
+                                                 k_i4_alphas, 0.125f, 16.0f, l.stream)
+                           .best_alpha;
+      }
     }
-    const linear::hessian_gptq::Nvfp4Config hcfg{
-        .rank = cfg.max_rank, .outer_iters = cfg.max_rank > 0 ? 2 : 1, .damping = 0.01, .smooth_alpha = 0.5f,
-        .use_smooth = true, .hadamard16 = (cfg.hadamard == linear::nvfp4::k_block_elems),
-        .group_actorder = true, .compute_baseline = false};
+
+    if (!cfg.is_nvfp4()) {
+      const linear::hessian_gptq::Int4Config hcfg{.rank = sp.rank,
+                                                  .group_size = cfg.group_size,
+                                                  .outer_iters = cfg.int4_opts.iters,
+                                                  .damping = cfg.int4_opts.damping,
+                                                  .smooth_alpha = smooth_alpha,
+                                                  .smooth_min = 0.125f,
+                                                  .smooth_max = 16.0f,
+                                                  .compute_baseline = false};
+      const auto res = hess_eng->calibrate_int4_layer(l.values, d_x_rms, d_h_f64, sp.rows, sp.cols, hcfg, l.stream);
+      return emit_host(l, sp,
+                       {linear::Format::int4, vec_bytes(res.q_weight), vec_bytes(res.w_scale), {},
+                        vec_bytes(res.smooth_scale), vec_bytes(res.lora_up), vec_bytes(res.lora_down), sp.rank,
+                        cfg.group_size},
+                       out_mem, writer);
+    }
+    const linear::hessian_gptq::Nvfp4Config hcfg{.rank = cfg.max_rank,
+                                                 .outer_iters = cfg.max_rank > 0 ? 2 : 1,
+                                                 .damping = 0.01,
+                                                 .smooth_alpha = smooth_alpha,
+                                                 .smooth_min = 0.25f,
+                                                 .smooth_max = 4.0f,
+                                                 .use_smooth = true,
+                                                 .hadamard16 = (cfg.hadamard == linear::nvfp4::k_block_elems),
+                                                 .group_actorder = true,
+                                                 .compute_baseline = false};
     const auto res = hess_eng->calibrate_nvfp4_layer(l.values, d_x_rms, d_h_f64, sp.rows, sp.cols, hcfg, l.stream);
-    return emit_host(l, sp, {vec_bytes(res.q_weight), vec_bytes(res.block_scale),
-                             std::as_bytes(std::span<const float>(&res.global_scale, 1)), vec_bytes(res.smooth_scale),
-                             cfg.max_rank > 0 ? vec_bytes(res.lora_up) : std::span<const std::byte>{},
-                             cfg.max_rank > 0 ? vec_bytes(res.lora_down) : std::span<const std::byte>{}, cfg.max_rank,
-                             linear::nvfp4::k_block_elems}, out_mem, writer);
+    return emit_host(l, sp,
+                     {linear::Format::nvfp4, vec_bytes(res.q_weight), vec_bytes(res.block_scale),
+                      std::as_bytes(std::span<const float>(&res.global_scale, 1)), vec_bytes(res.smooth_scale),
+                      cfg.max_rank > 0 ? vec_bytes(res.lora_up) : std::span<const std::byte>{},
+                      cfg.max_rank > 0 ? vec_bytes(res.lora_down) : std::span<const std::byte>{}, cfg.max_rank,
+                      linear::nvfp4::k_block_elems},
+                     out_mem, writer);
   }
 
   linear::Weight calibrate_fast(detail::Load& l, const quant::LinearSpec& sp, int layer_idx, void* out_mem,
                                 SafetensorsStreamWriter& writer) {
+    const TensorView& act_v = expect_tensor(*act_file, sp.key, Dtype::bf16, {sp.cols});
+    detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
     if (!cfg.is_nvfp4()) {
       const int lr = sp.rank > 0 ? sp.rank : cfg.max_rank;
       linear::Weight out = linear::int4::place_weight(out_mem, sp.rows, sp.cols, lr, cfg.group_size);
@@ -532,9 +720,8 @@ struct CalibSession {
 
   linear::Weight run_layer(detail::Load& l, const lora::Linear& lin, const quant::LinearSpec& sp, int layer_idx,
                            void* out_mem, SafetensorsStreamWriter& writer) {
+    if (cfg.keep_int8(sp.block_idx)) return emit_kept_int8(l, lin, sp, out_mem, writer);
     detail::load_folded_fp32(l, lin);
-    const TensorView& act_v = expect_tensor(act_file, sp.key, Dtype::bf16, {sp.cols});
-    detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
     return hess_eng ? calibrate_hessian(l, sp, out_mem, writer) : calibrate_fast(l, sp, layer_idx, out_mem, writer);
   }
 };
@@ -548,8 +735,11 @@ std::optional<OpenedCache> try_open_cache(QuantConfig& cfg, const CachePlan& cac
                                           std::span<const quant::LinearSpec> specs) {
   std::optional<Safetensors> file = [&]() -> std::optional<Safetensors> {
     if (cfg.is_nvfp4()) {
-      return quant::try_open_nvfp4_cache(cache.path, cfg.hadamard, cache.schema_tag,
-                                         specs.size() * (cfg.max_rank > 0 ? 6 : 4), k_h3_probe_layer, k_h3_roots);
+      std::size_t expected = 0;
+      for (const quant::LinearSpec& sp : specs)
+        expected += cfg.keep_int8(sp.block_idx) ? 3u : (cfg.max_rank > 0 ? 6u : 4u);
+      return quant::try_open_nvfp4_cache(cache.path, cfg.hadamard, cache.schema_tag, expected,
+                                         cfg.first_quant_probe_layer(), k_h3_roots);
     }
     if (!std::filesystem::exists(cache.path)) return std::nullopt;
     try {
@@ -580,9 +770,10 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
                     std::string_view cache_key, std::size_t expected_branch_bytes, std::size_t branch_non_block_bytes) {
   StagingBufs stage;
   for (const LayerPayload& v : views) {
+    if (v.format == linear::Format::int8) continue;
     stage.ws_bytes = std::max(stage.ws_bytes, v.scale.size());
     stage.ld_bytes = std::max(stage.ld_bytes, v.lora_down.size());
-    if (!cfg.is_nvfp4()) stage.sm_bytes = std::max(stage.sm_bytes, v.smooth.size());
+    if (v.format == linear::Format::int4) stage.sm_bytes = std::max(stage.sm_bytes, v.smooth.size());
   }
   const std::size_t adaln_fold_bytes =
       adaln_factor_bytes > 0 ? (adaln_value_bytes + adaln_stage_bytes + adaln_factor_bytes + k_fold_gemm_scratch_bytes) : 0;
@@ -594,7 +785,8 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
       model, l, scratch, effective_budget_bytes, tmp_bytes,
       [&](int i, int j) {
         const std::size_t idx = std::size_t(i) * 4 + j;
-        return layer_weight_bytes(cfg, specs[idx], views[idx].rank, views[idx].group_size, !views[idx].smooth.empty());
+        return layer_weight_bytes(specs[idx], views[idx].format, views[idx].rank, views[idx].group_size,
+                                  !views[idx].smooth.empty());
       },
       [&](int) {
         stage.alloc(scratch);
@@ -616,7 +808,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
           l.block_host_copies = &host_copies;
           l.block_d2h_ranges = &d2h_ranges;
         }
-        const std::size_t lbytes = layer_weight_bytes(cfg, specs[idx], v.rank, v.group_size, !v.smooth.empty());
+        const std::size_t lbytes = layer_weight_bytes(specs[idx], v.format, v.rank, v.group_size, !v.smooth.empty());
         void* out_mem = l.alloc(lbytes);
         const ByteSource code_src = src_owner->slice(v.weight.data(), v.weight.size());
         const bool borrow_codes = l.block_stage && l.block_borrow && code_src.file != nullptr;
@@ -640,6 +832,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
         return out;
       },
       [&](int i) {
+        model.weights.blocks[i].format = views[std::size_t(i) * 4].format;
         report_progress(opts.on_calibrate, cfg.tag, "loading", i + 1, block_count, t_load_start, progress_label, false);
       },
       false, false, expected_branch_bytes, branch_non_block_bytes);
@@ -691,14 +884,27 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
     basis_export = basis::prepare_export(*basis_src->file, basis_src->path, active, basis_src->strength, detail::root);
     prefix.specs.insert(prefix.specs.end(), basis_export.specs.begin(), basis_export.specs.end());
   }
-  const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
-  const std::filesystem::path act_scales_path = quant::resolve_act_scales(
-      opts.act_scales, checkpoint, h3_act_scales_spec(detail::is_image_checkpoint(file, l)), nullptr, model_roots);
-
   QuantConfig cfg = QuantConfig::make(format, opts);
+  const std::uint64_t all_blocks_mask = (std::uint64_t(1) << block_count) - 1;
+  if ((cfg.keep_int8_mask & all_blocks_mask) == all_blocks_mask)
+    throw std::runtime_error("tela quantize: --keep-int8-blocks cannot keep all " + std::to_string(block_count) +
+                             " blocks in INT8");
+  const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
+  const std::filesystem::path act_scales_path =
+      cfg.use_hess ? std::filesystem::path{}
+                   : quant::resolve_act_scales(opts.act_scales, checkpoint,
+                                               h3_act_scales_spec(detail::is_image_checkpoint(file, l)), nullptr,
+                                               model_roots);
+
   const auto specs = build_block_specs(h3_lin.block_gemms(), cfg);
   append_layer_specs(cfg, specs, prefix.specs);
-  const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(opts.hessians_dir.filename().string()) : std::string{};
+  const auto leaf_name = [](const std::filesystem::path& p) -> std::string {
+    if (p.empty()) return {};
+    const std::filesystem::path n = p.lexically_normal();
+    const std::string f = n.filename().string();
+    return !f.empty() ? f : n.parent_path().filename().string();
+  };
+  const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(leaf_name(opts.hessians_dir)) : std::string{};
   auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
@@ -707,9 +913,12 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
 
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, false);
   std::size_t max_out_bytes = prefix.max_ref_bf16_bytes;
-  if (!cfg.use_hess) {
-    for (const quant::LinearSpec& sp : specs)
-      max_out_bytes = std::max(max_out_bytes, layer_weight_bytes(cfg, sp, sp.rank, cfg.group_size, true));
+  for (const quant::LinearSpec& sp : specs) {
+    if (cfg.keep_int8(sp.block_idx))
+      max_out_bytes = std::max(max_out_bytes, linear::weight_bytes(linear::Format::int8, sp.rows, sp.cols));
+    else if (!cfg.use_hess)
+      max_out_bytes = std::max(max_out_bytes, layer_weight_bytes(sp, cfg.block_format(sp.block_idx), sp.rank,
+                                                                 cfg.group_size, true));
   }
   Heap scratch;
   session.bind_scratch(l, scratch, prefix.max_value_bytes, prefix.max_stage_bytes, prefix.max_factor_bytes);
@@ -749,8 +958,60 @@ std::vector<std::string> verbatim_non_block_rel_names() {
 
 }
 
+std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks) {
+  if (max_blocks <= 0 || max_blocks > 64)
+    throw std::invalid_argument("keep-int8-blocks: max_blocks must be in [1, 64]");
+  const std::string_view trimmed = parse::trim(value);
+  const std::string low = parse::ascii_lower(trimmed);
+  if (trimmed.empty() || low == "none" || low == "off") return 0;
+  std::uint64_t mask = 0;
+  for (const std::string_view raw_tok : parse::split(trimmed, ',')) {
+    const std::string_view tok = parse::trim(raw_tok);
+    if (tok.empty()) parse::fail("keep-int8-blocks", value, "empty block index");
+    if (tok.front() == '-') parse::fail("keep-int8-blocks", value, "block index must be >= 0");
+    int lo = 0, hi = 0;
+    const std::size_t dots = tok.find("..");
+    const std::size_t dash = (dots == std::string_view::npos) ? tok.find('-') : std::string_view::npos;
+    if (dots != std::string_view::npos) {
+      if (tok.find("..", dots + 2) != std::string_view::npos || tok.find('-') != std::string_view::npos)
+        parse::fail("keep-int8-blocks", value, "invalid block range");
+      lo = parse::number<int>("keep-int8-blocks", value, parse::trim(tok.substr(0, dots)));
+      hi = parse::number<int>("keep-int8-blocks", value, parse::trim(tok.substr(dots + 2)));
+    } else if (dash != std::string_view::npos) {
+      if (tok.find('-', dash + 1) != std::string_view::npos)
+        parse::fail("keep-int8-blocks", value, "invalid block range");
+      lo = parse::number<int>("keep-int8-blocks", value, parse::trim(tok.substr(0, dash)));
+      hi = parse::number<int>("keep-int8-blocks", value, parse::trim(tok.substr(dash + 1)));
+    } else {
+      lo = hi = parse::number<int>("keep-int8-blocks", value, tok);
+    }
+    if (lo > hi) parse::fail("keep-int8-blocks", value, "block range must satisfy start <= end");
+    if (lo < 0 || hi >= max_blocks)
+      parse::fail("keep-int8-blocks", value, "block index must be in [0, " + std::to_string(max_blocks - 1) + "]");
+    for (int b = lo; b <= hi; ++b) mask |= (std::uint64_t(1) << b);
+  }
+  return mask;
+}
+
+std::string format_keep_int8_blocks(std::uint64_t mask, int max_blocks) {
+  std::string out;
+  int b = 0;
+  while (b < max_blocks && b < 64) {
+    if (((mask >> b) & 1ull) == 0) {
+      ++b;
+      continue;
+    }
+    int e = b;
+    while (e + 1 < max_blocks && e + 1 < 64 && (((mask >> (e + 1)) & 1ull) != 0)) ++e;
+    if (!out.empty()) out += ',';
+    out += (e > b) ? (std::to_string(b) + "-" + std::to_string(e)) : std::to_string(b);
+    b = e + 1;
+  }
+  return out;
+}
+
 bool has_w4a4_blocks(const Safetensors& file) {
-  return quant::has_quant_blocks(file, quant::Format::w4a4, k_h3_probe_layer, k_h3_roots);
+  return detect_h3_quant_prefix(file, quant::Format::w4a4).has_value();
 }
 
 bool is_self_contained_w4a4(const Safetensors& file) {
@@ -758,7 +1019,7 @@ bool is_self_contained_w4a4(const Safetensors& file) {
 }
 
 bool has_nvfp4_blocks(const Safetensors& file) {
-  return quant::has_quant_blocks(file, quant::Format::nvfp4, k_h3_probe_layer, k_h3_roots);
+  return detect_h3_quant_prefix(file, quant::Format::nvfp4).has_value();
 }
 
 bool is_self_contained_nvfp4(const Safetensors& file) {
@@ -782,6 +1043,7 @@ namespace detail {
 HessianSource HessianSource::open(const std::filesystem::path& dir) {
   namespace fs = std::filesystem;
   HessianSource src;
+  src.root_dir = dir;
   std::error_code ec;
   if (fs::is_regular_file(dir / "manifest.json", ec) && !ec) {
     src.video_dir = dir;
@@ -798,10 +1060,40 @@ HessianSource HessianSource::open(const std::filesystem::path& dir) {
     for (const auto& e : hessian::read_manifest(src.audio_dir))
       src.audio_entries.emplace(strip_diffusion_prefix(e.name), e);
   }
+  if (fs::is_regular_file(src.video_dir / "act_samples.safetensors", ec) && !ec)
+    src.video_samples.emplace(src.video_dir / "act_samples.safetensors");
+  if (!src.audio_dir.empty() && fs::is_regular_file(src.audio_dir / "act_samples.safetensors", ec) && !ec)
+    src.audio_samples.emplace(src.audio_dir / "act_samples.safetensors");
+  if (!src.video_samples && fs::is_regular_file(dir / "act_samples.safetensors", ec) && !ec)
+    src.combined_samples.emplace(dir / "act_samples.safetensors");
   return src;
 }
 
-std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int expected_dim) const {
+namespace {
+
+std::vector<double> upper_tri_diag(std::span<const float> tri, int dim) {
+  std::vector<double> diag(std::size_t(dim), 0.0);
+  std::size_t off = 0;
+  for (int r = 0; r < dim; ++r) {
+    diag[std::size_t(r)] = std::max(static_cast<double>(tri[off]), 0.0);
+    off += static_cast<std::size_t>(dim - r);
+  }
+  return diag;
+}
+
+const TensorView* find_sample_view(const std::optional<Safetensors>& st, const std::string& key) {
+  if (!st) return nullptr;
+  if (st->has(key)) return &st->at(key);
+  const std::string pfx = "diffusion_model." + key;
+  if (st->has(pfx)) return &st->at(pfx);
+  return nullptr;
+}
+
+}
+
+std::pair<std::vector<float>, std::vector<__nv_bfloat16>> HessianSource::load_layer(
+    std::string_view layer_prefix, int expected_dim, float av_lambda, float ratio_cap,
+    hessian::AvScaleMode mode) const {
   const std::string key(layer_prefix);
   const auto vit = video_entries.find(key);
   if (vit == video_entries.end())
@@ -811,14 +1103,55 @@ std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int ex
                              ", expected " + std::to_string(expected_dim) + ")");
   }
   std::vector<float> v_tri = hessian::load_upper_tri(video_dir, vit->second);
+  const std::vector<double> diag_v = upper_tri_diag(v_tri, expected_dim);
   if (const auto ait = audio_entries.find(key); ait != audio_entries.end() && ait->second.dim == expected_dim) {
-    constexpr float k_av_hessian_lambda = 0.15f;
+    const float lam = std::max(av_lambda, 0.0f);
+    const float beta = lam / (1.0f + lam);
     const std::vector<float> a_tri = hessian::load_upper_tri(audio_dir, ait->second);
+    const std::vector<double> diag_a = upper_tri_diag(a_tri, expected_dim);
     std::vector<float> blended;
-    hessian::blend_audio_video_hessian(v_tri, a_tri, expected_dim, k_av_hessian_lambda, blended, true);
-    return blended;
+    hessian::blend_audio_video_hessian(v_tri, a_tri, expected_dim, lam, blended, true);
+    return {std::move(blended), hessian::build_av_act_scales(diag_v, diag_a, beta, ratio_cap, mode)};
   }
-  return v_tri;
+  std::vector<__nv_bfloat16> scales(static_cast<std::size_t>(expected_dim));
+  for (int c = 0; c < expected_dim; ++c)
+    scales[std::size_t(c)] = __float2bfloat16_rn(static_cast<float>(std::sqrt(std::max(diag_v[std::size_t(c)], 1e-12))));
+  return {std::move(v_tri), std::move(scales)};
+}
+
+std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int expected_dim, float av_lambda) const {
+  return load_layer(layer_prefix, expected_dim, av_lambda).first;
+}
+
+std::vector<__nv_bfloat16> HessianSource::load_av_act_scales(std::string_view layer_prefix, int expected_dim,
+                                                             float av_lambda, float ratio_cap,
+                                                             hessian::AvScaleMode mode) const {
+  return load_layer(layer_prefix, expected_dim, av_lambda, ratio_cap, mode).second;
+}
+
+ActSamples HessianSource::load_act_samples(std::string_view layer_prefix, int expected_dim) const {
+  const std::string key(layer_prefix);
+  ActSamples out;
+  auto append_view = [&](const TensorView* tv, int cap_rows) -> int {
+    if (!tv || tv->dtype != Dtype::bf16 || tv->shape.size() != 2 || tv->shape[1] != expected_dim || cap_rows <= 0)
+      return 0;
+    const int take = std::min(static_cast<int>(tv->shape[0]), cap_rows);
+    if (take <= 0) return 0;
+    const std::size_t elems = std::size_t(take) * expected_dim;
+    const std::size_t prev = out.rows.size();
+    out.rows.resize(prev + elems);
+    std::memcpy(out.rows.data() + prev, tv->data, elems * sizeof(__nv_bfloat16));
+    return take;
+  };
+  if (const TensorView* vv = find_sample_view(video_samples, key); vv) {
+    const TensorView* av = find_sample_view(audio_samples, key);
+    const int v_cap = av ? (k_max_act_sample_rows / 2) : k_max_act_sample_rows;
+    out.m_vid = append_view(vv, v_cap);
+    if (av) out.m_aud = append_view(av, k_max_act_sample_rows - out.m_vid);
+    return out;
+  }
+  out.m_vid = append_view(find_sample_view(combined_samples, key), k_max_act_sample_rows);
+  return out;
 }
 
 ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool inspect_blocks) {
@@ -964,12 +1297,17 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
                            t_load_start, cfg.is_nvfp4() ? "loaded" : "self-contained", {}, expected_branch_bytes,
                            branch_non_block_bytes);
   }
+  const std::uint64_t all_blocks_mask = (std::uint64_t(1) << block_count) - 1;
+  if ((cfg.keep_int8_mask & all_blocks_mask) == all_blocks_mask)
+    throw std::runtime_error("keep-int8-blocks cannot keep all " + std::to_string(block_count) + " blocks in INT8");
 
   const auto t_cal = Clock::now();
   const bool is_image_model = !model.weights.has_audio && model.weights.head.pdd_steps > 1;
   const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
   const std::filesystem::path act_scales_path =
-      quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model), nullptr, model_roots);
+      cfg.use_hess ? std::filesystem::path{}
+                   : quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model),
+                                               nullptr, model_roots);
   const CachePlan cache = resolve_cache_plan(cfg, checkpoint, l.stack, act_scales_path, opts);
   quant::sweep_stale_temps(cache.path.parent_path(), cfg.tag);
 
@@ -990,18 +1328,19 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
       session.scratch_bytes(blk_value_bytes + blk_stage_bytes + blk_factor_bytes + fold_gemm_bytes),
       [&](int i, int j) {
         const quant::LinearSpec& sp = specs[std::size_t(i) * 4 + j];
-        return layer_weight_bytes(cfg, sp, sp.rank, cfg.group_size, true);
+        return layer_weight_bytes(sp, cfg.block_format(i), sp.rank, cfg.group_size, true);
       },
       [&](int r) {
         if (!opts.on_calibrate) log_cache_miss(cfg, cache.key, r);
         session.bind_scratch(l, scratch, blk_value_bytes, blk_stage_bytes, blk_factor_bytes);
       },
-      [&](int, int, std::size_t idx) {
+      [&](int i, int, std::size_t idx) {
         const quant::LinearSpec& sp = specs[idx];
-        void* out_mem = l.alloc(layer_weight_bytes(cfg, sp, sp.rank, cfg.group_size, true));
+        void* out_mem = l.alloc(layer_weight_bytes(sp, cfg.block_format(i), sp.rank, cfg.group_size, true));
         return session.run_layer(l, blk_gemms[idx], sp, static_cast<int>(idx), out_mem, writer);
       },
       [&](int i) {
+        model.weights.blocks[i].format = cfg.block_format(i);
         report_progress(opts.on_calibrate, cfg.tag, "calibrating", i + 1, block_count, t_cal, cache.key, true);
       },
       false, false, expected_branch_bytes, branch_non_block_bytes);

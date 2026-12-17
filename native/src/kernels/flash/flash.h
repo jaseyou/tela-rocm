@@ -90,8 +90,8 @@ struct Args {
     prefix_stride = stride;
     return *this;
   }
-  Args& logit_bias(const float* rows, int r0, int r1) noexcept {
-    key_bias = rows;
+  Args& logit_bias(const float* bias_rows, int r0, int r1) noexcept {
+    key_bias = bias_rows;
     bias_row0 = r0;
     bias_row1 = r1;
     return *this;

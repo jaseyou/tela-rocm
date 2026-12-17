@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -36,7 +37,8 @@ inline Stats stats_of(const Trace& trace) {
     stats.max_celsius = std::max(stats.max_celsius, s.celsius);
     if (s.used_mib) stats.peak_mib = std::max(stats.peak_mib.value_or(0), *s.used_mib);
   }
-  stats.mean_mhz /= trace.samples.size();
+  stats.mean_mhz = trace.samples.empty() ? std::numeric_limits<double>::quiet_NaN()
+                                         : stats.mean_mhz / double(trace.samples.size());
   return stats;
 }
 

@@ -92,6 +92,10 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                              .string();
   const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
   const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
+  const std::string lu_path = write_st(tmp.dir / "lu.safetensors", {"conv_in.weight", "conv_out.weight"});
+  const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
+  const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
+  const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";
 
   struct Case {
     const char* name;
@@ -125,6 +129,12 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
       {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
       {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"latent-upscaler upscale_only + canvas+mask", {lu_up, canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler upscale_only + facefix", {lu_up, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + canvas", {lu_split, canvas}, "latent-upscaler"},
+      {"latent-upscaler refine + canvas+mask", {lu_refine, canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
+      {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
       {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},

@@ -41,6 +41,10 @@ struct AdaptiveBoundary {
     const std::size_t headroom = os::host_pin_headroom_bytes();
     if (!h_step1 || h_step1->size() < boundary_bytes) h_step1 = try_pin(boundary_bytes, headroom);
     if (!h_step2 || h_step2->size() < boundary_bytes) h_step2 = try_pin(boundary_bytes, headroom);
+    if (!h_step1 || !h_step2) {
+      release();
+      return;
+    }
     bytes = copy_bytes;
   }
 };
@@ -135,6 +139,34 @@ int step_reuse_max_blocks(const Settings& settings, int blocks) {
   return std::min(base, blocks);
 }
 
+struct ReusePlan {
+  int eff_max = 0, depth = 0;
+  bool have_ab = false, is_store = false, is_load = false;
+};
+
+ReusePlan resolve_reuse(const Settings& settings, const Position& at, const ReuseCache* cache,
+                        const AdaptiveBoundary* ab) {
+  const int reusable = at.layout ? (at.layout->rows - reusable_begin(*at.layout)) : 0;
+  const int max_blocks = at.layout ? reuse_max_blocks(settings, *at.layout, at.blocks) : 0;
+  if (reusable <= 0 || max_blocks <= 0) return {};
+  const bool ref_active = ref_cache_active(settings, *at.layout);
+  const int eff_max = cache ? cached_reuse_blocks(cache, reusable, max_blocks) : max_blocks;
+  const bool have_ab =
+      !cache || (!ref_active && settings.reuse_adaptive && ab && ab->bytes > 0 && ab->h_step1 && ab->h_step2);
+  const int depth = effective_reuse_depth(settings, at, eff_max, have_ab);
+  const bool is_store =
+      ref_active ? ref_cache_is_full_step(settings, at.step, at.steps) : (at.step == settings.reuse_anchor);
+  const bool is_load = depth > 0 && (ref_active ? !is_store : (at.step > settings.reuse_anchor));
+  return {eff_max, depth, have_ab, is_store, is_load};
+}
+
+attn::Rows rows_for(const plan::Layout& layout, int block, const ReusePlan& p) {
+  if (p.depth <= 0 || block >= p.depth) return {layout.rows, attn::Reuse::none};
+  if (p.is_store) return {layout.rows, attn::Reuse::store};
+  if (p.is_load) return {reusable_begin(layout), attn::Reuse::load};
+  return {layout.rows, attn::Reuse::none};
+}
+
 }
 
 Resources::Resources() = default;
@@ -225,19 +257,16 @@ int reuse_blocks_for_step(const Settings& settings, const Position& at) {
   return reuse_blocks_for_step(settings, at.step, at.steps, at.blocks);
 }
 
+int effective_reuse_depth(const Settings& settings, const Position& at, int cached_blocks, bool have_ab) {
+  if (!at.layout || cached_blocks <= 0 || at.layout->rows <= reusable_begin(*at.layout)) return 0;
+  int depth = std::min(reuse_blocks_for_step(settings, at), cached_blocks);
+  if (!ref_cache_active(settings, *at.layout) && settings.reuse_adaptive && !have_ab && depth > 0)
+    depth = cached_blocks;
+  return depth;
+}
+
 attn::Rows decide_rows(const Settings& settings, const Position& at) {
-  const plan::Layout& layout = *at.layout;
-  const int tail = reusable_begin(layout);
-  if (ref_cache_active(settings, layout)) {
-    if (at.block >= at.blocks || tail >= layout.rows) return {layout.rows, attn::Reuse::none};
-    return ref_cache_is_full_step(settings, at.step, at.steps) ? attn::Rows{layout.rows, attn::Reuse::store}
-                                                               : attn::Rows{tail, attn::Reuse::load};
-  }
-  const int depth = reuse_blocks_for_step(settings, at.step, at.steps, at.blocks);
-  if (depth <= 0 || at.block >= depth || tail >= layout.rows || at.step < settings.reuse_anchor)
-    return {layout.rows, attn::Reuse::none};
-  return at.step == settings.reuse_anchor ? attn::Rows{layout.rows, attn::Reuse::store}
-                                          : attn::Rows{tail, attn::Reuse::load};
+  return rows_for(*at.layout, at.block, resolve_reuse(settings, at, nullptr, nullptr));
 }
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
@@ -342,44 +371,30 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void*, __nv_bfloat16* h,
                        cudaStream_t stream) {
-  attn::Rows rows = decide_rows(settings, at);
-  const bool ref_active = ref_cache_active(settings, *at.layout);
-  const int max_blocks = reuse_max_blocks(settings, *at.layout, at.blocks);
-  if (max_blocks <= 0 || !resources.cache) return rows;
-  const int tail = reusable_begin(*at.layout), reusable = at.layout->rows - tail;
-  if (reusable <= 0) return rows;
+  const ReusePlan p = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get());
+  const attn::Rows rows = rows_for(*at.layout, at.block, p);
+  if (!resources.cache || p.eff_max <= 0) return rows;
 
-  const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, max_blocks);
   const auto& ab = resources.adaptive_boundaries;
-  const bool use_ab = !ref_active && settings.reuse_adaptive;
-  const bool have_ab = use_ab && ab && ab->bytes > 0;
-  int depth = std::min(reuse_blocks_for_step(settings, at), eff_max);
-  if (use_ab && !have_ab && depth > 0) depth = eff_max;
-  if (eff_max <= 0 || depth <= 0 || at.block >= depth) rows = {at.layout->rows, attn::Reuse::none};
-  if (eff_max <= 0) return rows;
-
-  __nv_bfloat16* h_tail = h ? h + std::size_t(tail) * std::size_t(resources.cache->hidden()) : nullptr;
+  __nv_bfloat16* h_tail =
+      h ? h + std::size_t(reusable_begin(*at.layout)) * std::size_t(resources.cache->hidden()) : nullptr;
   const int b_step1 = scaled_blocks(k_adaptive_step1_ratio, at.blocks);
   const int b_step2 = scaled_blocks(k_adaptive_step2_ratio, at.blocks);
   auto boundary_buf = [&](int b) -> void* {
-    if (!have_ab || b >= eff_max) return nullptr;
+    if (!p.have_ab || b >= p.eff_max) return nullptr;
     return b == b_step1 ? ab->h_step1->data() : (b == b_step2 ? ab->h_step2->data() : nullptr);
   };
-  const bool is_store_step =
-      ref_active ? ref_cache_is_full_step(settings, at.step, at.steps) : (at.step == settings.reuse_anchor);
-  const bool is_load_step =
-      ref_active ? (!is_store_step && depth > 0) : (at.step > settings.reuse_anchor && depth > 0);
-  if (is_store_step && h_tail) {
+  if (p.is_store && h_tail) {
     if (void* dst = boundary_buf(at.block))
       CUDA_CHECK(cudaMemcpyAsync(dst, h_tail, ab->bytes, cudaMemcpyDeviceToHost, stream));
-    if (at.block == eff_max) resources.cache->store_boundary(h_tail, stream);
-  } else if (is_load_step) {
+    if (at.block == p.eff_max) resources.cache->store_boundary(h_tail, stream);
+  } else if (p.is_load) {
     if (at.block == 0) {
       resources.cache->begin_load_step(stream);
-    } else if (at.block == depth && h_tail) {
-      if (void* src = boundary_buf(depth))
+    } else if (at.block == p.depth && h_tail) {
+      if (void* src = boundary_buf(p.depth))
         CUDA_CHECK(cudaMemcpyAsync(h_tail, src, ab->bytes, cudaMemcpyHostToDevice, stream));
-      else if (depth == eff_max)
+      else if (p.depth == p.eff_max)
         resources.cache->load_boundary(h_tail, stream);
     }
   }
@@ -395,14 +410,11 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
     resources.cache->commit_store(at.block, stream);
   } else if (rows.reuse == attn::Reuse::load) {
     if (!resources.cache) throw std::runtime_error("plan::make: reuse load without an open ReuseCache");
-    const int reusable = at.layout->rows - reusable_begin(*at.layout);
-    const int eff_depth = std::min(reuse_blocks_for_step(settings, at),
-                                   cached_reuse_blocks(resources.cache.get(), reusable,
-                                                       reuse_max_blocks(settings, *at.layout, at.blocks)));
+    const int depth = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get()).depth;
     const __nv_bfloat16* slot = resources.cache->acquire_load(at.block, stream);
     attn::fill_reuse_qkv(attn::source(args, rows.active_rows), rows.active_rows, args.rows, args.heads, slot,
                          const_cast<__nv_bfloat16*>(args.qkv), stream);
-    resources.cache->release_load(at.block, stream, at.block + 1 < eff_depth);
+    resources.cache->release_load(at.block, stream, at.block + 1 < depth);
   }
   attn::Plan plan = is_dense_step(settings, at)
                         ? dense::make(at, args, state)

@@ -277,10 +277,11 @@ class RelayVsrPipeline final : public engine::Pipeline {
         void* ctx;
         int w, h, f;
         const engine::ProgressMeta* pm;
-      } bcb{fn, ctx, out_w, out_h, t_in, &pm};
+        cudaStream_t stream;
+      } bcb{fn, ctx, out_w, out_h, t_in, &pm, stream};
       auto on_blk = [](void* raw, int blk, int tot) {
         auto* b = static_cast<BlockCb*>(raw);
-        emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, 0, 1, blk, tot, b->w, b->h, b->f, *b->pm);
+        emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, 0, 1, blk, tot, b->w, b->h, b->f, *b->pm, b->stream);
       };
 
       const auto t_step0 = Clock::now();

@@ -27,19 +27,6 @@ enum class Evict : uint8_t {
 template <Evict E>
 inline constexpr bool k_hinted = (TELA_L2_HINTS != 0) && (E != Evict::none);
 
-template <class Fn>
-inline void dispatch_evict(bool evict_first, Fn&& fn) {
-#if TELA_L2_HINTS
-    if (evict_first) {
-        fn(std::integral_constant<Evict, Evict::first>{});
-        return;
-    }
-#else
-    (void)evict_first;
-#endif
-    fn(std::integral_constant<Evict, Evict::none>{});
-}
-
 template <Evict E>
 __device__ __forceinline__ uint64_t policy() {
     unsigned long long pol = 0;
@@ -95,38 +82,6 @@ __device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, uint64_t pol) {
 #else
     (void)pol;
     return __ldg(static_cast<const uint4*>(ptr));
-#endif
-}
-
-template <Evict E>
-__device__ __forceinline__ uint16_t ld_u16_hinted(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    unsigned short v;
-    if constexpr (k_hinted<E>) {
-        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
-    } else {
-        asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
-    }
-    return static_cast<uint16_t>(v);
-#else
-    (void)pol;
-    return __ldg(static_cast<const uint16_t*>(ptr));
-#endif
-}
-
-template <Evict E>
-__device__ __forceinline__ uint8_t ld_u8_hinted(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    unsigned short v;
-    if constexpr (k_hinted<E>) {
-        asm volatile("ld.global.nc.L2::cache_hint.u8 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
-    } else {
-        asm volatile("ld.global.nc.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
-    }
-    return static_cast<uint8_t>(v);
-#else
-    (void)pol;
-    return __ldg(static_cast<const uint8_t*>(ptr));
 #endif
 }
 
@@ -225,19 +180,6 @@ __device__ __forceinline__ float4 load_f32x4_cs(const float* p) {
 #endif
 }
 
-__device__ __forceinline__ float2 load_f32x2_cs(const float* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    float2 v;
-    asm volatile("ld.global.cs.v2.f32 {%0, %1}, [%2];"
-                 : "=f"(v.x), "=f"(v.y)
-                 : "l"(p)
-                 : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const float2*>(p);
-#endif
-}
-
 __device__ __forceinline__ uint2 load_u32x2_cs(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint2 v;
@@ -251,16 +193,6 @@ __device__ __forceinline__ uint2 load_u32x2_cs(const void* p) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t load_u32_cs(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t v;
-    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const uint32_t*>(p);
-#endif
-}
-
 // st.global.cs emits GPU-scope STG.E.EF without st.global.wt STRONG.SYS stalls.
 __device__ __forceinline__ void store_f32x4_cs(float* p, float4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -269,16 +201,6 @@ __device__ __forceinline__ void store_f32x4_cs(float* p, float4 v) {
                  : "memory");
 #else
     *reinterpret_cast<float4*>(p) = v;
-#endif
-}
-
-__device__ __forceinline__ void store_f32x2_cs(float* p, float2 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};"
-                 :: "l"(p), "f"(v.x), "f"(v.y)
-                 : "memory");
-#else
-    *reinterpret_cast<float2*>(p) = v;
 #endif
 }
 
@@ -317,28 +239,6 @@ __device__ __forceinline__ uint4 ld_cached(const void* ptr, uint64_t pol) {
 #else
     (void)pol;
     return __ldg(static_cast<const uint4*>(ptr));
-#endif
-}
-
-template <Evict E>
-__device__ __forceinline__ uint4 ld_cached_rw(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4 r;
-    if constexpr (k_hinted<E>) {
-        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                     : "l"(ptr), "l"(pol)
-                     : "memory");
-    } else {
-        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                     : "l"(ptr)
-                     : "memory");
-    }
-    return r;
-#else
-    (void)pol;
-    return *static_cast<const uint4*>(ptr);
 #endif
 }
 

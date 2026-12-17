@@ -322,14 +322,31 @@ struct ExportPrefix {
 ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool inspect_blocks);
 void write_export_prefix(Load& l, const ExportPrefix& prefix, void* d_ref_out, SafetensorsStreamWriter& writer);
 
+struct ActSamples {
+  std::vector<__nv_bfloat16> rows;
+  int m_vid = 0;
+  int m_aud = 0;
+};
+
 struct HessianSource {
+  std::filesystem::path root_dir;
   std::filesystem::path video_dir;
   std::filesystem::path audio_dir;
   std::unordered_map<std::string, hessian::LoadedEntry> video_entries;
   std::unordered_map<std::string, hessian::LoadedEntry> audio_entries;
+  std::optional<Safetensors> video_samples;
+  std::optional<Safetensors> audio_samples;
+  std::optional<Safetensors> combined_samples;
 
   static HessianSource open(const std::filesystem::path& dir);
-  std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim) const;
+  std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim, float av_lambda = 0.25f) const;
+  std::vector<__nv_bfloat16> load_av_act_scales(
+      std::string_view layer_prefix, int expected_dim, float av_lambda = 0.35f, float ratio_cap = 6.0f,
+      hessian::AvScaleMode mode = hessian::AvScaleMode::rms_blend) const;
+  std::pair<std::vector<float>, std::vector<__nv_bfloat16>> load_layer(
+      std::string_view layer_prefix, int expected_dim, float av_lambda, float ratio_cap = 6.0f,
+      hessian::AvScaleMode mode = hessian::AvScaleMode::rms_blend) const;
+  ActSamples load_act_samples(std::string_view layer_prefix, int expected_dim) const;
 };
 
 inline PddConfig detect_pdd_config(const Safetensors& file, const Load& l) {

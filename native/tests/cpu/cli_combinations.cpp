@@ -714,11 +714,56 @@ void test_chinese_shots_inline_and_ref_help() {
     require(code == 0, "tela render --help failed: " + out);
     require(out.find("--ref <path>[:<size>|:match|:max][:w<range>]") != std::string::npos &&
                 out.find(":w<n>") != std::string::npos && out.find(":w<a>-<b>") != std::string::npos &&
-                out.find(":w<a>,<b>") != std::string::npos,
-            "tela render --help missing --ref :w<range> docs: " + out);
+                out.find(":w<a>,<b>") != std::string::npos &&
+                out.find("--spectral [off|on[:<delta>[:<min_scale>]]|fixed:<schedule>]") != std::string::npos &&
+                out.find("speed: --spark") != std::string::npos,
+            "tela render --help missing --ref :w<range> or --spectral docs: " + out);
+    const auto [sp_code, sp_out] = run_tela(bin, {"render", "--dry-run", "--spectral", "--prompt", "test"});
+    require(sp_code == 0 || sp_out.find("missing value for --spectral") == std::string::npos,
+            "bare --spectral must parse as on, got: " + sp_out);
   }
 
   std::printf("Chinese --shots/inline prompt and --ref :w<range> help tests ok\n");
+}
+
+void test_shots_option_isolation() {
+  const std::vector<std::string> base = {"checkpoint=/models/a.safetensors", "steps=6", "lora=base.safetensors:1.0"};
+  const std::vector<std::string> shot1 = {
+      "steps=12", "lora=styleA.safetensors:0.8:branch", "controlnet=cn.safetensors", "control=depth.mp4",
+      "refmod=r1.safetensors", "extend=clip1.mp4", "canvas=c1.png", "mask=m1.png",
+  };
+  const std::vector<std::string> shot2 = {};
+  const std::vector<std::string> shot3 = {
+      "lora=styleB.safetensors:0.5:branch", "refmod=r2.safetensors", "extend=clip2.mp4",
+  };
+
+  auto apply_shot = [](const std::vector<std::string>& opts, engine::Options prev) {
+    std::vector<std::string_view> views(opts.begin(), opts.end());
+    return engine::parse_with_auto_preset(views, std::move(prev), false);
+  };
+
+  engine::Options cur = apply_shot(base, {});
+  cur = apply_shot(cli::build_shot_options(base, shot1, "first-frame", "off", "last-frame", "off", "none"), cur);
+  const model::Options m1 = model::parse(cur);
+  require(m1.steps == 12 && m1.loras.size() == 2 && !m1.controlnet.empty() && !m1.control.empty() &&
+              m1.refmods.size() == 1 && m1.guide_clips.size() == 1 && !m1.canvas.empty() && !m1.mask.empty(),
+          "shot 1 applies its per-shot overrides");
+
+  cur = apply_shot(cli::build_shot_options(base, shot2, "first-frame", "shot1_last.png", "last-frame", "off", "none"), cur);
+  const model::Options m2 = model::parse(cur);
+  require(m2.steps == 6 && m2.loras.size() == 1 && m2.loras[0].path == "base.safetensors" && m2.controlnet.empty() &&
+              m2.control.empty() && m2.refmods.empty() && m2.guide_clips.empty() && m2.canvas.empty() &&
+              m2.mask.empty() && m2.first_frame == "shot1_last.png",
+          "shot 2 resets cleanly to CLI base without leaking shot 1 options");
+
+  cur = apply_shot(cli::build_shot_options(base, shot3, "first-frame", "shot2_last.png", "last-frame", "off", "none"), cur);
+  const model::Options m3 = model::parse(cur);
+  require(m3.steps == 6 && m3.loras.size() == 2 && m3.loras[0].path == "base.safetensors" &&
+              m3.loras[1].path == "styleB.safetensors" && m3.refmods.size() == 1 &&
+              m3.refmods[0].path == "r2.safetensors" && m3.guide_clips.size() == 1 &&
+              m3.guide_clips[0].path == "clip2.mp4",
+          "shot 3 does not accumulate repeatable options from shot 1");
+  std::printf("shots 3-shot option isolation ok\n");
 }
 
 }
@@ -734,5 +779,6 @@ int main() {
     test_shots_upfront_cli_guards();
     test_utf8_multilingual_cli_and_prompt_files();
     test_chinese_shots_inline_and_ref_help();
+    test_shots_option_isolation();
   });
 }

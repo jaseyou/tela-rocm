@@ -621,7 +621,7 @@ CodedLayout plan_coded(Input input, int rows, int cols, Path path, int rank) {
   const std::size_t row_s2 = is_a8 ? 0 : round_up(std::size_t(rows) * sizeof(float), std::size_t(256));
   const std::size_t lora_t = rank > 0 ? round_up(std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(256)) : 0;
   const std::size_t swiglu =
-      (input == Input::swiglu) ? round_up(std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(256)) : 0;
+      (input != Input::plain) ? round_up(std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(256)) : 0;
   return {s_stride, codes, scales, row_s2, lora_t, swiglu};
 }
 
@@ -636,7 +636,7 @@ Coded layout_coded(void* memory, Input input, int rows, int cols, int hadamard, 
   out.scale = (!is_a8 && base) ? reinterpret_cast<float*>(base + l.codes + l.scales) : nullptr;
   out.lora_t = (rank > 0 && base) ? reinterpret_cast<const __nv_bfloat16*>(base + l.codes + l.scales + l.row_s2) : nullptr;
   if (swiglu_buf_out) {
-    *swiglu_buf_out = (input == Input::swiglu && base)
+    *swiglu_buf_out = (input != Input::plain && base)
                           ? reinterpret_cast<__nv_bfloat16*>(base + l.codes + l.scales + l.row_s2 + l.lora_t)
                           : nullptr;
   }
@@ -759,24 +759,23 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
 #endif
     auto* codes = static_cast<std::uint8_t*>(const_cast<void*>(out.codes));
     auto* bs = const_cast<std::uint8_t*>(out.block_scale);
-    const bool write_swiglu = (input == Input::swiglu && has_lora);
+    const bool write_act = (input != Input::plain && has_lora);
     if (is_a8) {
-      dispatch_bool(w.hadamard == k_block_elems, write_swiglu, [&]<bool H16, bool WS>() {
-        quantize_mxfp8_kernel<H16, WS, false><<<rows, k_fast_threads, 0, stream>>>(
+      dispatch_bool(w.hadamard == k_block_elems, write_act, [&]<bool H16, bool WA>() {
+        quantize_mxfp8_kernel<H16, WA, false><<<rows, k_fast_threads, 0, stream>>>(
             input, x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint16_t*>(bs), rows, cols,
             out.scale_stride);
       });
     } else {
-      dispatch_bool(w.hadamard == k_block_elems, input == Input::swiglu, write_swiglu,
-                    [&]<bool H16, bool Swiglu, bool WS>() {
-                      quantize_activations_slow_kernel<H16, Swiglu, WS, false><<<rows, k_quant_threads, 0, stream>>>(
-                          x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint32_t*>(bs),
-                          const_cast<float*>(out.scale), rows, cols, out.scale_stride);
-                    });
+      dispatch_bool(w.hadamard == k_block_elems, write_act, [&]<bool H16, bool WA>() {
+        quantize_activations_slow_kernel<H16, WA, false><<<rows, k_quant_threads, 0, stream>>>(
+            input, x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint32_t*>(bs),
+            const_cast<float*>(out.scale), rows, cols, out.scale_stride);
+      });
     }
     CUDA_CHECK(cudaGetLastError());
     if (has_lora) {
-      project_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
+      project_lora_down(input != Input::plain ? swiglu_buf : x, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
     }
   }
   return out;
@@ -801,8 +800,14 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   validate_rank(w.rank, "nvfp4 quantize_norm");
   if ((norm.stride % 8) != 0)
     throw std::invalid_argument("nvfp4 quantize_norm: norm.stride must be a multiple of 8");
+#if defined(TELA_HAVE_SM120_ARCH)
+  const bool can_use_120a = kernels::device_has_fp4();
+#else
+  const bool can_use_120a = false;
+#endif
   const bool has_lora = (w.rank > 0 && w.lora_down != nullptr);
-  const bool fused_r32 = !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0 && cols <= 5376;
+  const bool fused_r32 =
+      can_use_120a && !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0 && cols <= 5376;
   if (w.rank > 0 && (!w.lora_down || (rows > 0 && !norm_out && !fused_r32)))
     throw std::invalid_argument("nvfp4 quantize_norm: rank-32 weight requires non-null lora_down and norm_out");
   if (rows > 0) {
@@ -830,7 +835,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
     NormArgs args{norm.weight, norm.eps, norm.shift, norm.scale, norm.residual ? norm.residual->gate : nullptr,
                   norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges, norm.row_mod};
 #if defined(TELA_HAVE_SM120_ARCH)
-    if (kernels::device_has_fp4()) {
+    if (can_use_120a) {
       detail::launch_quantize_norm_120a(args, norm.residual.has_value(), x, begin, rows, cols, w, out, norm_out,
                                         stream, path);
       return out;

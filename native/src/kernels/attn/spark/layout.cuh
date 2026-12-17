@@ -38,7 +38,7 @@ __device__ __forceinline__ uint32_t pack_clamped_s8x4(float a, float b, float c,
 }
 
 __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr float s = k_fp8_v_max / 127.0f;
   return ptx::pack_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s,
                         float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s,
@@ -52,7 +52,7 @@ __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
 }
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr float s = k_fp8_v_max / 127.0f;
   return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
 #else

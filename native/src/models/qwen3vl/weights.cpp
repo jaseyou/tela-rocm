@@ -15,7 +15,7 @@
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
-#include "models/qwen3vl/kernels/qwen3vl_kernels.h"
+#include "models/qwen3vl/kernels/ops.h"
 
 #include <cuda_fp16.h>
 #include <nlohmann/json.hpp>

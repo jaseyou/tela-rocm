@@ -26,8 +26,6 @@ void launch_build_rope_2d(int batch_tiles, int h_lat, int w_lat, float2* rope, s
 void launch_embed_image_tiles(const float* z, int batch_tiles, int h_lat, int w_lat, const float* post_q_w,
                               const float* post_q_b, const float* x_emb_w, const float* x_emb_b,
                               const float* reg_tokens, __half* x_out, cudaStream_t stream);
-void launch_add_scaled_f16(__half* x, const __half* y, const float* scale, int rows, cudaStream_t stream);
-void launch_swiglu_f16(const __half* in, int rows, __half* out, cudaStream_t stream);
 void launch_unpatchify_image_tiles(const __half* proj, int batch_tiles, int th_lat, int tw_lat, __half* tiles_px,
                                    cudaStream_t stream);
 

@@ -1,0 +1,8 @@
+tela_w4a4_abi_version
+tela_w4a4_gemm
+tela_w4a4_last_error
+tela_w4a4_linear
+tela_w4a4_quantize_down
+tela_w4a4_scratch_bytes
+tela_w4a8_linear
+tela_w4a8_scratch_bytes

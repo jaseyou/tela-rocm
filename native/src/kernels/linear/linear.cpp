@@ -30,6 +30,16 @@ constexpr Kind kind_of(Format format, Path path) {
   unreachable();
 }
 
+constexpr std::size_t code_row_bytes(Format format, int cols) {
+  switch (format) {
+    case Format::bf16: return std::size_t(cols) * 2;
+    case Format::int8: return std::size_t(cols);
+    case Format::int4:
+    case Format::nvfp4: return std::size_t(cols / 2);
+  }
+  unreachable();
+}
+
 }
 
 std::size_t weight_bytes(Format format, int rows, int cols) {
@@ -50,9 +60,7 @@ Weight slice_rows(const Weight& w, Format format, int row_begin, int count) {
   out.rows = count;
   if (w.bias) out.bias = w.bias + row_begin;
   if (w.codes) {
-    const std::size_t row_bytes = format == Format::bf16 ? std::size_t(w.cols) * 2
-                                  : format == Format::int8 ? std::size_t(w.cols)
-                                                           : std::size_t(w.cols / 2);
+    const std::size_t row_bytes = code_row_bytes(format, w.cols);
     out.codes = static_cast<std::byte*>(w.codes) + std::size_t(row_begin) * row_bytes;
   }
   if (format == Format::int8) {

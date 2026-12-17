@@ -73,7 +73,9 @@ python3 scripts/perf_lint.py --report
 ### Rules Checked
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `native/src/` or `native/apps/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path directories (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`).
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, `cudaMallocManaged()`, or synchronous `cudaMemcpy()` / `cudaMemset()` / `cudaMemcpy2D()` / `cudaMemset2D()` in runtime hot-path directories (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`).
+- `unchecked-cuda-error`: unchecked return values from `cudaEventRecord`, `cudaStreamWaitEvent`, `cudaGraphLaunch`, `cudaGraphInstantiate*`, `cudaLaunchHostFunc`, or `cublasLtMatmul` (statement-aware across multi-line calls).
+- `default-stream-host-func`: passing literal `nullptr`/`0`/`cudaStreamDefault` as the stream to `cudaLaunchHostFunc()`.
 - `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_nothrow()` in `HOT_DIRS` (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`) outside `__global__`/`__device__` bodies — route justified cold/staging barriers through `gpu::sync_*` / `gpu::drain_teardown` (`core/check.h` for stream overloads, `core/cuda_raii.h` for `Event` overloads) or annotate irreducible barriers with `// perf-lint-ok: <reason>`.
 - `pdl-missing-wait`: `pdl_launch(kernel, ..., enable_pdl)` where `enable_pdl` is not literal `false`/`0` and the target `__global__` kernel (including transitive `__device__` helpers) never calls `pdl_wait()`, `pdl_wait_fenced()`, or `griddepcontrol.wait` — prevents `sm_90`/`sm_120` PDL read-before-write races.
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `blas.cpp`.
@@ -94,7 +96,7 @@ gpu::sync_download(stream);  // routine cold-path host download (core/check.h; E
 CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: VMM unmap teardown barrier before cuMemAddressFree
 ```
 
-GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on every PR touching `native/src/` or `native/apps/` via `.github/workflows/perf-lint.yml`.
+GitHub Actions runs `python3 scripts/premerge_gate.py --step lint` (including `perf_lint.py --strict` and `style_scan.py --include-tests --strict`) automatically on every PR via `.github/workflows/ci.yml`.
 
 ---
 

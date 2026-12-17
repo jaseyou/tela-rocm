@@ -79,7 +79,8 @@ void check_decode_scratch_budgets() {
   for (const auto& [prec, tag] :
        std::vector<std::pair<vae::DecodePrecision, const char*>>{{vae::DecodePrecision::int8, "int8"},
                                                                  {vae::DecodePrecision::int8_bf16, "int8:bf16"},
-                                                                 {vae::DecodePrecision::int4, "int4"}}) {
+                                                                 {vae::DecodePrecision::int4, "int4"},
+                                                                 {vae::DecodePrecision::fp16, "fp16"}}) {
     const std::size_t def_3s = vae::Decoder::scratch_bytes(22, 82, 46, prec, 0);
     const std::size_t def_60s = vae::Decoder::scratch_bytes(360, 82, 46, prec, 0);
     const std::size_t low_3s = vae::Decoder::scratch_bytes(22, 82, 46, prec, std::size_t(1024) << 20);

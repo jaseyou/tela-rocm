@@ -55,24 +55,6 @@ struct ImageStatic {
   }
 };
 
-struct ImageLayer {
-  __half *qkv_w = nullptr, *qkv_b = nullptr, *out_w = nullptr, *out_b = nullptr;
-  __half *w1_w = nullptr, *w1_b = nullptr, *w2_w = nullptr, *w2_b = nullptr;
-
-  static ImageLayer carve(Bump& b) {
-    return {
-        .qkv_w = b.alloc<__half>(std::size_t(k_img_qkv_dim) * k_img_dim, 128),
-        .qkv_b = b.alloc<__half>(k_img_qkv_dim, 128),
-        .out_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_dim, 128),
-        .out_b = b.alloc<__half>(k_img_dim, 128),
-        .w1_w = b.alloc<__half>(std::size_t(k_img_ff_w1_dim) * k_img_dim, 128),
-        .w1_b = b.alloc<__half>(k_img_ff_w1_dim, 128),
-        .w2_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_ff_dim, 128),
-        .w2_b = b.alloc<__half>(k_img_dim, 128),
-    };
-  }
-};
-
 struct ImagePlan {
   int h_lat = 0, w_lat = 0, H = 0, W = 0;
   Tiles y_tiles, x_tiles;
@@ -89,7 +71,7 @@ void gemm_f16(nn::Ctx& c, const __half* w, const __half* x, __half* y, const __h
                      .workspace = ws.data, .workspace_bytes = ws.bytes});
 }
 
-void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageStatic& sw, nn::Tensor<__half> x,
+void run_image_layer(nn::Ctx& c, int layer, const VitFp16Layer& lw, const ImageStatic& sw, nn::Tensor<__half> x,
                      const float2* rope, const std::int32_t* segs, const nn::Workspace& blas_ws, int batch_tiles) {
   const int rows = x.rows;
   const std::size_t v_off = std::size_t(layer) * k_img_dim;
@@ -107,7 +89,7 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
                       .with_segments(segs, batch_tiles));
 
     gemm_f16(c, lw.out_w, attn.data, norm.data, lw.out_b, rows, k_img_dim, k_img_dim, blas_ws);
-    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale1), rows, c.stream);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale1), rows, k_img_dim, c.stream);
   }
 
   {
@@ -116,9 +98,9 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
     auto w1 = c.alloc<__half>(rows, k_img_ff_w1_dim);
     gemm_f16(c, lw.w1_w, norm.data, w1.data, lw.w1_b, rows, k_img_ff_w1_dim, k_img_dim, blas_ws);
     auto mid = c.alloc<__half>(rows, k_img_ff_dim);
-    if (!c.is_measuring()) launch_swiglu_f16(w1.data, rows, mid.data, c.stream);
+    if (!c.is_measuring()) launch_swiglu_f16(w1.data, rows, k_img_ff_dim, mid.data, c.stream);
     gemm_f16(c, lw.w2_w, mid.data, norm.data, lw.w2_b, rows, k_img_dim, k_img_ff_dim, blas_ws);
-    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale2), rows, c.stream);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale2), rows, k_img_dim, c.stream);
   }
 }
 
@@ -195,12 +177,12 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
 
     for (int l = 0; l < (c.is_measuring() ? 1 : layers); ++l) {
       Ring::Guard lease;
-      ImageLayer lw{};
+      VitFp16Layer lw{};
       if (!c.is_measuring()) {
         const std::byte* l_ptr = p.resident ? (weights_base + static_bytes + std::size_t(l) * layer_bytes)
                                             : (lease = ring->lease(pass * layers + l)).ptr;
         Bump lb = Bump::over(const_cast<std::byte*>(l_ptr), layer_bytes);
-        lw = ImageLayer::carve(lb);
+        lw = VitFp16Layer::carve(lb, k_img_dim, k_img_ff_dim);
       }
       run_image_layer(c, l, lw, sw, x, dev_rope.data, dev_segs.data, blas_ws, batch_tiles);
     }
@@ -309,7 +291,7 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
   (void)ImageStatic::carve(ms, info.layers);
   info.static_bytes = ms.bytes(256);
   Bump ml = Bump::measure();
-  (void)ImageLayer::carve(ml);
+  (void)VitFp16Layer::carve(ml, k_img_dim, k_img_ff_dim);
   info.layer_bytes = ml.bytes(256);
   return info;
 }
@@ -367,7 +349,7 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "scale2", {k_img_dim}, sw.scale2 + off, batch);
 
       Bump lb = Bump::over(table.stage(l), layer_bytes);
-      ImageLayer lw = ImageLayer::carve(lb);
+      VitFp16Layer lw = VitFp16Layer::carve(lb, k_img_dim, k_img_ff_dim);
       queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
       queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
       queue_or_convert(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w, batch);

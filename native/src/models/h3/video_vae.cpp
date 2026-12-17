@@ -47,7 +47,7 @@ constexpr int k_tokens_chunk_size = 5;
 constexpr int k_token_overlap = 2;
 constexpr int k_frame_overlap = 5;
 constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;
-constexpr int k_max_tile_batch = 24, k_ff_tile_slice = 24;
+constexpr int k_max_tile_batch = 24, k_ff_tile_slice = 24, k_fp16_ff_tile_slice = 4;
 constexpr int k_w4_group = 128, k_w4_out_group = 64;
 constexpr std::size_t k_pinned_io_bytes = 128 * 1024 * 1024;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
@@ -89,6 +89,10 @@ struct Layer {
   }
 };
 
+constexpr bool uses_flash_attn(DecodePrecision prec) noexcept {
+  return prec == DecodePrecision::int8_bf16 || prec == DecodePrecision::fp16;
+}
+
 StaticWeights carve_video_static(Bump& b) {
   StaticWeights sw{};
   carve_vit_static(b, sw, {k_dec_layers, k_dec_dim, k_dec_reg_tokens, k_dec_proj_out_dim});
@@ -96,7 +100,12 @@ StaticWeights carve_video_static(Bump& b) {
 }
 
 std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_video_static(b); return b.bytes(); }
-std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); Layer::carve(b, is_int4); return b.bytes(); }
+std::size_t layer_slot_bytes(DecodePrecision prec) {
+  Bump b = Bump::measure();
+  if (prec == DecodePrecision::fp16) (void)VitFp16Layer::carve(b, k_dec_dim, k_dec_ff_dim);
+  else (void)Layer::carve(b, prec == DecodePrecision::int4);
+  return b.bytes();
+}
 
 std::size_t coded_bytes(bool is_int4, int rows, int cols, int group = k_w4_group) {
   return is_int4 ? linear::int4::coded_bytes(linear::Input::plain, rows, cols, 0, group)
@@ -298,6 +307,48 @@ void proj_out(nn::Ctx& c, nn::Tensor<const __half> x, const __half* w, nn::Tenso
                      .workspace = blas_ws, .workspace_bytes = k_blas_ws_bytes});
 }
 
+void gemm_f16(nn::Ctx& c, const __half* w, const __half* x, __half* y, const __half* bias, int m, int n, int k,
+              void* blas_ws) {
+  nn::dense_gemm(c, {.w = w, .x = x, .y = y, .bias = bias, .m = m, .n = n, .k = k,
+                     .ab_type = CUDA_R_16F, .cd_type = CUDA_R_16F, .compute = CUBLAS_COMPUTE_32F,
+                     .workspace = blas_ws, .workspace_bytes = k_blas_ws_bytes});
+}
+
+void run_layer_fp16(nn::Ctx& c, int l, const StaticWeights& sw, const VitFp16Layer& lw, const PersistentDecode& pers,
+                    nn::Tensor<__half> x, int B, int ff_cap) {
+  const int rows = x.rows;
+  const std::size_t vec_off = std::size_t(l) * k_dec_dim;
+  {
+    auto attn_scope = c.scope();
+    auto norm = nn::RmsNorm<__half, float>{sw.norm1 ? (sw.norm1 + vec_off) : nullptr, k_dec_eps}(c, x);
+    auto attn_out = c.alloc<__half>(rows, k_dec_dim);
+    {
+      auto qkv_scope = c.scope();
+      auto qkv = c.alloc<__half>(rows, k_dec_qkv_dim);
+      gemm_f16(c, lw.qkv_w, norm.data, qkv.data, lw.qkv_b, rows, k_dec_qkv_dim, k_dec_dim, pers.dev_blas_ws);
+      nn::attend(c, nn::interleaved_qkv(qkv, attn_out, k_dec_heads, k_dec_head_dim, pers.buf_rope, k_dec_rope_pairs)
+                        .qk_rms(k_dec_eps)
+                        .with_segments(pers.buf_segs, B));
+    }
+    gemm_f16(c, lw.out_w, attn_out.data, norm.data, lw.out_b, rows, k_dec_dim, k_dec_dim, pers.dev_blas_ws);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, sw.scale1 + vec_off, rows, k_dec_dim, c.stream);
+  }
+  for (int r0 = 0; r0 < rows; r0 += ff_cap) {
+    auto ff_scope = c.scope();
+    const int sr = std::min(ff_cap, rows - r0);
+    auto norm = nn::RmsNorm<__half, float>{sw.norm2 ? (sw.norm2 + vec_off) : nullptr, k_dec_eps}(c, x.slice(r0, sr));
+    auto mid = c.alloc<__half>(sr, k_dec_ff_dim);
+    {
+      auto w1_scope = c.scope();
+      auto w1 = c.alloc<__half>(sr, k_dec_ff_w1_dim);
+      gemm_f16(c, lw.w1_w, norm.data, w1.data, lw.w1_b, sr, k_dec_ff_w1_dim, k_dec_dim, pers.dev_blas_ws);
+      if (!c.is_measuring()) launch_swiglu_f16(w1.data, sr, k_dec_ff_dim, mid.data, c.stream);
+    }
+    gemm_f16(c, lw.w2_w, mid.data, norm.data, lw.w2_b, sr, k_dec_dim, k_dec_ff_dim, pers.dev_blas_ws);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.row(r0), norm.data, sw.scale2 + vec_off, sr, k_dec_dim, c.stream);
+  }
+}
+
 void run_layer_int4_tail(nn::Ctx& c, int l, const StaticWeights& sw, const Layer& lw, nn::Tensor<__half> x_buf,
                          const nn::CodedTensor& cur4, const nn::CodedTensor& out4, const nn::CodedTensor& alt4,
                          int rows, int raw_ff, const float* next_n1) {
@@ -404,7 +455,7 @@ template <bool IsInt4>
 void run_layer(nn::Ctx& c, int l, const StaticWeights& sw, const Layer& lw, const PersistentDecode& pers,
                nn::Tensor<__half> x_buf, void* buf_cur, void* buf_alt, int B, int ff_slice, int rows_per_tile,
                int total_rows, int attn_batch, bool is_bf16_attn) {
-  const float* next_n1 = (l + 1 < k_dec_layers) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
+  const float* next_n1 = (l + 1 < k_dec_layers && sw.norm1) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
   const int ab = (attn_batch > 0) ? std::min(attn_batch, B) : B;
   run_transformer_layer<IsInt4>(
       c, l, sw, lw, x_buf, buf_cur, buf_alt, total_rows, std::min(ff_slice, B) * rows_per_tile, next_n1,
@@ -450,31 +501,32 @@ void embed_norm0_quant(bool is_int4, const float* dev_z, int B, int T, int H_lat
   }
 }
 
-struct AcquiredLayer {
+struct AcquiredSlot {
   Ring::Guard lease;
-  Layer weights{};
+  std::byte* ptr = nullptr;
 };
 
-AcquiredLayer acquire_layer(Ring* ring, const gpu::Event* layer_ready, std::byte* dev_layers, std::size_t slot_bytes,
-                            bool is_int4, int l, int piece, bool wait_ready, cudaStream_t stream) {
+AcquiredSlot acquire_layer_slot(Ring* ring, const gpu::Event* layer_ready, std::byte* dev_layers,
+                                std::size_t slot_bytes, int l, int piece, bool wait_ready, cudaStream_t stream) {
   if (wait_ready && layer_ready) layer_ready[l].wait_on(stream);
   Ring::Guard lease = ring ? ring->lease(piece) : Ring::Guard{};
   std::byte* ptr = dev_layers ? (dev_layers + std::size_t(l) * slot_bytes) : const_cast<std::byte*>(lease.ptr);
-  Bump lb = Bump::over(ptr, slot_bytes);
-  return {std::move(lease), Layer::carve(lb, is_int4)};
+  return {std::move(lease), ptr};
 }
 
 void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, DecodePrecision precision, int pass_idx,
                    const PersistentDecode& pers, std::size_t static_bytes, std::size_t slot_bytes, int B, int ff_slice,
                    int attn_batch, int T, int H_lat, int W_lat, bool apply_post_quant, int kept_count,
                    __half* out_tiles_fp16, DecodeTap* tap) {
+  const bool is_fp16 = (precision == DecodePrecision::fp16);
   const bool is_int4 = (precision == DecodePrecision::int4);
-  const bool is_bf16_attn = (precision == DecodePrecision::int8_bf16);
+  const bool is_flash = uses_flash_attn(precision);
   const int num_patches = T * H_lat * W_lat, rows_per_tile = num_patches + k_dec_suffix_tokens;
   const int total_rows = B * rows_per_tile;
+  const int ff_cap = std::min(ff_slice, B) * rows_per_tile;
   StaticWeights sw{};
   if (!c.is_measuring()) {
-    launch_build_rope(is_bf16_attn ? B : 1, T, H_lat, W_lat, pers.buf_rope, pers.buf_segs, c.stream);
+    launch_build_rope(is_flash ? B : 1, T, H_lat, W_lat, pers.buf_rope, pers.buf_segs, c.stream);
     Bump sb = Bump::over(pers.dev_static, static_bytes);
     sw = carve_video_static(sb);
   }
@@ -484,23 +536,31 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
 
   {
     auto layers_scope = c.scope();
-    const std::size_t coded_b = coded_bytes(is_int4, total_rows, k_dec_dim, k_w4_out_group);
-    auto coded_a = c.alloc_ws(coded_b);
+    const std::size_t coded_b = is_fp16 ? 0 : coded_bytes(is_int4, total_rows, k_dec_dim, k_w4_out_group);
+    auto coded_a = coded_b > 0 ? c.alloc_ws(coded_b) : nn::Workspace{};
     auto coded_b_ws = is_int4 ? c.alloc_ws(coded_b) : coded_a;
     void *buf_cur = coded_a.data, *buf_alt = coded_b_ws.data;
 
+    auto run_one = [&](int l, Bump& lb, void* cur, void* alt) {
+      if (is_fp16)
+        run_layer_fp16(c, l, sw, VitFp16Layer::carve(lb, k_dec_dim, k_dec_ff_dim), pers, x, B, ff_cap);
+      else if (is_int4)
+        run_layer<true>(c, l, sw, Layer::carve(lb, true), pers, x, cur, alt, B, ff_slice, rows_per_tile, total_rows,
+                        attn_batch, false);
+      else
+        run_layer<false>(c, l, sw, Layer::carve(lb, false), pers, x, cur, alt, B, ff_slice, rows_per_tile, total_rows,
+                         attn_batch, is_flash);
+    };
+
     if (c.is_measuring()) {
       Bump lb = Bump::measure();
-      const Layer lw = Layer::carve(lb, is_int4);
-      if (is_int4)
-        run_layer<true>(c, 0, sw, lw, pers, x, nullptr, nullptr, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                        false);
-      else
-        run_layer<false>(c, 0, sw, lw, pers, x, nullptr, nullptr, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                         is_bf16_attn);
+      run_one(0, lb, nullptr, nullptr);
     } else {
-      embed_norm0_quant(is_int4, pers.dev_z, B, T, H_lat, W_lat, apply_post_quant, sw, total_rows, x.data, buf_cur,
-                        c.stream);
+      if (is_fp16)
+        launch_embed_fp16(pers.dev_z, B, T, H_lat, W_lat, apply_post_quant, sw, x.data, c.stream);
+      else
+        embed_norm0_quant(is_int4, pers.dev_z, B, T, H_lat, W_lat, apply_post_quant, sw, total_rows, x.data, buf_cur,
+                          c.stream);
 
       std::vector<__half> tap_row_h;
       if (tap) {
@@ -511,16 +571,10 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
       gpu::PaceWindow pace_window;
       for (int l = 0; l < k_dec_layers; ++l) {
         {
-          auto acq = acquire_layer(ring, layer_ready, pers.dev_layers, slot_bytes, is_int4, l,
-                                   pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
-          const Layer& lw = acq.weights;
-
-          if (is_int4)
-            run_layer<true>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                            false);
-          else
-            run_layer<false>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                             is_bf16_attn);
+          auto acq = acquire_layer_slot(ring, layer_ready, pers.dev_layers, slot_bytes, l,
+                                        pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
+          Bump lb = Bump::over(acq.ptr, slot_bytes);
+          run_one(l, lb, buf_cur, buf_alt);
         }
         gpu::pace(c.stream);
 
@@ -577,7 +631,7 @@ std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::s
                            DecodePrecision precision, bool need_f32) {
   nn::Ctx c = nn::Ctx::measure();
   const PersistentDecode pers =
-      carve_persistent(c, p, static_bytes, slot_bytes, resident, precision == DecodePrecision::int8_bf16);
+      carve_persistent(c, p, static_bytes, slot_bytes, resident, uses_flash_attn(precision));
   DecodeTap dummy_tap;
   auto measure_emit = [&] {
     auto emit_scope = c.scope();
@@ -615,7 +669,9 @@ std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_byte
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   DecodePrecision precision, std::size_t limit_bytes, bool need_f32) {
   const bool is_int4 = (precision == DecodePrecision::int4);
-  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice);
+  const bool is_fp16 = (precision == DecodePrecision::fp16);
+  const int def_ff = is_fp16 ? k_fp16_ff_tile_slice : k_ff_tile_slice;
+  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, def_ff);
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, precision, need_f32);
   if (full_bytes <= limit_bytes) return {full, true, full_bytes};
 
@@ -629,13 +685,14 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   };
   for (int b_cand : {full.B_max, 8, 4}) {
     if (b_cand > full.B_max) continue;
-    add_cfg(true, b_cand, k_ff_tile_slice, false);
+    add_cfg(true, b_cand, def_ff, false);
   }
   for (int b_cand : {full.B_max, 8, 4, 2, 1}) {
     if (b_cand > full.B_max) continue;
-    const int ff_lim = (!is_int4 && b_cand > 4) ? 4 : k_ff_tile_slice;
+    const int ff_lim = (!is_int4 && b_cand > 4) ? 4 : def_ff;
     add_cfg(false, b_cand, ff_lim, false);
     if (ff_lim > 4) add_cfg(false, b_cand, 4, false);
+    if (is_fp16 && b_cand > 1 && b_cand <= 4 && ff_lim > 1) add_cfg(false, b_cand, 1, false);
   }
   if (full.total_tiles > 1) {
     for (int b_cand : {2, 1}) {
@@ -895,12 +952,33 @@ struct Decoder::Impl {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     precision = prec;
+    const bool is_fp16 = (precision == DecodePrecision::fp16);
     const bool is_int4 = (precision == DecodePrecision::int4);
-    slot_bytes = layer_slot_bytes(is_int4);
+    const Safetensors st(checkpoint);
+    const TensorView& probe_w = st.at("decoder.transformer_blocks.0.attn.to_qkv.weight");
+    const bool ckpt_is_float = Decoder::is_float_checkpoint(st);
+    if (is_fp16 && !ckpt_is_float) {
+      if (probe_w.dtype == Dtype::i8)
+        throw std::runtime_error(checkpoint.string() +
+                                 ": quantized video VAE checkpoint cannot run with --quant vae-video-dec=fp16; "
+                                 "pass minimax_h3_video_vae_fp16.safetensors or --quant vae-video-dec=int8");
+      throw std::runtime_error(checkpoint.string() +
+                               ": unsupported video VAE checkpoint weight dtype for --quant vae-video-dec=fp16 "
+                               "(expected F16, BF16, or F32)");
+    }
+    if (!is_fp16 && probe_w.dtype != Dtype::i8) {
+      if (ckpt_is_float)
+        throw std::runtime_error(checkpoint.string() +
+                                 ": floating-point video VAE checkpoint requires --quant vae-video-dec=fp16 "
+                                 "(or pass minimax_h3_video_vae_int8_convrot.safetensors for int8)");
+      throw std::runtime_error(checkpoint.string() +
+                               ": unsupported video VAE checkpoint weight dtype (expected I8 for quantized decode)");
+    }
+
+    slot_bytes = layer_slot_bytes(precision);
     static_buf = Pinned::unpinned(static_bytes);
     layers = LayerTable::open(slot_bytes, k_dec_layers, spill_dir);
 
-    const Safetensors st(checkpoint);
     std::vector<HostCopy> batch;
     batch.reserve(96);
     queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
@@ -938,25 +1016,37 @@ struct Decoder::Impl {
       queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, batch);
 
       Bump lb = Bump::over(layers.stage(l), slot_bytes);
-      const Layer lw = Layer::carve(lb, is_int4);
-      auto load_lin = [&](const char* sub, const nn::Linear& lin) {
-        const linear::Weight& w = lin.w;
-        const std::string key = p + sub;
-        queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
-        if (w4_conv) {
-          w4_conv->load(st, key, w, uploader);
-        } else {
-          const TensorView& wv = expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
-          const TensorView& sv = expect_scale_float(st, key + ".weight_scale", w.rows);
-          batch.push_back({w.codes, st.slice(wv)});
-          if (sv.dtype == Dtype::f32) batch.push_back({w.scale, st.slice(sv)});
-          else read_into(st, key + ".weight_scale", w.scale, static_cast<std::size_t>(w.rows));
-        }
-      };
-      load_lin(".attn.to_qkv", lw.qkv);
-      load_lin(".attn.to_out", lw.out);
-      load_lin(".ff.w1", lw.w1);
-      load_lin(".ff.w2", lw.w2);
+      if (is_fp16) {
+        const VitFp16Layer lw = VitFp16Layer::carve(lb, k_dec_dim, k_dec_ff_dim);
+        queue_or_convert(st, p + ".attn.to_qkv.weight", {k_dec_qkv_dim, k_dec_dim}, lw.qkv_w, batch);
+        queue_or_convert(st, p + ".attn.to_qkv.bias", {k_dec_qkv_dim}, lw.qkv_b, batch);
+        queue_or_convert(st, p + ".attn.to_out.weight", {k_dec_dim, k_dec_dim}, lw.out_w, batch);
+        queue_or_convert(st, p + ".attn.to_out.bias", {k_dec_dim}, lw.out_b, batch);
+        queue_or_convert(st, p + ".ff.w1.weight", {k_dec_ff_w1_dim, k_dec_dim}, lw.w1_w, batch);
+        queue_or_convert(st, p + ".ff.w1.bias", {k_dec_ff_w1_dim}, lw.w1_b, batch);
+        queue_or_convert(st, p + ".ff.w2.weight", {k_dec_dim, k_dec_ff_dim}, lw.w2_w, batch);
+        queue_or_convert(st, p + ".ff.w2.bias", {k_dec_dim}, lw.w2_b, batch);
+      } else {
+        const Layer lw = Layer::carve(lb, is_int4);
+        auto load_lin = [&](const char* sub, const nn::Linear& lin) {
+          const linear::Weight& w = lin.w;
+          const std::string key = p + sub;
+          queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
+          if (w4_conv) {
+            w4_conv->load(st, key, w, uploader);
+          } else {
+            const TensorView& wv = expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
+            const TensorView& sv = expect_scale_float(st, key + ".weight_scale", w.rows);
+            batch.push_back({w.codes, st.slice(wv)});
+            if (sv.dtype == Dtype::f32) batch.push_back({w.scale, st.slice(sv)});
+            else read_into(st, key + ".weight_scale", w.scale, static_cast<std::size_t>(w.rows));
+          }
+        };
+        load_lin(".attn.to_qkv", lw.qkv);
+        load_lin(".attn.to_out", lw.out);
+        load_lin(".ff.w1", lw.w1);
+        load_lin(".ff.w2", lw.w2);
+      }
       if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
@@ -988,6 +1078,13 @@ void Decoder::release_gpu() const noexcept {
   impl_->pinned_io.reset();
 }
 
+bool Decoder::is_float_checkpoint(const Safetensors& st) noexcept {
+  constexpr std::string_view k_probe_key = "decoder.transformer_blocks.0.attn.to_qkv.weight";
+  if (!st.has(k_probe_key)) return false;
+  const Dtype dt = st.at(k_probe_key).dtype;
+  return dt == Dtype::f16 || dt == Dtype::bf16 || dt == Dtype::f32;
+}
+
 int Decoder::output_frames(int latent_t) {
   if (latent_t <= 0) throw std::invalid_argument("vae decoder: latent_t must be positive");
   if (latent_t == 1) return 1;
@@ -1003,13 +1100,12 @@ int Decoder::output_frames(int latent_t) {
 }
 
 std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
-  const bool is_int4 = (precision == DecodePrecision::int4);
-  return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(is_int4), k_dec_layers);
+  return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers);
 }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
-  const bool is_int4 = (precision == DecodePrecision::int4);
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), precision, usable_decode_budget(vram_budget), false)
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision,
+                              usable_decode_budget(vram_budget), false)
       .bytes;
 }
 
@@ -1029,7 +1125,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
-                                                 impl_->precision == DecodePrecision::int8_bf16);
+                                                 uses_flash_attn(impl_->precision));
 
   impl_->uploader.upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
   if (resident) {
@@ -1067,7 +1163,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
-                                                 impl_->precision == DecodePrecision::int8_bf16);
+                                                 uses_flash_attn(impl_->precision));
 
   gpu::Event start_ev;
   std::array<gpu::Event, k_dec_layers> layer_ready;

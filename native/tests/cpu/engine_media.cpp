@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 
 using namespace tela;
@@ -34,15 +35,121 @@ double rms(const float* a, std::size_t n) {
   return std::sqrt(sum / std::max<std::size_t>(n, 1));
 }
 
-std::string probe_pix_fmt(const fs::path& mp4) {
+struct VideoColorTags {
+  std::string pix_fmt;
+  std::string color_range;
+  std::string color_space;
+  std::string color_transfer;
+  std::string color_primaries;
+};
+
+VideoColorTags probe_video_color_tags(const fs::path& mp4) {
   os::Process proc({"ffprobe", "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", mp4.string()},
+                    "-show_entries", "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries",
+                    "-of", "default=noprint_wrappers=1", mp4.string()},
                    false, true);
   const std::vector<std::uint8_t> out = proc.read_all();
   check::require(proc.finish() == 0, "ffprobe failed on " + mp4.string());
-  std::string text(out.begin(), out.end());
-  while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
-  return text;
+  VideoColorTags tags;
+  std::istringstream in(std::string(out.begin(), out.end()));
+  for (std::string line; std::getline(in, line);) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    const std::size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+    if (key == "pix_fmt") tags.pix_fmt = val;
+    else if (key == "color_range") tags.color_range = val;
+    else if (key == "color_space") tags.color_space = val;
+    else if (key == "color_transfer") tags.color_transfer = val;
+    else if (key == "color_primaries") tags.color_primaries = val;
+  }
+  return tags;
+}
+
+void require_bt709_tags(const fs::path& mp4, const std::string& want_pix_fmt, const std::string& label) {
+  const VideoColorTags t = probe_video_color_tags(mp4);
+  check::require(t.pix_fmt == want_pix_fmt, label + ": expected pix_fmt=" + want_pix_fmt + ", got '" + t.pix_fmt + "'");
+  check::require(t.color_range == "tv", label + ": expected color_range=tv, got '" + t.color_range + "'");
+  check::require(t.color_space == "bt709", label + ": expected color_space=bt709, got '" + t.color_space + "'");
+  check::require(t.color_transfer == "bt709", label + ": expected color_transfer=bt709, got '" + t.color_transfer + "'");
+  check::require(t.color_primaries == "bt709", label + ": expected color_primaries=bt709, got '" + t.color_primaries + "'");
+}
+
+void test_mp4_bt709_color_and_vui(const fs::path& dir) {
+  constexpr int w = 64, h = 48, frames = 4;
+  std::vector<std::uint8_t> bars(std::size_t(frames) * h * w * 3);
+  for (int f = 0; f < frames; ++f) {
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const std::size_t off = ((std::size_t(f) * h + y) * w + x) * 3;
+        if (x < 22) {
+          bars[off + 0] = 0, bars[off + 1] = 255, bars[off + 2] = 0;
+        } else if (x < 44) {
+          bars[off + 0] = 255, bars[off + 1] = 0, bars[off + 2] = 0;
+        } else {
+          bars[off + 0] = 0, bars[off + 1] = 0, bars[off + 2] = 255;
+        }
+      }
+    }
+  }
+  tela_outputs out{};
+  out.frames = bars.data(), out.frame_count = frames, out.width = w, out.height = h;
+
+  const struct {
+    const char* name;
+    engine::VideoEncodeOptions opt;
+  } cases[] = {
+      {"bt709_yuv420p", {16, "yuv420p"}},
+      {"bt709_yuv444p", {0, "yuv444p"}},
+  };
+  for (const auto& c : cases) {
+    const fs::path mp4 = dir / (std::string(c.name) + ".mp4");
+    engine::write_clip(out, mp4, c.opt);
+    require_bt709_tags(mp4, c.opt.pix_fmt, c.name);
+
+    // Force BT.709 limited-range decode to prove the YUV samples themselves use BT.709 (not BT.601).
+    os::Process dec({"ffmpeg", "-v", "error", "-nostdin", "-i", mp4.string(), "-frames:v", "1",
+                     "-vf", "scale=in_color_matrix=bt709:in_range=tv", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"},
+                    false, true);
+    const std::vector<std::uint8_t> rgb = dec.read_all();
+    check::require(dec.finish() == 0, std::string(c.name) + ": forced BT.709 decode failed");
+    const std::size_t frame_bytes = std::size_t(w) * h * 3;
+    check::require(rgb.size() == frame_bytes, std::string(c.name) + ": unexpected decoded frame size");
+
+    double green_g_sum = 0.0;
+    int green_n = 0;
+    for (int y = 8; y < 40; ++y) {
+      for (int x = 4; x < 18; ++x) {
+        green_g_sum += double(rgb[(std::size_t(y) * w + x) * 3 + 1]);
+        ++green_n;
+      }
+    }
+    const double green_g = green_g_sum / double(green_n);
+    double mae = 0.0;
+    for (std::size_t i = 0; i < frame_bytes; ++i) mae += std::abs(double(rgb[i]) - double(bars[i]));
+    mae /= double(frame_bytes);
+    check::require(green_g > 250.0 && mae < 2.0,
+                   std::string(c.name) + ": BT.709 matrix mismatch (green_g=" + std::to_string(green_g) +
+                       ", mae=" + std::to_string(mae) + ")");
+  }
+
+  // Audio-muxed encode and -c copy concat must preserve all BT.709 VUI/container tags.
+  constexpr int rate = 48000, samples = 8000;
+  std::vector<float> pcm(std::size_t(samples) * 2, 0.f);
+  tela_outputs av_out = out;
+  av_out.audio = pcm.data(), av_out.audio_samples = samples, av_out.audio_rate = rate;
+  const fs::path av_mp4 = dir / "bt709_av.mp4";
+  engine::write_clip(av_out, av_mp4);
+  require_bt709_tags(av_mp4, "yuv420p", "bt709_av");
+
+  const fs::path cat_mp4 = dir / "bt709_concat.mp4";
+  const std::vector<fs::path> parts = {av_mp4, av_mp4};
+  engine::concat_clips(parts, cat_mp4);
+  require_bt709_tags(cat_mp4, "yuv420p", "bt709_concat");
+}
+
+std::string probe_pix_fmt(const fs::path& mp4) {
+  return probe_video_color_tags(mp4).pix_fmt;
 }
 
 bool has_tool(const char* name) {
@@ -385,6 +492,7 @@ int main() {
                   def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
 
+      test_mp4_bt709_color_and_vui(dir);
       test_png_and_mp4_metadata(dir);
 
       const struct {
@@ -490,6 +598,7 @@ int main() {
       const fs::path remuxed_mp4 = dir / "dub_remux.mp4";
       const std::string dub_meta = R"({"prompt":"new dub foley","options":["dub=dub_src.mp4"]})";
       engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, dub_meta);
+      require_bt709_tags(remuxed_mp4, "yuv420p", "dub_remux");
       const std::optional<std::string> got_meta = engine::read_media_comment(remuxed_mp4);
       check::require(got_meta.has_value() && *got_meta == dub_meta,
                      "remuxed mp4 embeds new dub metadata comment instead of stale source tag");

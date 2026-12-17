@@ -12,12 +12,14 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace tela::model::hessian {
@@ -25,7 +27,30 @@ namespace {
 
 constexpr std::size_t k_blas_ws_bytes = 16ull << 20;
 constexpr std::size_t k_stage_bytes = 16ull << 20;
+constexpr std::size_t k_parallel_min_elems = 262144;
 constexpr int k_threads = 256;
+
+template <class Fn>
+void parallel_for_slices(std::size_t n, Fn&& fn) {
+  if (n == 0) return;
+  const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+  const std::size_t nt = (n < k_parallel_min_elems) ? 1 : std::min<std::size_t>(8, hw);
+  if (nt <= 1) {
+    fn(std::size_t(0), n);
+    return;
+  }
+  const std::size_t chunk = (n + nt - 1) / nt;
+  std::vector<std::thread> workers;
+  workers.reserve(nt - 1);
+  for (std::size_t t = 1; t < nt; ++t) {
+    const std::size_t begin = t * chunk;
+    if (begin >= n) break;
+    const std::size_t end = std::min(begin + chunk, n);
+    workers.emplace_back([&, begin, end] { fn(begin, end); });
+  }
+  fn(std::size_t(0), std::min(chunk, n));
+  for (std::thread& w : workers) w.join();
+}
 
 __global__ void accum_sum_sq_f64_kernel(const __nv_bfloat16* __restrict__ x, double* __restrict__ sum_sq, int rows,
                                         int cols) {
@@ -199,7 +224,7 @@ void blend_audio_video_hessian_f64(std::span<const double> h_v, std::span<const 
 }
 
 std::vector<__nv_bfloat16> build_av_act_scales(std::span<const double> diag_v, std::span<const double> diag_a,
-                                               float lambda, float ratio_cap) {
+                                               float lambda, float ratio_cap, AvScaleMode mode) {
   if (diag_v.empty() || diag_v.size() != diag_a.size())
     throw std::invalid_argument("hessian::build_av_act_scales: size mismatch");
   const double lam = std::clamp(static_cast<double>(lambda), 0.0, 1.0);
@@ -208,12 +233,21 @@ std::vector<__nv_bfloat16> build_av_act_scales(std::span<const double> diag_v, s
     const double rv = std::sqrt(std::max(diag_v[i], 1e-12));
     double ra = std::sqrt(std::max(diag_a[i], 1e-12));
     if (ratio_cap > 0.0f) ra = std::min(ra, static_cast<double>(ratio_cap) * std::max(rv, 1e-5));
-    out[i] = __float2bfloat16_rn(static_cast<float>(std::sqrt((1.0 - lam) * rv * rv + lam * ra * ra)));
+    const double val = (mode == AvScaleMode::capped_max)
+                           ? ((lam > 0.0) ? std::max(rv, ra) : rv)
+                           : std::sqrt((1.0 - lam) * rv * rv + lam * ra * ra);
+    out[i] = __float2bfloat16_rn(static_cast<float>(val));
   }
   return out;
 }
 
 Capture::Capture(const CaptureConfig& cfg) : cfg_(cfg) { init(); }
+
+int Capture::group_reservoir_cap(int group_idx) const noexcept {
+  const int ng = group_count();
+  if (cfg_.reservoir_tokens <= 0 || ng <= 0) return 0;
+  return cfg_.reservoir_tokens / ng + (group_idx < (cfg_.reservoir_tokens % ng) ? 1 : 0);
+}
 
 void Capture::init() {
   if (cfg_.layers.empty()) throw std::invalid_argument("hessian::Capture: empty layer list");
@@ -230,6 +264,11 @@ void Capture::init() {
     max_dim_ = std::max(max_dim_, l.dim);
     max_block = std::max(max_block, l.block);
   }
+  small_dim_ = 0;
+  for (const auto& l : cfg_.layers) {
+    if (l.dim < max_dim_) small_dim_ = std::max(small_dim_, l.dim);
+  }
+  slot_count_ = (small_dim_ > 0) ? 2 : 1;
 
   const int ng = group_count();
   states_.resize(cfg_.layers.size());
@@ -240,20 +279,29 @@ void Capture::init() {
     st.block_offset_bytes = block_total_bytes_[l.block];
     block_total_bytes_[l.block] += upper_tri_elems(l.dim) * sizeof(float);
     st.groups.resize(std::size_t(ng));
-    for (int g = 0; g < ng; ++g) st.groups[g].sum_sq.assign(std::size_t(l.dim), 0.0);
-    if (cfg_.reservoir_tokens > 0) st.reservoir.resize(std::size_t(cfg_.reservoir_tokens) * l.dim);
+    for (int g = 0; g < ng; ++g) {
+      st.groups[g].sum_sq.assign(std::size_t(l.dim), 0.0);
+      const int g_cap = group_reservoir_cap(g);
+      if (g_cap > 0) st.groups[g].reservoir.resize(std::size_t(g_cap) * l.dim);
+    }
   }
 
   blas_ws_bytes_ = k_blas_ws_bytes;
   stage_floats_ = k_stage_bytes / sizeof(float);
-  const int max_res_rows = std::max(cfg_.reservoir_tokens, 1);
+  max_res_rows_ = std::max(cfg_.reservoir_tokens, 1);
 
   auto layout_arena = [&](Bump& b) {
-    d_gram_ = b.alloc<float>(std::size_t(max_dim_) * max_dim_);
+    if (slot_count_ == 2) {
+      slots_[0].d_gram = b.alloc<float>(std::size_t(small_dim_) * small_dim_);
+      slots_[1].d_gram = b.alloc<float>(std::size_t(max_dim_) * max_dim_);
+    } else {
+      slots_[0].d_gram = b.alloc<float>(std::size_t(max_dim_) * max_dim_);
+      slots_[1].d_gram = nullptr;
+    }
     d_stage_ = b.alloc<float>(stage_floats_);
     d_sum_sq_ = b.alloc<double>(std::size_t(max_dim_));
-    d_row_idx_ = b.alloc<int>(std::size_t(max_res_rows));
     d_blas_ws_ = b.alloc<std::byte>(blas_ws_bytes_);
+    d_row_idx_ = b.alloc<int>(std::size_t(max_res_rows_));
   };
   Bump measure = Bump::measure();
   layout_arena(measure);
@@ -291,6 +339,23 @@ void Capture::init() {
         }
       }
     }
+    const std::filesystem::path spath = gdir / "act_samples.safetensors";
+    const int g_cap = group_reservoir_cap(g);
+    if (g_cap > 0 && std::filesystem::is_regular_file(spath, ec) && !ec) {
+      const Safetensors prior_samples(spath);
+      for (std::size_t i = 0; i < cfg_.layers.size(); ++i) {
+        auto& acc = states_[i].groups[g];
+        if (acc.prior_tokens == 0 || !prior_samples.has(cfg_.layers[i].name)) continue;
+        const TensorView& tv = prior_samples.at(cfg_.layers[i].name);
+        if (tv.dtype != Dtype::bf16 || tv.shape.size() != 2 || tv.shape[1] != cfg_.layers[i].dim) continue;
+        const int take = std::min(static_cast<int>(tv.shape[0]), g_cap);
+        if (take > 0) {
+          std::memcpy(acc.reservoir.data(), tv.data, std::size_t(take) * cfg_.layers[i].dim * sizeof(__nv_bfloat16));
+          acc.reservoir_count = take;
+          acc.reservoir_seen = acc.prior_tokens;
+        }
+      }
+    }
   }
 }
 
@@ -312,37 +377,52 @@ void Capture::ensure_block_file(int group_idx, int block) {
   }
 }
 
-void Capture::sample_reservoir(int layer_idx, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
-  const int cap = cfg_.reservoir_tokens;
-  if (cap <= 0 || rows <= 0) return;
-  auto& st = states_[layer_idx];
+void Capture::sample_reservoir(int layer_idx, int group_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
+                               std::span<const GroupSpan> spans, cudaStream_t stream) {
+  const int g_cap = group_reservoir_cap(group_idx);
+  if (g_cap <= 0 || rows <= 0) return;
+  auto& acc = states_[layer_idx].groups[group_idx];
   const int dim = cfg_.layers[layer_idx].dim;
-  const std::uint64_t salt = 0x9e3779b97f4a7c15ull * std::uint64_t(layer_idx + 1);
+  const int chunk_end = row_offset + rows;
+  const std::uint64_t salt =
+      0x9e3779b97f4a7c15ull * (std::uint64_t(layer_idx + 1) * 1315423911ull + std::uint64_t(group_idx + 1));
+
+  std::vector<int> slot_src(std::size_t(g_cap), -1);
+  for (const GroupSpan& s : spans) {
+    if (s.group != group_idx) continue;
+    const int b = std::max(s.begin, row_offset);
+    const int e = std::min(s.end, chunk_end);
+    for (int r = b - row_offset; r < e - row_offset; ++r) {
+      const std::uint64_t t = acc.reservoir_seen++;
+      if (t < static_cast<std::uint64_t>(g_cap)) {
+        slot_src[static_cast<std::size_t>(t)] = r;
+        acc.reservoir_count = std::max(acc.reservoir_count, static_cast<int>(t) + 1);
+      } else {
+        const std::uint64_t pick = static_cast<std::uint64_t>(kernels::pcg32(salt ^ t)) % (t + 1);
+        if (pick < static_cast<std::uint64_t>(g_cap)) slot_src[static_cast<std::size_t>(pick)] = r;
+      }
+    }
+  }
 
   std::vector<int> src_rows, dst_slots;
-  src_rows.reserve(std::min(rows, cap));
-  dst_slots.reserve(std::min(rows, cap));
-  for (int r = 0; r < rows; ++r) {
-    const std::uint64_t t = st.reservoir_seen++;
-    if (t < static_cast<std::uint64_t>(cap)) {
-      src_rows.push_back(r);
-      dst_slots.push_back(static_cast<int>(t));
-      st.reservoir_count = std::max(st.reservoir_count, static_cast<int>(t) + 1);
-    } else {
-      const std::uint64_t pick = static_cast<std::uint64_t>(kernels::pcg32(salt ^ t)) % (t + 1);
-      if (pick < static_cast<std::uint64_t>(cap)) {
-        src_rows.push_back(r);
-        dst_slots.push_back(static_cast<int>(pick));
-      }
+  src_rows.reserve(std::size_t(g_cap));
+  dst_slots.reserve(std::size_t(g_cap));
+  for (int s = 0; s < g_cap; ++s) {
+    if (slot_src[std::size_t(s)] >= 0) {
+      src_rows.push_back(slot_src[std::size_t(s)]);
+      dst_slots.push_back(s);
     }
   }
   if (src_rows.empty()) return;
 
-  const int max_batch = static_cast<int>((stage_floats_ * sizeof(float)) / (std::size_t(dim) * sizeof(__nv_bfloat16)));
+  const int stage_batch =
+      std::max(1, static_cast<int>((stage_floats_ * sizeof(float)) / (std::size_t(dim) * sizeof(__nv_bfloat16))));
+  const int max_batch = std::min(stage_batch, max_res_rows_);
   auto* stage_bf16 = reinterpret_cast<__nv_bfloat16*>(d_stage_);
   std::vector<__nv_bfloat16> host_batch;
   for (int pos = 0; pos < static_cast<int>(src_rows.size()); pos += max_batch) {
     const int cnt = std::min(max_batch, static_cast<int>(src_rows.size()) - pos);
+    TELA_CHECK(cnt <= max_res_rows_, "hessian::Capture::sample_reservoir: batch exceeds d_row_idx_ capacity");
     CUDA_CHECK(cudaMemcpyAsync(d_row_idx_, src_rows.data() + pos, std::size_t(cnt) * sizeof(int),
                                cudaMemcpyHostToDevice, stream));
     gather_rows_bf16_kernel<<<blocks_for(std::size_t(cnt) * dim, k_threads), k_threads, 0, stream>>>(
@@ -353,13 +433,17 @@ void Capture::sample_reservoir(int layer_idx, const __nv_bfloat16* x_dev, int ro
                                cudaMemcpyDeviceToHost, stream));
     gpu::sync_download(stream);
     for (int i = 0; i < cnt; ++i) {
-      std::memcpy(st.reservoir.data() + std::size_t(dst_slots[pos + i]) * dim,
+      std::memcpy(acc.reservoir.data() + std::size_t(dst_slots[pos + i]) * dim,
                   host_batch.data() + std::size_t(i) * dim, std::size_t(dim) * sizeof(__nv_bfloat16));
     }
   }
 }
 
-void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stream) {
+int Capture::slot_for_dim(int dim) const noexcept {
+  return (slot_count_ > 1 && dim > small_dim_) ? 1 : 0;
+}
+
+void Capture::flush_gram_to_disk(int layer_idx, int group_idx, const float* d_gram, cudaStream_t stream) {
   const auto& spec = cfg_.layers[layer_idx];
   auto& st = states_[layer_idx];
   const int dim = spec.dim;
@@ -374,7 +458,7 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
   int r = 0;
   while (r < dim) {
     const TriChunk ck = next_upper_tri_chunk(r, dim, stage_floats_);
-    pack_upper_tri_chunk_kernel<<<ck.row_end - r, k_threads, 0, stream>>>(d_gram_, d_stage_, dim, r, ck.row_end,
+    pack_upper_tri_chunk_kernel<<<ck.row_end - r, k_threads, 0, stream>>>(d_gram, d_stage_, dim, r, ck.row_end,
                                                                           ck.base_elem);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(h_stage_.data(), d_stage_, ck.elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -386,14 +470,19 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: read failed on " + fpath.string());
-      for (std::size_t i = 0; i < ck.elems; ++i) h_stage_[i] += h_disk_buf_[i];
+      parallel_for_slices(ck.elems, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i)
+          h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]));
+      });
     } else if (acc.prior_tokens > 0) {
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: prior read failed on " + fpath.string());
       const double pt = static_cast<double>(acc.prior_tokens);
-      for (std::size_t i = 0; i < ck.elems; ++i)
-        h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]) * pt);
+      parallel_for_slices(ck.elems, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i)
+          h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]) * pt);
+      });
       std::size_t local_off = 0;
       for (int row = r; row < ck.row_end; ++row) {
         acc.sum_sq[row] += std::max(double(h_disk_buf_[local_off]), 0.0) * pt;
@@ -406,6 +495,22 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
     r = ck.row_end;
   }
   acc.file_initialized = true;
+  ++flush_count_;
+}
+
+void Capture::flush_slot(int slot_idx, cudaStream_t stream) {
+  GramSlot& slot = slots_[std::size_t(slot_idx)];
+  if (!slot.pending) return;
+  const int layer_idx = slot.active_layer;
+  const int group_idx = slot.active_group;
+  slot.pending = false;
+  slot.active_layer = -1;
+  slot.active_group = -1;
+  flush_gram_to_disk(layer_idx, group_idx, slot.d_gram, stream);
+}
+
+void Capture::flush_pending(cudaStream_t stream) {
+  for (int s = 0; s < slot_count_; ++s) flush_slot(s, stream);
 }
 
 void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
@@ -415,11 +520,34 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
   const int dim = cfg_.layers[layer_idx].dim;
   const int chunk_end = row_offset + rows;
   const int ng = group_count();
-  bool any_recorded = false;
+  const int slot_idx = slot_for_dim(dim);
+  GramSlot& slot = slots_[std::size_t(slot_idx)];
 
-  for (int g = 0; g < ng; ++g) {
-    bool first = true;
+  std::vector<int> order;
+  order.reserve(static_cast<std::size_t>(ng));
+  if (slot.pending && slot.active_layer == layer_idx && slot.active_group >= 0 && slot.active_group < ng) {
+    order.push_back(slot.active_group);
+    for (int g = ng - 1; g >= 0; --g) {
+      if (g != slot.active_group) order.push_back(g);
+    }
+  } else {
+    for (int g = ng - 1; g >= 0; --g) order.push_back(g);
+  }
+
+  for (const int g : order) {
     int group_rows = 0;
+    for (const GroupSpan& s : spans) {
+      if (s.group != g) continue;
+      const int b = std::max(s.begin, row_offset);
+      const int e = std::min(s.end, chunk_end);
+      if (e > b) group_rows += (e - b);
+    }
+    if (group_rows == 0) continue;
+
+    const bool continuing = slot.pending && slot.active_layer == layer_idx && slot.active_group == g;
+    if (!continuing) flush_slot(slot_idx, stream);
+
+    bool first_span = true;
     for (const GroupSpan& s : spans) {
       if (s.group != g) continue;
       const int b = std::max(s.begin, row_offset);
@@ -427,26 +555,26 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
       if (e <= b) continue;
       const int len = e - b;
       const __nv_bfloat16* sub_x = x_dev + std::size_t(b - row_offset) * dim;
-      if (first) CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
-      launch_gram_gemm(sub_x, d_gram_, dim, len, first ? 0.0f : 1.0f, d_blas_ws_, blas_ws_bytes_, stream);
+      if (first_span) CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
+      const float beta = (first_span && !continuing) ? 0.0f : 1.0f;
+      launch_gram_gemm(sub_x, slot.d_gram, dim, len, beta, d_blas_ws_, blas_ws_bytes_, stream);
       accum_sum_sq_f64_kernel<<<blocks_for(std::size_t(dim), k_threads), k_threads, 0, stream>>>(sub_x, d_sum_sq_, len,
                                                                                                  dim);
       CUDA_CHECK(cudaGetLastError());
-      group_rows += len;
-      first = false;
+      first_span = false;
     }
-    if (group_rows > 0) {
-      any_recorded = true;
-      CUDA_CHECK(cudaMemcpyAsync(h_sum_sq_.data(), d_sum_sq_, std::size_t(dim) * sizeof(double), cudaMemcpyDeviceToHost,
-                                 stream));
-      gpu::sync_download(stream);
-      auto& acc = states_[layer_idx].groups[g];
-      for (int c = 0; c < dim; ++c) acc.sum_sq[c] += h_sum_sq_[c];
-      acc.tokens += static_cast<std::uint64_t>(group_rows);
-      flush_gram_to_disk(layer_idx, g, stream);
-    }
+    slot.active_layer = layer_idx;
+    slot.active_group = g;
+    slot.pending = true;
+
+    CUDA_CHECK(cudaMemcpyAsync(h_sum_sq_.data(), d_sum_sq_, std::size_t(dim) * sizeof(double), cudaMemcpyDeviceToHost,
+                               stream));
+    gpu::sync_download(stream);
+    auto& acc = states_[layer_idx].groups[g];
+    for (int c = 0; c < dim; ++c) acc.sum_sq[c] += h_sum_sq_[c];
+    acc.tokens += static_cast<std::uint64_t>(group_rows);
+    sample_reservoir(layer_idx, g, x_dev, rows, row_offset, spans, stream);
   }
-  if (any_recorded) sample_reservoir(layer_idx, x_dev, rows, stream);
 }
 
 void Capture::finalize_group(int group_idx) {
@@ -499,7 +627,9 @@ void Capture::finalize_group(int group_idx) {
         throw std::runtime_error("hessian::Capture::finalize: read failed");
       const bool needs_scale = acc.file_initialized;
       if (needs_scale) {
-        for (std::size_t j = 0; j < ck.elems; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+        parallel_for_slices(ck.elems, [&](std::size_t begin, std::size_t end) {
+          for (std::size_t j = begin; j < end; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+        });
       }
 
       std::size_t local_off = 0;
@@ -566,26 +696,109 @@ void Capture::finalize_group(int group_idx) {
     }
     write_safetensors(gdir / "hessians_upper.safetensors", tri_views);
   }
+
+  if (group_reservoir_cap(group_idx) > 0) {
+    std::vector<std::pair<std::string, TensorView>> sample_views;
+    for (std::size_t i = 0; i < cfg_.layers.size(); ++i) {
+      const auto& acc = states_[i].groups[group_idx];
+      if (acc.reservoir_count <= 0) continue;
+      const int dim = cfg_.layers[i].dim;
+      sample_views.emplace_back(cfg_.layers[i].name,
+                                TensorView{.dtype = Dtype::bf16,
+                                           .shape = {static_cast<std::int64_t>(acc.reservoir_count),
+                                                     static_cast<std::int64_t>(dim)},
+                                           .data = reinterpret_cast<const std::byte*>(acc.reservoir.data()),
+                                           .bytes = std::size_t(acc.reservoir_count) * dim * sizeof(__nv_bfloat16)});
+    }
+    if (!sample_views.empty()) write_safetensors(gdir / "act_samples.safetensors", sample_views);
+  }
 }
 
-void Capture::finalize() {
+void Capture::write_root_act_scales() {
+  const int ng = group_count();
+  const float lam = std::max(cfg_.root_scales_lambda, 0.0f);
+  const float beta = lam / (1.0f + lam);
+  std::vector<std::pair<std::string, std::vector<__nv_bfloat16>>> storage;
+  storage.reserve(cfg_.layers.size());
+  for (std::size_t i = 0; i < cfg_.layers.size(); ++i) {
+    const int dim = cfg_.layers[i].dim;
+    const auto& g0 = states_[i].groups[0];
+    if (ng >= 2 && g0.tokens > 0 && states_[i].groups[1].tokens > 0) {
+      const auto& g1 = states_[i].groups[1];
+      std::vector<double> diag_v(static_cast<std::size_t>(dim)), diag_a(static_cast<std::size_t>(dim));
+      const double inv_v = 1.0 / static_cast<double>(g0.tokens);
+      const double inv_a = 1.0 / static_cast<double>(g1.tokens);
+      for (int c = 0; c < dim; ++c) {
+        diag_v[c] = g0.sum_sq[c] * inv_v;
+        diag_a[c] = g1.sum_sq[c] * inv_a;
+      }
+      storage.emplace_back(cfg_.layers[i].name, build_av_act_scales(diag_v, diag_a, beta, 6.0f));
+      continue;
+    }
+    for (int g = 0; g < ng; ++g) {
+      const auto& acc = states_[i].groups[g];
+      if (acc.tokens == 0) continue;
+      const double inv_n = 1.0 / static_cast<double>(acc.tokens);
+      std::vector<__nv_bfloat16> rms(static_cast<std::size_t>(dim));
+      for (int c = 0; c < dim; ++c)
+        rms[c] = __float2bfloat16_rn(static_cast<float>(std::sqrt(std::max(acc.sum_sq[c] * inv_n, 0.0))));
+      storage.emplace_back(cfg_.layers[i].name, std::move(rms));
+      break;
+    }
+  }
+  if (storage.empty()) return;
+  std::vector<std::pair<std::string, TensorView>> views;
+  views.reserve(storage.size());
+  for (const auto& [name, vec] : storage) {
+    views.emplace_back(name, TensorView{.dtype = Dtype::bf16,
+                                        .shape = {static_cast<std::int64_t>(vec.size())},
+                                        .data = reinterpret_cast<const std::byte*>(vec.data()),
+                                        .bytes = vec.size() * sizeof(__nv_bfloat16)});
+  }
+  write_safetensors(cfg_.out_dir / cfg_.scales_filename, views);
+}
+
+void Capture::finalize(cudaStream_t stream) {
   if (finalized_) return;
+  flush_pending(stream);
   for (int g = 0; g < group_count(); ++g) finalize_group(g);
+  write_root_act_scales();
 
   if (cfg_.reservoir_tokens > 0) {
+    std::vector<std::pair<std::string, std::vector<__nv_bfloat16>>> combined;
     std::vector<std::pair<std::string, TensorView>> views;
+    combined.reserve(cfg_.layers.size());
     for (std::size_t i = 0; i < cfg_.layers.size(); ++i) {
-      const auto& st = states_[i];
-      if (st.reservoir_count <= 0) continue;
       const int dim = cfg_.layers[i].dim;
-      views.emplace_back(cfg_.layers[i].name,
-                         TensorView{.dtype = Dtype::bf16,
-                                    .shape = {static_cast<std::int64_t>(st.reservoir_count),
-                                              static_cast<std::int64_t>(dim)},
-                                    .data = reinterpret_cast<const std::byte*>(st.reservoir.data()),
-                                    .bytes = std::size_t(st.reservoir_count) * dim * sizeof(__nv_bfloat16)});
+      const int total = reservoir_filled(static_cast<int>(i));
+      if (total <= 0) continue;
+      std::vector<__nv_bfloat16> buf(std::size_t(total) * dim);
+      std::size_t off = 0;
+      for (const auto& acc : states_[i].groups) {
+        if (acc.reservoir_count <= 0) continue;
+        const std::size_t elems = std::size_t(acc.reservoir_count) * dim;
+        std::memcpy(buf.data() + off, acc.reservoir.data(), elems * sizeof(__nv_bfloat16));
+        off += elems;
+      }
+      combined.emplace_back(cfg_.layers[i].name, std::move(buf));
     }
-    if (!views.empty()) write_safetensors(cfg_.out_dir / "act_samples.safetensors", views);
+    views.reserve(combined.size());
+    for (std::size_t k = 0; k < combined.size(); ++k) {
+      const auto& [name, vec] = combined[k];
+      int dim = 0;
+      for (const auto& l : cfg_.layers) {
+        if (l.name == name) { dim = l.dim; break; }
+      }
+      const int rows = dim > 0 ? static_cast<int>(vec.size() / std::size_t(dim)) : 0;
+      views.emplace_back(name, TensorView{.dtype = Dtype::bf16,
+                                          .shape = {static_cast<std::int64_t>(rows), static_cast<std::int64_t>(dim)},
+                                          .data = reinterpret_cast<const std::byte*>(vec.data()),
+                                          .bytes = vec.size() * sizeof(__nv_bfloat16)});
+    }
+    if (!views.empty()) {
+      const std::array<std::pair<std::string, std::string>, 1> meta = {{{"stratified", "true"}}};
+      write_safetensors(cfg_.out_dir / "act_samples.safetensors", views, meta);
+    }
   }
   finalized_ = true;
 }
@@ -604,10 +817,18 @@ std::vector<double> Capture::x_rms_fp64(int layer_idx, int group_idx) const {
   return out;
 }
 
-const std::vector<__nv_bfloat16>& Capture::reservoir(int layer_idx) const {
-  return states_.at(std::size_t(layer_idx)).reservoir;
+const std::vector<__nv_bfloat16>& Capture::reservoir(int layer_idx, int group_idx) const {
+  return states_.at(std::size_t(layer_idx)).groups.at(std::size_t(group_idx)).reservoir;
 }
 
-int Capture::reservoir_filled(int layer_idx) const { return states_.at(std::size_t(layer_idx)).reservoir_count; }
+int Capture::reservoir_filled(int layer_idx) const {
+  int total = 0;
+  for (const auto& acc : states_.at(std::size_t(layer_idx)).groups) total += acc.reservoir_count;
+  return total;
+}
+
+int Capture::reservoir_filled(int layer_idx, int group_idx) const {
+  return states_.at(std::size_t(layer_idx)).groups.at(std::size_t(group_idx)).reservoir_count;
+}
 
 }

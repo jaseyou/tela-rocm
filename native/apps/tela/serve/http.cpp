@@ -161,58 +161,65 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
   engine::validate_video_encode(encode);
 
-  std::lock_guard<std::mutex> lk(st.render_mu);
-  if (!st.engine) throw std::runtime_error("engine is not loaded");
-  if (eff != st.last_options) {
-    std::vector<std::string> reset_opts{"reset=on"};
-    reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
-    std::vector<const char*> ptrs;
-    for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
-    if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
-    st.last_options = eff;
-  }
-
-  const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                        job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
-                                        job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-  if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
-  struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
-
-  tela_outputs out{};
-  if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
-  tela_output_spec ospec{};
-  tela_get_output_spec(st.engine, &ospec);
-  const auto io0 = Clock::now();
-  if (ascii_lower(fs::path(job.out).extension().string()) == ".safetensors") {
-    if (!out.latent || out.latent_floats == 0 || ospec.latent_c <= 0 || ospec.latent_t <= 0 || ospec.latent_h <= 0 ||
-        ospec.latent_w <= 0)
-      throw std::runtime_error("serve: render produced no video latent for safetensors output");
-    std::vector<std::pair<std::string, TensorView>> tensors;
-    tensors.emplace_back("video", TensorView{Dtype::f32, {ospec.latent_c, ospec.latent_t, ospec.latent_h, ospec.latent_w},
-                                             reinterpret_cast<const std::byte*>(out.latent),
-                                             out.latent_floats * sizeof(float)});
-    const float* adata = nullptr;
-    std::size_t afloats = 0;
-    int ashape[4]{};
-    int andim = 0;
-    if (tela_get_audio_latent(st.engine, &adata, &afloats, ashape, &andim) == 0 && adata && afloats > 0 && andim > 0) {
-      tensors.emplace_back("audio", TensorView{Dtype::f32, std::vector<std::int64_t>(ashape, ashape + andim),
-                                               reinterpret_cast<const std::byte*>(adata), afloats * sizeof(float)});
+  OwnedOutput owned;
+  double fps = double(k_default_video_fps);
+  {
+    std::lock_guard<std::mutex> lk(st.render_mu);
+    if (!st.engine) throw std::runtime_error("engine is not loaded");
+    if (eff != st.last_options) {
+      std::vector<std::string> reset_opts{"reset=on"};
+      reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
+      std::vector<const char*> ptrs;
+      for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
+      if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
+      st.last_options = eff;
     }
-    const int eff_f = ospec.latent_t > 1 ? ((ospec.latent_t - 2) / 5 * 17 + 5) : 1;
-    std::vector<std::pair<std::string, std::string>> meta = {
-        {"format", "tela_av_latent_v1"},
-        {"frames", std::to_string(eff_f)},
-        {"fps", "24"},
-    };
-    write_safetensors(job.out, tensors, meta);
-    return RenderResult{job.out, since_ms(t0), out.sample_ms, out.encode_ms, out.pack_ms, out.restore_ms,
-                        out.sample_ms, out.decode_ms, since_ms(io0), out.is_cache_hit != 0, eff_f,
-                        ospec.latent_w * 16, ospec.latent_h * 16, out.audio_samples, out.audio_rate};
+
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                            job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                            job.prompt_neg, job.cfg);
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+    if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
+    struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+
+    tela_outputs out{};
+    if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    tela_output_spec ospec{};
+    tela_get_output_spec(st.engine, &ospec);
+    if (ospec.fps > 0.f) fps = double(ospec.fps);
+    if (ascii_lower(fs::path(job.out).extension().string()) == ".safetensors") {
+      const auto io0 = Clock::now();
+      if (!out.latent || out.latent_floats == 0 || ospec.latent_c <= 0 || ospec.latent_t <= 0 || ospec.latent_h <= 0 ||
+          ospec.latent_w <= 0)
+        throw std::runtime_error("serve: render produced no video latent for safetensors output");
+      std::vector<std::pair<std::string, TensorView>> tensors;
+      tensors.emplace_back("video", TensorView{Dtype::f32, {ospec.latent_c, ospec.latent_t, ospec.latent_h, ospec.latent_w},
+                                               reinterpret_cast<const std::byte*>(out.latent),
+                                               out.latent_floats * sizeof(float)});
+      const float* adata = nullptr;
+      std::size_t afloats = 0;
+      int ashape[4]{};
+      int andim = 0;
+      if (tela_get_audio_latent(st.engine, &adata, &afloats, ashape, &andim) == 0 && adata && afloats > 0 && andim > 0) {
+        tensors.emplace_back("audio", TensorView{Dtype::f32, std::vector<std::int64_t>(ashape, ashape + andim),
+                                                 reinterpret_cast<const std::byte*>(adata), afloats * sizeof(float)});
+      }
+      const int eff_f = ospec.latent_t > 1 ? ((ospec.latent_t - 2) / 5 * 17 + 5) : 1;
+      std::vector<std::pair<std::string, std::string>> meta = {
+          {"format", "tela_av_latent_v1"},
+          {"frames", std::to_string(eff_f)},
+          {"fps", "24"},
+      };
+      write_safetensors(job.out, tensors, meta);
+      return RenderResult{job.out, since_ms(t0), out.sample_ms, out.encode_ms, out.pack_ms, out.restore_ms,
+                          out.sample_ms, out.decode_ms, since_ms(io0), out.is_cache_hit != 0, eff_f,
+                          ospec.latent_w * 16, ospec.latent_h * 16, out.audio_samples, out.audio_rate};
+    }
+    owned = copy_output(out);
   }
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
-                     {}, dub_source_video(eff));
+  const auto io0 = Clock::now();
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
@@ -271,6 +278,13 @@ void serve_detail::ServerCore::stop() noexcept {
   stopped = true;
   stop_cv.notify_all();
   draining.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> jlk(jobs_mu);
+    worker_stop = true;
+    queue.clear();
+  }
+  jobs_cv.notify_all();
+  events_cv.notify_all();
   if (backend.cancel) { try { backend.cancel(); } catch (...) {} }
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
@@ -339,6 +353,7 @@ int serve(const ServeConfig& cfg) {
   const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
+  st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
@@ -396,6 +411,7 @@ int serve(const ServeConfig& cfg) {
     try {
       std::vector<std::string> open_options{"preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+      open_options.emplace_back("preview=off");
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));

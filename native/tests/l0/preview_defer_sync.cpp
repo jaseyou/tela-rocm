@@ -2,6 +2,7 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "engine/pipeline.h"
 #include "preview.h"
 #include "test_gpu_utils.h"
 
@@ -64,10 +65,49 @@ void test_preview_defer_sync_gpu_race() {
   std::printf("preview_defer_sync_gpu_race  10-step defer_sync  last_step_ms=%.3f  ok\n", snap.last_step_ms);
 }
 
+void test_preview_null_stream_block_no_uaf() {
+  gpu::Stream compute = gpu::Stream::create(true);
+  constexpr int k_iters = 16;
+  for (int iter = 0; iter < k_iters; ++iter) {
+    auto hud = std::make_unique<cli::PreviewHud>("seedvr2_null_stream.mp4");
+    tela_progress_event start{};
+    start.stage = TELA_STAGE_SAMPLE_START;
+    start.steps = 1;
+    start.blocks = 32;
+    cli::PreviewHud::callback(hud.get(), &start);
+
+    for (int blk = 1; blk <= 32; ++blk) {
+      tela_progress_event ev{};
+      ev.stage = TELA_STAGE_BLOCK;
+      ev.step = 0;
+      ev.steps = 1;
+      ev.block = blk;
+      ev.blocks = 32;
+      ev.cuda_stream = nullptr;
+      cli::PreviewHud::callback(hud.get(), &ev);
+    }
+    const cli::HudSnapshot snap = hud->snapshot();
+    require(snap.block == 32 && snap.blocks == 32,
+            "null-stream TELA_STAGE_BLOCK must update synchronously without deferring onto legacy stream 0");
+    hud.reset();
+  }
+  CUDA_CHECK(cudaStreamSynchronize(nullptr));
+
+  void* captured_stream = nullptr;
+  auto probe_cb = [](void* raw, const tela_progress_event* ev) {
+    *static_cast<void**>(raw) = ev ? ev->cuda_stream : nullptr;
+  };
+  engine::ProgressMeta pm{};
+  engine::emit_progress(+probe_cb, &captured_stream, TELA_STAGE_BLOCK, 0, 1, 1, 32, 64, 64, 1, pm, compute.get());
+  require(captured_stream == compute.get(), "emit_progress must forward explicit cuda_stream");
+  std::printf("preview_null_stream_block_no_uaf  iters=%d  ok\n", k_iters);
+}
+
 }
 
 int main() {
   return test_gpu::run("preview_defer_sync", [] {
     test_preview_defer_sync_gpu_race();
+    test_preview_null_stream_block_no_uaf();
   });
 }

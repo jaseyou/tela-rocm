@@ -329,6 +329,7 @@ struct CodecPaths {
   std::size_t peer_host_need_bytes = 0;
   std::filesystem::path spill_dir;
   std::filesystem::path prompt_dir;
+  bool is_oneshot = false;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
@@ -363,7 +364,8 @@ class Codecs {
   Codecs(const Codecs&) = delete;
   Codecs& operator=(const Codecs&) = delete;
 
-  void configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes = 0);
+  void configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes = 0,
+                 bool is_oneshot = false);
   void set_peer_host_need(std::size_t peer_host_need_bytes) noexcept;
   static bool host_fits_codecs(const CodecPaths& paths) noexcept;
   bool has_resident_text() const noexcept;

@@ -83,9 +83,7 @@ ReuseCache::ReuseCache()
     : copy_(gpu::Stream::create(true)),
       ready_(gpu::Event::create()),
       done_(gpu::Event::create()),
-      step_sync_(gpu::Event::create()),
-      h_ready_(gpu::Event::create()),
-      h_done_(gpu::Event::create()) {}
+      step_sync_(gpu::Event::create()) {}
 
 ReuseCache::~ReuseCache() { release(); }
 
@@ -135,6 +133,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
     log("reuse_cache", std::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
                                    double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
     if (fit == 0) {
+      if (compute) gpu::sync_setup(compute);
       gpu::sync_setup(copy_);
       pinned_.reset();
       blocks_ = 0, heads_ = 0, head_dim_ = 0, hidden_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
@@ -145,6 +144,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
     capped = true;
   }
   if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
+    if (compute) gpu::sync_setup(compute);
     gpu::sync_setup(copy_);
     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   }
@@ -173,15 +173,11 @@ void ReuseCache::commit_store(int block, cudaStream_t compute) {
 
 void ReuseCache::store_boundary(const __nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
-  h_ready_.record(compute);
-  h_ready_.wait_on(copy_);
-  CUDA_CHECK(cudaMemcpyAsync(host_h(), h_tail, h_bytes_, cudaMemcpyDeviceToHost, copy_));
-  h_done_.record(copy_);
+  CUDA_CHECK(cudaMemcpyAsync(host_h(), h_tail, h_bytes_, cudaMemcpyDeviceToHost, compute));
 }
 
 void ReuseCache::load_boundary(__nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
-  h_done_.wait_on(compute);
   CUDA_CHECK(cudaMemcpyAsync(h_tail, host_h(), h_bytes_, cudaMemcpyHostToDevice, compute));
 }
 

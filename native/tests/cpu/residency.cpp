@@ -298,6 +298,15 @@ void test_codec_retention_policy() {
 
   require(vram::eval_codec_retention(0, roomy, 512 * MiB, false) == vram::CodecRetain::vram_tight,
           "tight VRAM without preload evicts text encoder");
+
+  require(vram::eval_codec_retention(0, roomy, 95 * GiB, false, true) == vram::CodecRetain::oneshot,
+          "oneshot evicts resident text encoder even with ample VRAM and host RAM");
+  require(vram::eval_codec_retention(0, roomy, 95 * GiB, true, true) == vram::CodecRetain::oneshot,
+          "oneshot overrides preload_requested and does not retain codecs");
+  require(vram::eval_codec_retention(4 * GiB, tight_ram, 95 * GiB, false, true) == vram::CodecRetain::oneshot,
+          "oneshot takes precedence over host_ram_insufficient");
+  require(vram::eval_codec_retention(0, roomy, 512 * MiB, false, true) == vram::CodecRetain::oneshot,
+          "oneshot takes precedence over vram_tight");
 }
 
 }

@@ -6,7 +6,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "l1/wan_vae_fixtures.h"
-#include "models/wan_vae/kernels/wan_vae_kernels.h"
+#include "models/wan_vae/kernels/ops.h"
 #include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 

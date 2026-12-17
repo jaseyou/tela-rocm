@@ -312,11 +312,16 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {
   if (!canvas.active || canvas.orig_mask.empty() || decoded.frames.empty()) return;
   if (canvas.crop_plan.active) {
+    if (decoded.width != canvas.crop_plan.render_w || decoded.height != canvas.crop_plan.render_h ||
+        decoded.frame_count != canvas.frames)
+      throw std::runtime_error("inpaint: decoded facefix crop size does not match canvas plan");
     decoded.frames = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
                                                       canvas.frames, canvas.crop_plan, mask.feather_px);
     decoded.width = canvas.crop_plan.full_w;
     decoded.height = canvas.crop_plan.full_h;
   } else {
+    if (decoded.width != canvas.width || decoded.height != canvas.height || decoded.frame_count != canvas.frames)
+      throw std::runtime_error("inpaint: decoded size does not match canvas size");
     decoded.frames = engine::inpaint::composite_full(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
                                                      canvas.frames, canvas.height, canvas.width, mask.feather_px);
   }
