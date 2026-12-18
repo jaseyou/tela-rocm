@@ -9,16 +9,16 @@
 <h2 align="center">tela-rocm</h2>
 
 <p align="center">
-  <b>Community AMD ROCm / HIP port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a> (based on upstream <code>v0.5.21</code>)</b><br/>
-  Bare-metal C++20 / HIP inference engine for MiniMax-H3 video/audio/stills, Qwen-Image 2.1, Krea 2, Ideogram 4.6-dev, RelayVSR, SeedVR2, SelfLift 3D, and OpenAI-compatible serving on AMD RDNA 3 &amp; RDNA 4 GPUs.
+  <b>Community AMD ROCm / HIP port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a> (based on upstream <code>v0.5.23</code>)</b><br/>
+  Bare-metal C++20 / HIP inference engine for MiniMax-H3 video/audio/stills (with Spectral Tracing, 3.26× native RDNA video decode, zero-NCCL DiT TP=2, PrefixStream anti-burn &amp; 40 Hz latent chaining), Qwen-Image 2.1, Krea 2, Ideogram 4.6-dev, RelayVSR, SeedVR2, SelfLift 3D, and OpenAI-compatible serving on AMD RDNA 3 &amp; RDNA 4 GPUs.
 </p>
 
 <p align="center">
   <a href="#english"><b>English</b></a> ·
   <a href="#简体中文"><b>简体中文</b></a> ·
-  <a href="#verified-dual-gpu-test-results-v0521"><b>Benchmarks &amp; Visuals (EN)</b></a> ·
-  <a href="#双代-amd-显卡完整实测结果v0521"><b>完整实测与实拍对比 (中文)</b></a> ·
-  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.5.21)</b></a> ·
+  <a href="#verified-test-results-v0523"><b>Benchmarks &amp; Visuals (EN)</b></a> ·
+  <a href="#双代-amd-显卡完整实测结果v0523"><b>完整实测与实拍对比 (中文)</b></a> ·
+  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.5.23)</b></a> ·
   <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> ·
   <a href="LICENSE"><b>License (BUSL-1.1)</b></a>
 </p>
@@ -30,9 +30,21 @@
 ## English
 
 > [!NOTE]
-> **Unofficial Community Port & Licensing:** `tela-rocm` is an independent community AMD ROCm / HIP port tracking upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.21`**, extended with native `Qwen-Image 2.1` and `Krea 2` image engines. All upstream source code and this fork remain licensed under **[BUSL-1.1](LICENSE)** (free for personal, academic, evaluation, and commercial use under `$1M` revenue/funding; see [ENTERPRISE.md](ENTERPRISE.md) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)).
+> **Unofficial Community Port & Licensing:** `tela-rocm` is an independent community AMD ROCm / HIP port tracking upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.23`**, extended with native `Qwen-Image 2.1` and `Krea 2` image engines, zero-NCCL `MiniMax-H3 DiT TP=2`, `PrefixStream` zero-NFE anti-burn, and `Tela-Bridge` 40 Hz latent chaining. All upstream source code and this fork remain licensed under **[BUSL-1.1](LICENSE)** (free for personal, academic, evaluation, and commercial use under `$1M` revenue/funding; see [ENTERPRISE.md](ENTERPRISE.md) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)).
 
-### Highlights of the ROCm `v0.5.21` Port
+### Highlights of the ROCm `v0.5.23` Port
+
+- **New in `v0.5.23-rocm` — Spectral Tracing, 3.26× Native Video Decode, Dual-GPU `TP=2` & Anti-Burn (`PF_DELTA = 0`):**
+  - **Upstream `v0.5.23` on ROCm:** Full support for model-agnostic **Spectral Tracing** (`--spectral on`, coarse-to-fine DCT diffusion), native **BT.709** MP4 VUI color tagging, optional native **FP16** video decoding (`--quant vae-video-dec=fp16`), and per-request HTTP LoRA switching in `tela serve`.
+  - **Native Zero-Shuffle RDNA 4 / RDNA 3 `D=64` Video Decode Kernel (`flash.cu` + L3-Tiled GEMM + Fused `SwiGLU-Quant`):**
+    - Replaces the emulated 40-shuffle `ViT3DDecoder` `D=64` attention path with a register-spill-free native `v_wmma` kernel (`attend_d64_rocm_kernel`, supporting both BF16 & FP16; escape hatch `TELA_ROCM_FLASH64_LEGACY=1`), adds 24 MiB L3-resident chunking for small decoder linear layers, and fuses `SwiGLU` + quantization (`-440 MiB` peak VRAM).
+    - Single-layer decode attention speeds up **`10.4×`** (`43.25 ms → 4.15 ms`, BF16) / **`11.8×`** (`3.60 ms`, FP16) on `R9700 (gfx1201)` and **`6.6×–7.9×`** on `7900 XTX (gfx1100)`.
+    - **Single-GPU `1088×1920` 158-frame (6.58 s) video (`--spectral on`):** on single 32 GB `R9700`, video decode drops **`107.3 s → 32.9 s`** (**`3.26×`**), full render **`751.4 s → 294.9 s`** (**`2.55×`**), peak VRAM **`27.37 GiB`**, fixed-seed parity **`SSIM = 0.9884 / PSNR = 43.92 dB`** (native FP16 decode `125.1 s → 52.6 s`, **`2.38×`**); on single 24 GB `7900 XTX` with `--vram-budget 16gb`, full render drops **`999.0 s → 481.1 s`** (**`2.08×`**, `22.53 GiB` peak).
+  - **Zero-NCCL Dual-GPU `MiniMax-H3 DiT TP=2` (`TELA_TP=2`):**
+    - Native P2P / SDMA INT8 activation overlap (`sdma_q8_overlap`), pure GPU flag synchronization, dual-GPU HIP Graph (`TELA_TP_GRAPH`), and pinned parallel weight loading (`TELA_TP_DEVICES`, `TELA_TP_MODE`, `TELA_TP_PROFILE`).
+    - Verified on **dual 32 GB `R9700` combined (`TP=2`)**: `2K DiT` **`1.78×`**, `736p DiT` **`1.75×`**, exposed communication **`-86.8%`**, rank-0 VRAM **`-31.3%–37.3%`**, `PF_DELTA = 0`.
+  - **Long-Form Video Anti-Burn & 40 Hz Latent Chaining (`PrefixStream` + `Tela-Bridge`):**
+    - Zero-NFE anti-burn controls (`--spectral-clamp`, `--join-match`, `--context-hf-damp`) and 40 Hz latent prefix/stitch continuation (`--prefix-latent`, `--prefix-frames`, `--history-frames`, `--spectral-ref-latent`, `--decode-latent`, `--shots-overlap`).
 
 - **4 Native Image Engine Families on AMD RDNA 3 & RDNA 4 (`HIP Graph ON`, `PF_DELTA = 0`):**
   - **`Qwen-Image 2.1` (`tela_qwen_image21`, community extension):** 60-layer MMDiT (`INT8 ConvRot` / `BF16`), Base (40-step CFG / 4-step Lightning LoRA) and Turbo (8-step `ManualSigmas`) auto-detection, multi-image `--ref` vision editing (`Qwen3-VL 8B` + `WanVAE2_2` 64-ch 16× RGBA, `50.77 dB` roundtrip PSNR), and automatic 512/64 feathered tiled VAE decoding for 2K (`2048×2048` in `11.49 GiB` VRAM on 7900 XTX).
@@ -152,12 +164,30 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   --width 1024 --height 1024 --steps 12 --seed 42 \
   --prompt 'Minimalist Bauhaus poster on cream textured paper with bold text "TELA 0.5.21"' \
   -o ideogram46.png
+# 5. MiniMax-H3 1080p 6.6s with v0.5.23 Spectral Tracing + 3.26x Native Decode
+#    (Single 32 GB R9700: ~295s / 27.37 GiB; on 24 GB 7900 XTX add --vram-budget 16gb: ~481s / 22.53 GiB)
+./build-rocm/tela render \
+  --checkpoint minimax_h3_fused_refdelta_r1024_turbo8_mystic07_antiburn02_int8_convrot.safetensors \
+  --text-encoder qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  --prompt @prompt.txt \
+  --sampler euler --steps 8 --shift 12/3 --cfg 1.0 --seed 42 \
+  --width 1088 --height 1920 --frames 158 \
+  --spark on --spectral on --audio generate \
+  --quant vae-video-enc=fp16 --quant vae-video-dec=int8:bf16 \
+  -o out_1080p.mp4
+
+# 6. Dual-GPU MiniMax-H3 DiT TP=2 (zero NCCL, requires pure INT8 pruned checkpoint on 2 GPUs)
+HIP_VISIBLE_DEVICES=0,1 TELA_TP=2 ./build-rocm/tela render \
+  --checkpoint minimax_h3_singularity_int8.safetensors \
+  --text-encoder qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  --prompt @prompt.txt --width 1920 --height 1088 --frames 125 --spark on --audio generate \
+  -o out_tp2.mp4
 ```
 
 > [!TIP]
 > When running with **ROCm 10.2 / TheRock** SDK wheels, prepend `_rocm_sdk_core/lib` to `LD_LIBRARY_PATH` at runtime so HIP virtual memory (`hipMemRelease`) releases pages cleanly back to `hipMemGetInfo`.
 
-### Important Weight & Video Runtime Notes (`W4A8` / `Spark` / Windowing)
+### Important Weight & Video Runtime Notes (`W4A8` / `Spark` / Windowing / `1080p` VRAM)
 
 > [!WARNING]
 > **`tela` `W4A8` vs. ComfyUI `*_w4a8.safetensors` & Missing Video VAE:**
@@ -165,15 +195,32 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 > - The official `MiniMax-H3-INT4` repository does **not** bundle the video VAE. For MiniMax-H3 video generation, download `minimax_h3_video_vae_int8_convrot.safetensors` separately from `Comfy-Org/MiniMax-H3` (`vae/`) into `$TELA_MODELS/vae/` or `$COMFYUI_MODELS/vae/`.
 
 > [!TIP]
-> **MiniMax-H3 Video Speed & 15s High-Resolution Tips:**
+> **MiniMax-H3 Video Speed, 24 GB 1080p & 15s High-Resolution Tips:**
+> - **24 GB GPUs (`7900 XTX`) at 1080p (`1088×1920` × `158f`):** Pass `--vram-budget 16gb` explicitly so 24 layers stay resident and 26 layers stream cleanly (`22.53 GiB` peak, `0` OOM); default auto budget attempts to keep all 50 layers resident and can run out of workspace during 1080p rendering.
 > - `--spark-warmup` defaults to `0.2` (so an 8-step run executes `ceil(8 * 0.2) = 2` full-dense warmup steps). For apples-to-apples speed comparisons against 0-warmup sparse baselines (or faster 8-step video renders), pass `--spark-warmup 0.125 --spark-topk 0.20` (1 dense step + 7 Spark steps) or `--spark-warmup 0.0`.
 > - For **15 s (`362f`) 1080p / 2K** video, prefer native sliding windows (`--window-frames 49 --window-overlap 9 --window-blend pin` on 32 GB R9700, or `--window-frames 125 --window-overlap 25 --vram-budget 17gb` on 24 GB 7900 XTX) instead of a single 362-frame window: this avoids quadratic $O(N^2)$ attention OOM/slowdown and lets a single 32 GB R9700 render **`2560×1440 × 362f` (`3.69 MP`) in `24.58 GiB` peak VRAM (`50/50` resident)**, and a 24 GB 7900 XTX render `1920×1088 × 362f` in `20.99 GiB`.
 
 ---
 
-### Verified Dual-GPU Test Results (`v0.5.21`)
+### Verified Test Results (`v0.5.23`)
 
-All tests below were executed on Linux `x86_64` on **AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB, ROCm 10.2 / Clang 24)** and **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB, ROCm 7.2.4 / Clang 22 & ROCm 10.2)**. Every test run recorded **`PF_DELTA = 0`** (zero kernel/GPU page faults in `dmesg`).
+All tests below were executed on Linux `x86_64` on **AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB, ROCm 10.2 / Clang 24)** and **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB, ROCm 7.2.4 / Clang 22 & ROCm 10.2)**. Unless explicitly marked **`Dual R9700 (TP=2)`**, every benchmark runs on a **single GPU independently** (not multi-GPU combined). Every run recorded **`PF_DELTA = 0`** (zero kernel/GPU page faults in `dmesg`).
+
+#### 0a. `v0.5.23` Spectral Tracing, Native 3.26× `ViT3DDecoder` & Dual-GPU `TP=2` (`PF_DELTA = 0`)
+
+- **Single-GPU 1080p (`1088×1920`, `158f` / 6.58 s, 8 steps, `--spark on --audio generate`, fixed seed `42`):**
+
+| GPU (Single Card Independently) | Spectral Tracing | Video Decode | DiT Time | Decode Time | Total Time | Speedup | Peak VRAM |
+|---|---|---|---:|---:|---:|---:|---:|
+| 32 GB R9700 (Legacy Decode) | OFF | INT8 | `643.5 s` | `107.5 s` | `751.4 s` | `1.00×` | `27.78 GiB` |
+| 32 GB R9700 (Legacy Decode) | ON | INT8 | `261.0 s` | `107.3 s` | `368.8 s` | `2.04×` | `27.81 GiB` |
+| **32 GB R9700 (`v0.5.23-rocm`)** | **ON** | **INT8** | `261.4 s` | **`32.9 s`** | **`294.9 s`** | **`2.55×`** | **`27.37 GiB`** |
+| 32 GB R9700 (Legacy Decode) | ON | Native FP16 | `262.4 s` | `125.1 s` | `388.2 s` | `1.94×` | `27.87 GiB` |
+| **32 GB R9700 (`v0.5.23-rocm`)** | **ON** | **Native FP16** | `262.9 s` | **`52.6 s`** | **`316.1 s`** | **`2.38×`** | `27.87 GiB` |
+| 24 GB 7900 XTX (`--vram-budget 16gb`) | OFF | INT8 | `933.7 s` | `63.5 s` | `999.0 s` | `1.00×` | `22.49 GiB` |
+| **24 GB 7900 XTX (`--vram-budget 16gb`)** | **ON** | **INT8** | `415.7 s` | `63.5 s` | **`481.1 s`** | **`2.08×`** | `22.53 GiB` |
+
+- **Dual-GPU `MiniMax-H3 DiT TP=2` (`TELA_TP=2`, Dual 32 GB R9700 Combined, `PF_DELTA = 0`):** `2K` (`2560×1440`) DiT **`1.78×`** speedup, `736p` DiT **`1.75×`**, exposed inter-GPU communication cut by **`-86.8%`**, rank-0 peak VRAM reduced by **`-31.3%–37.3%`**.
 
 #### 0. `v0.5.21` Multi-Family Native Image Engines — Dual-GPU Verification (`HIP Graph ON`, `PF_DELTA = 0`)
 
@@ -386,9 +433,21 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 ## 简体中文
 
 > [!NOTE]
-> **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.21`** 的独立社区 AMD ROCm / HIP 移植版本，并在此基础上原生扩展了 `Qwen-Image 2.1` 与 `Krea 2` 两套图像推理引擎。本仓库完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。本仓库仅面向 Linux + AMD ROCm 源码构建，已移除上游 Windows / NVIDIA CUDA 安装脚本与 CI/Release 工作流。
+> **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.23`** 的独立社区 AMD ROCm / HIP 移植版本，并在此基础上原生扩展了 `Qwen-Image 2.1` 与 `Krea 2` 两套图像推理引擎、零 NCCL `MiniMax-H3 DiT TP=2` 双卡协同、`PrefixStream` 零 NFE 防烧糊以及 `Tela-Bridge` 40 Hz 潜空间续接。本仓库完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。本仓库仅面向 Linux + AMD ROCm 源码构建，已移除上游 Windows / NVIDIA CUDA 安装脚本与 CI/Release 工作流。
 
-### 本次 ROCm `v0.5.21` 移植核心特性
+### 本次 ROCm `v0.5.23` 移植核心特性
+
+- **`v0.5.23-rocm` 核心新增：频域加速、原生 3.26× 视频解码核、双卡 `TP=2` 与防烧糊续接（全程 `PF_DELTA = 0`）：**
+  - **同步上游 `v0.5.23` 全特性：** 完整适配模型无关的 **频域加速（Spectral Tracing，`--spectral on`）**、原生 **BT.709** MP4 色彩标签直出、可选原生 **FP16** 视频解码（`--quant vae-video-dec=fp16`）以及 `tela serve` 按请求动态切换 LoRA。
+  - **自研 RDNA 4 / RDNA 3 原生零重排 `D=64` 视频解码注意力核（`flash.cu` + 解码器 L3 分块 + `SwiGLU` 融合量化）：**
+    - 彻底替换 `ViT3DDecoder` 原先每小块 40 次洗牌的兼容模拟路径，编写零溢栈原生 `v_wmma` 解码核（`attend_d64_rocm_kernel`，同时支持 BF16 与 FP16；保留 `TELA_ROCM_FLASH64_LEGACY=1` 回退开关），叠加解码器小权重 24 MiB L3 驻留分块与激活量化融合（峰值显存直省 `440 MiB`）。
+    - 单层解码注意力在 `R9700 (gfx1201)` 上提速 **`10.4×`**（`43.25 ms → 4.15 ms`，BF16）/ **`11.8×`**（`3.60 ms`，FP16），在 `7900 XTX (gfx1100)` 上提速 **`6.6×–7.9×`**。
+    - **各自独立单卡 1080p（`1088×1920`，`158` 帧 / 6.58 秒，`--spectral on`）实测：** 单张 32 GB `R9700` 收尾解码从 **`107.3 s → 32.9 s`**（**`3.26×`**），整片从 **`751.4 s → 294.9 s`**（**`2.55×`**），峰值显存 **`27.37 GiB`**，同种子逐帧对拍 **`SSIM = 0.9884 / PSNR = 43.92 dB`**（原生 FP16 解码亦从 `125.1 s → 52.6 s`、提速 **`2.38×`**）；单张 24 GB `7900 XTX` 配 `--vram-budget 16gb` 整片从 **`999.0 s → 481.1 s`**（**`2.08×`**，峰值 `22.53 GiB`）。
+  - **零 NCCL 双卡 `MiniMax-H3 DiT TP=2`（`TELA_TP=2`）：**
+    - 引入 `sdma_q8_overlap` 异步 INT8 激活重叠传输、纯 GPU 旗标同步、双卡 HIP Graph（`TELA_TP_GRAPH`）与锁页并行权重加载（支持 `TELA_TP_DEVICES` / `TELA_TP_MODE` / `TELA_TP_PROFILE`）。
+    - **双张 32 GB `R9700` 并联（`TP=2`）实测：** `2K` DiT 提速 **`1.78×`**、`736p` DiT 提速 **`1.75×`**，暴露通信降低 **`-86.8%`**，主卡峰值显存直降 **`-31.3%–37.3%`**（`PF_DELTA = 0`）。
+  - **长片零 NFE 防烧糊与 40 Hz 潜空间无缝续接（吸收 `PrefixStream` & `Tela-Bridge`）：**
+    - 原生集成防烧糊三件套（`--spectral-clamp`、`--join-match`、`--context-hf-damp`）与 40 Hz 潜空间接力续拍（`--prefix-latent`、`--prefix-frames`、`--history-frames`、`--spectral-ref-latent`、`--decode-latent`、`--shots-overlap`）。
 
 - **双代 AMD RDNA 3 / RDNA 4 原生支持四大图像引擎家族（全程开启 HIP Graph、`PF_DELTA = 0`）：**
   - **`Qwen-Image 2.1`（`tela_qwen_image21`，社区扩展）：** 原生 60 层 MMDiT（`INT8 ConvRot` / `BF16`），自动识别标准基座（40 步 CFG 或挂载 4 步 `Lightning` LoRA）与官方 `Turbo`（8 步固定 `ManualSigmas`），完整支持多图 `--ref` 参考编辑（`Qwen3-VL 8B` + `WanVAE2_2` 64 通道 16× RGBA，真实权重编解码回环 **`PSNR = 50.77 dB`**），超过 `2.5 MP` 自动启用 512/64 羽化分块 VAE（7900 XTX 跑 `2048×2048` 峰值仅 `11.49 GiB`）。
@@ -464,7 +523,7 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   -o out.png
 
 # 2. 启动 OpenAI 兼容常驻 HTTP 服务（含 /v1/images/generations、/v1/images/edits、/free）
-./build-rocm/tela serve --listen 127.0.0.1:8765 \
+./build-rocm/tela serve --listen 127.0.0.1:8080 \
   --checkpoint /path/to/minimax-h3-image-int4.safetensors --quant dit=w4a8 \
   --text-encoder /path/to/qwen3vl_32b_minimax_h3_int4.safetensors --quant text=w4a8 \
   --lora none --image-vae auto
@@ -496,6 +555,24 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
   --width 1024 --height 1024 --steps 12 --seed 42 \
   --prompt 'Minimalist Bauhaus poster on cream textured paper with bold text "TELA 0.5.21"' \
   -o ideogram46.png
+# 6. MiniMax-H3 1080p 6.6 秒有声视频（v0.5.23 频域加速 + 3.26× 原生解码核）
+#    单张 32 GB R9700 约 295 秒 / 27.37 GiB；单张 24 GB 7900 XTX 请加 --vram-budget 16gb（约 481 秒 / 22.53 GiB）
+./build-rocm/tela render \
+  --checkpoint minimax_h3_fused_refdelta_r1024_turbo8_mystic07_antiburn02_int8_convrot.safetensors \
+  --text-encoder qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  --prompt @prompt.txt \
+  --sampler euler --steps 8 --shift 12/3 --cfg 1.0 --seed 42 \
+  --width 1088 --height 1920 --frames 158 \
+  --spark on --spectral on --audio generate \
+  --quant vae-video-enc=fp16 --quant vae-video-dec=int8:bf16 \
+  -o out_1080p.mp4
+
+# 7. 双卡 MiniMax-H3 DiT TP=2（零 NCCL，需双卡 + 纯 INT8 剪枝权重）
+HIP_VISIBLE_DEVICES=0,1 TELA_TP=2 ./build-rocm/tela render \
+  --checkpoint minimax_h3_singularity_int8.safetensors \
+  --text-encoder qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  --prompt @prompt.txt --width 1920 --height 1088 --frames 125 --spark on --audio generate \
+  -o out_tp2.mp4
 ```
 
 > [!WARNING]
@@ -504,15 +581,32 @@ export COMFYUI_MODELS=/path/to/ComfyUI/models
 > - 官方 `MiniMax-H3-INT4` 仓库**不包含视频 VAE**；跑 MiniMax-H3 视频时需另从 `Comfy-Org/MiniMax-H3` 的 `vae/` 单独下载 `minimax_h3_video_vae_int8_convrot.safetensors` 放入 `$TELA_MODELS/vae/` 或 `$COMFYUI_MODELS/vae/`。
 
 > [!TIP]
-> **MiniMax-H3 视频提速与 15 秒高分避坑提示：**
+> **MiniMax-H3 视频提速、24 GB 跑 1080p 与 15 秒高分避坑提示：**
+> - **24 GB 显卡（`7900 XTX`）跑 1080p（`1088×1920` × `158f`）：** 请显式指定 `--vram-budget 16gb`（24 层常驻显存、26 层边算边流式搬运，峰值稳压在 `22.53 GiB` 零报错）；不指定预算时默认策略会试图将 50 层全塞进显存，可能在分配 1080p 渲染工作区时触发显存不足。
 > - `--spark-warmup` 默认值为 `0.2`（8 步时会按 `ceil(8×0.2) = 2` 强制跑满 **2 步全稠密**）。若在 8 步下追求速度或对标 0 预热稀疏基线，请显式指定 `--spark-warmup 0.125 --spark-topk 0.20`（1 步稠密 + 7 步稀疏）或 `--spark-warmup 0.0`。
 > - 跑 **15 秒（`362f`）1080p / 2K** 视频建议使用原生滑窗（如 32 GB R9700 用 `--window-frames 49 --window-overlap 9 --window-blend pin`，24 GB 7900 XTX 用 `--window-frames 125 --window-overlap 25 --vram-budget 17gb`），避开单窗 362 帧的 $O(N^2)$ 显存墙与长尾耗时：实测单卡 32 GB R9700 可直接跑通 **`2560×1440 / 362f`（`3.69 MP`）且峰值仅 `24.58 GiB`**（`50/50` 全常驻），24 GB 7900 XTX 跑 `1920×1088 / 362f` 峰值仅 `20.99 GiB`。
 
 ---
 
-### 双代 AMD 显卡完整实测结果（`v0.5.21`）
+### 双代 AMD 显卡完整实测结果（`v0.5.23`）
 
-以下全部数据均在 Linux `x86_64` 环境下于 **AMD Radeon AI PRO R9700（`gfx1201`，32 GB，ROCm 10.2 / Clang 24）** 与 **AMD Radeon RX 7900 XTX（`gfx1100`，24 GB，ROCm 7.2.4 / Clang 22 及 ROCm 10.2）** 实机测得，所有轮次 `dmesg` GPU 页错增量均为 **`PF_DELTA = 0`**。
+以下全部数据均在 Linux `x86_64` 环境下于 **AMD Radeon AI PRO R9700（`gfx1201`，32 GB，ROCm 10.2 / Clang 24）** 与 **AMD Radeon RX 7900 XTX（`gfx1100`，24 GB，ROCm 7.2.4 / Clang 22 及 ROCm 10.2）** 实机测得。除明确标注 **双张 `R9700` 并联（`TP=2`）** 的条目外，其余全部为**各自独立单卡实测**，所有轮次 `dmesg` GPU 页错增量均为 **`PF_DELTA = 0`**。
+
+#### 0a. `v0.5.23` 频域加速、原生 3.26× 视频解码核与双卡 `TP=2` 实测（`PF_DELTA = 0`）
+
+- **各自独立单卡 1080p（`1088×1920`，`158` 帧 / 6.58 秒，8 步采样，`--spark on --audio generate`，固定种子 `42`）：**
+
+| 显卡（独立单卡） | 频域加速 | 视频解码模式 | 核心生成（DiT） | 收尾解码（VAE） | 整片总耗时 | 相对基线 | 峰值显存 |
+|---|---|---|---:|---:|---:|---:|---:|
+| 32 GB R9700（旧解码核） | 关闭 | INT8 | `643.5 s` | `107.5 s` | `751.4 s` | `1.00×` | `27.78 GiB` |
+| 32 GB R9700（旧解码核） | 开启 | INT8 | `261.0 s` | `107.3 s` | `368.8 s` | `2.04×` | `27.81 GiB` |
+| **32 GB R9700（`v0.5.23-rocm`）** | **开启** | **INT8** | `261.4 s` | **`32.9 s`** | **`294.9 s`** | **`2.55×`** | **`27.37 GiB`** |
+| 32 GB R9700（旧解码核） | 开启 | 原生 FP16 | `262.4 s` | `125.1 s` | `388.2 s` | `1.94×` | `27.87 GiB` |
+| **32 GB R9700（`v0.5.23-rocm`）** | **开启** | **原生 FP16** | `262.9 s` | **`52.6 s`** | **`316.1 s`** | **`2.38×`** | `27.87 GiB` |
+| 24 GB 7900 XTX（16 GB 预算） | 关闭 | INT8 | `933.7 s` | `63.5 s` | `999.0 s` | `1.00×` | `22.49 GiB` |
+| **24 GB 7900 XTX（16 GB 预算）** | **开启** | **INT8** | `415.7 s` | `63.5 s` | **`481.1 s`** | **`2.08×`** | `22.53 GiB` |
+
+- **双张 32 GB `R9700` 并联 `MiniMax-H3 DiT TP=2`（`TELA_TP=2`，`PF_DELTA = 0`）：** `2K`（`2560×1440`）DiT 提速 **`1.78×`**，`736p` DiT 提速 **`1.75×`**，暴露通信下降 **`-86.8%`**，主卡峰值显存下降 **`-31.3%–37.3%`**。
 
 #### 0. `v0.5.21` 四大原生图像引擎双卡实测（全程 HIP Graph 开启，`PF_DELTA = 0`）
 
