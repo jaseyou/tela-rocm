@@ -1,0 +1,131 @@
+name: Build Windows ROCm
+
+on:
+  push:
+    tags:
+      - "v*-rocm*"
+  workflow_dispatch:
+    inputs:
+      package_version:
+        description: "发行包版本号（留空则自动取标签名或 v0.5.23-rocm.1）"
+        required: false
+        default: "v0.5.23-rocm.1"
+      archs:
+        description: "目标 AMD GPU 架构列表（分号分隔）"
+        required: false
+        default: "gfx1201;gfx1200;gfx1100"
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-rocm:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Enable long paths
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version and target architectures
+        id: cfg
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.package_version }}"
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $ver = "${{ github.ref_name }}"
+            } else {
+              $ver = "v0.5.23-rocm.1"
+            }
+          }
+          $archs = "${{ github.event.inputs.archs }}"
+          if ([string]::IsNullOrWhiteSpace($archs)) {
+            $archs = "gfx1201;gfx1200;gfx1100"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "archs=$archs" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "PackageVersion=$ver"
+          Write-Host "Archs=$archs"
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          }
+          $ffDir = Split-Path (Get-Command ffmpeg).Source -Parent
+          Add-Content -Path $env:GITHUB_PATH -Value $ffDir
+          ffmpeg -version | Select-Object -First 2
+
+      - name: Build tela-rocm for Windows (ROCm 10.2)
+        shell: pwsh
+        run: |
+          .\scripts\build_rocm_win.ps1 `
+            -AutoInstallSdk `
+            -Archs "${{ steps.cfg.outputs.archs }}" `
+            -PackageVersion "${{ steps.cfg.outputs.version }}" `
+            -BuildTests `
+            -RunCpuTests `
+            -PackageZip
+
+      - name: Verify architecture code objects in Windows binaries
+        if: success()
+        shell: pwsh
+        run: |
+          $pkg = "dist-rocm-win\tela-rocm-${{ steps.cfg.outputs.version }}-windows-x86_64"
+          $archList = "${{ steps.cfg.outputs.archs }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
+          foreach ($f in @("$pkg\bin\tela.dll", "$pkg\tests\test_kernels_linear_int8.exe", "$pkg\tests\test_kernels_linear_w4a8.exe")) {
+            if (Test-Path $f) {
+              $bytes = [System.IO.File]::ReadAllBytes($f)
+              $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
+              $summary = @()
+              foreach ($a in $archList) {
+                $cnt = ([regex]::Matches($txt, [regex]::Escape($a))).Count
+                $summary += "$a=$cnt"
+                if ($cnt -eq 0) {
+                  throw "Missing code object for $a in $f"
+                }
+              }
+              Write-Host ("$f => " + ($summary -join ", "))
+            }
+          }
+
+      - name: Upload Windows build artifact
+        if: always() && hashFiles('dist-rocm-win/*.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: tela-rocm-${{ steps.cfg.outputs.version }}-windows-x86_64
+          path: dist-rocm-win/tela-rocm-${{ steps.cfg.outputs.version }}-windows-x86_64.zip
+          retention-days: 14
+
+      - name: Attach Windows package to GitHub Release (on tag push)
+        if: success() && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.cfg.outputs.version }}"
+          $zip = "dist-rocm-win\tela-rocm-$ver-windows-x86_64.zip"
+          $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          "$sha  tela-rocm-$ver-windows-x86_64.zip" | Out-File -Encoding ascii "dist-rocm-win\SHA256SUMS-windows.txt"
+          gh release view "$ver" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$ver" "$zip" "dist-rocm-win\SHA256SUMS-windows.txt" --title "tela-rocm $ver" --generate-notes
+          } else {
+            gh release upload "$ver" "$zip" "dist-rocm-win\SHA256SUMS-windows.txt" --clobber
+          }
