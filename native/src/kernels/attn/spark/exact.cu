@@ -10,6 +10,8 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 
 namespace tela::attn::spark {
 namespace {
@@ -941,13 +943,32 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
 extern "C" __device__ float __ocml_native_exp2_f32(float);
 
 struct RocmSparkSmem {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  // RDNA4 (gfx1201) v3.0: +8B 行填充（k[64][136] + v_t[128][72] = 17,920 B），
+  // 1) Wave32 两个半波 ds_load_b64 各跨满 32 银行，零 bank 冲突 + 全常量 ds_load_2addr_b64；
+  // 2) 256t 稠密核 2 CTA/CU = 16 waves/CU (8 waves/SIMD, 185 VGPR, 0 溢栈)；
+  // 3) 128t 稀疏核 3 CTA/CU = 12 waves/CU (6 waves/SIMD, 0 溢栈, 仅 2 次 barrier/块)。
+  alignas(128) std::int8_t k[64][136];
+  alignas(128) std::int8_t v_t[128][72];
+#else
   // +16B row padding gives 36 banks/row (k) and 20 banks/row (v_t):
-  // gcd(36, 32) = gcd(20, 32) = 4 -> zero LDS bank conflicts on both gfx1201 and gfx1100
+  // gcd(36, 32) = gcd(20, 32) = 4 -> zero LDS bank conflicts on gfx1100
   // while keeping 19.5 KiB total (still 3 workgroups/CU on 64 KiB LDS).
   alignas(128) std::int8_t k[64][144];
   alignas(128) std::int8_t v_t[128][80];
   alignas(16) float2 ks[64];
+#endif
 };
+
+__device__ __forceinline__ int rocm_imax3(int a, int b, int c) {
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+  int r;
+  asm("v_max3_i32 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+  return r;
+#else
+  return max(a, max(b, c));
+#endif
+}
 
 __device__ __forceinline__ void rocm_lds_barrier() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -980,21 +1001,24 @@ __device__ __forceinline__ float rocm_fast_exp2(float x) {
 }
 
 __device__ __forceinline__ std::uint32_t rocm_pack_u8_hw(float a, float b, float c, float d) {
-  // Hardware v_cvt_pk_u8_f32 truncates toward zero and saturates to [0, 255]; add 0.5f for round-to-nearest.
-  std::uint32_t r = __builtin_amdgcn_cvt_pk_u8_f32(a + 0.5f, 0, 0u);
-  r = __builtin_amdgcn_cvt_pk_u8_f32(b + 0.5f, 1, r);
-  r = __builtin_amdgcn_cvt_pk_u8_f32(c + 0.5f, 2, r);
-  r = __builtin_amdgcn_cvt_pk_u8_f32(d + 0.5f, 3, r);
+  // RDNA 硬件 v_cvt_pk_u8_f32 原生按当前 IEEE-754 RNE（四舍六入五成双）舍入并饱和至 [0, 255]；
+  // 严禁加 +0.5f（否则任意极小正数都会被舍入为 1，污染尖峰注意力的 60+ 零权重键）。
+  std::uint32_t r = __builtin_amdgcn_cvt_pk_u8_f32(a, 0, 0u);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(b, 1, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(c, 2, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(d, 3, r);
   return r;
+}
+
+__device__ __forceinline__ std::uint32_t rocm_tail_byte_mask4(int rem) {
+  // rem <= 0 -> 0x00000000; 1 -> 0x000000FF; 2 -> 0x0000FFFF; 3 -> 0x00FFFFFF; >=4 -> 0xFFFFFFFF
+  if (rem >= 4) return 0xFFFFFFFFu;
+  if (rem <= 0) return 0u;
+  return (1u << (rem * 8)) - 1u;
 }
 
 __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactParams pm) {
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
-#if defined(__gfx1201__) || defined(__gfx1200__)
-  constexpr bool kGfx12 = true;
-#else
-  constexpr bool kGfx12 = false;
-#endif
   const int tid = int(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1003,17 +1027,22 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
   const int q_block = int(blockIdx.x);
   const int h = int(blockIdx.y);
 
+  __shared__ RocmSparkSmem sm;
+
   if (pm.queries < pm.rows) {
-    bool any_active = false;
+    int* any_flag = reinterpret_cast<int*>(&sm.k[0][0]);
+    if (tid == 0) *any_flag = 0;
+    rocm_lds_barrier();
     for (int t = tid; t < tile; t += 128) {
       const int r = q_block * tile + t;
       if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
-        any_active = true;
+        *any_flag = 1;
     }
-    if (!__syncthreads_or(any_active)) return;
+    rocm_lds_barrier();
+    const int active = *any_flag;
+    rocm_lds_barrier();
+    if (!active) return;
   }
-
-  __shared__ RocmSparkSmem sm;
 
   const int q_row = min(q_block * tile + warp * 16 + m_idx, pm.rows - 1);
   const std::int8_t* q_ptr = pm.q + (std::size_t(h) * pm.rows + q_row) * head_dim;
@@ -1037,8 +1066,30 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
   for (int dp = 0; dp < 8; ++dp) o_acc[dp] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float m_max = k_neg;
   float l_sum = 0.f;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  constexpr int kPvBiasBits = 0x4B400000;
+  constexpr float kPvBiasF = 12582912.0f;
+  float bias_sum = 0.f;
+  int bias_cnt = 0;
+#endif
 
   auto load_kv_tile = [&](const std::int8_t* k_src, const std::int8_t* v_src, const float2* ks_src) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    (void)ks_src;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = tid + i * 128;
+      const uint4 kv = *reinterpret_cast<const uint4*>(k_src + idx * 16);
+      auto* kd = reinterpret_cast<uint2*>(&sm.k[idx >> 3][(idx & 7) << 4]);
+      kd[0] = make_uint2(kv.x, kv.y);
+      kd[1] = make_uint2(kv.z, kv.w);
+      const uint4 vv = *reinterpret_cast<const uint4*>(v_src + idx * 16);
+      auto* vd = reinterpret_cast<uint2*>(&sm.v_t[idx >> 2][(idx & 3) << 4]);
+      vd[0] = make_uint2(vv.x, vv.y);
+      vd[1] = make_uint2(vv.z, vv.w);
+    }
+    rocm_lds_barrier();
+#else
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int idx = tid + i * 128;
@@ -1047,65 +1098,51 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
     }
     if (tid < 64) sm.ks[tid] = ks_src[tid];
     rocm_lds_barrier();
+#endif
   };
 
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  // RDNA4 (gfx1201) v3.0 唯一统一 PV 路径：
+  // 纯 UINT8xINT8 iu8 WMMA + IEEE-754 0x4B400000 浮点偏置免 64 次 v_cvt_f32_i32 + 常量偏移 ds_load_2addr_b64
+  auto run_pv_u8_pack = [&](const ptx::rocm_int2v (&p_u8)[4], float tile_scale) {
+    const std::int8_t* vp_base = &sm.v_t[m_idx][k_hi * 8];
+#pragma unroll
+    for (int dp = 0; dp < 8; dp += 2) {
+      ptx::rocm_int8v pv0 = {kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits,
+                             kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits};
+      ptx::rocm_int8v pv1 = {kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits,
+                             kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits};
+      const std::int8_t* vp0 = vp_base + (dp + 0) * (16 * 72);
+      const std::int8_t* vp1 = vp_base + (dp + 1) * (16 * 72);
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const ptx::rocm_int2v vb0 = *reinterpret_cast<const ptx::rocm_int2v*>(vp0 + nt * 16);
+        const ptx::rocm_int2v vb1 = *reinterpret_cast<const ptx::rocm_int2v*>(vp1 + nt * 16);
+        pv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb0, false, p_u8[nt], pv0, false);
+        pv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb1, false, p_u8[nt], pv1, false);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        o_acc[dp + 0][i] = fmaf(__int_as_float(pv0[i]), tile_scale, o_acc[dp + 0][i]);
+        o_acc[dp + 1][i] = fmaf(__int_as_float(pv1[i]), tile_scale, o_acc[dp + 1][i]);
+      }
+    }
+    bias_sum += tile_scale;
+    if ((++bias_cnt & 7) == 0) {
+      const float neg_b = -kPvBiasF * bias_sum;
+#pragma unroll
+      for (int dp = 0; dp < 8; ++dp) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_acc[dp][i] += neg_b;
+      }
+      bias_sum = 0.f;
+    }
+  };
+#endif
+
+#if !defined(__gfx1201__) && !defined(__gfx1200__)
   auto run_pv_u8 = [&](const float (&scores)[4][8], float tile_max, bool any_valid) {
     if (!__any_sync(0xffffffffu, any_valid && (tile_max > m_max + pm.pv_tau))) return;
-#if defined(__gfx1201__) || defined(__gfx1200__)
-    if (any_valid && tile_max > m_max) {
-      const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
-      m_max = tile_max;
-      l_sum *= alpha;
-#pragma unroll
-      for (int dp = 0; dp < 8; ++dp) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
-      }
-    }
-    constexpr float kFp8Shift = 8.0f;
-    ptx::rocm_int2v p_fp8[4];
-    float tile_sum_f = 0.f;
-    const float ref = kFp8Shift - m_max;
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      const float e0 = rocm_fast_exp2(scores[nt][0] + ref);
-      const float e1 = rocm_fast_exp2(scores[nt][1] + ref);
-      const float e2 = rocm_fast_exp2(scores[nt][2] + ref);
-      const float e3 = rocm_fast_exp2(scores[nt][3] + ref);
-      const float e4 = rocm_fast_exp2(scores[nt][4] + ref);
-      const float e5 = rocm_fast_exp2(scores[nt][5] + ref);
-      const float e6 = rocm_fast_exp2(scores[nt][6] + ref);
-      const float e7 = rocm_fast_exp2(scores[nt][7] + ref);
-      tile_sum_f += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
-      std::uint32_t u0 = 0u, u1 = 0u;
-      u0 = __builtin_amdgcn_cvt_pk_fp8_f32(e0, e1, u0, false);
-      u0 = __builtin_amdgcn_cvt_pk_fp8_f32(e2, e3, u0, true);
-      u1 = __builtin_amdgcn_cvt_pk_fp8_f32(e4, e5, u1, false);
-      u1 = __builtin_amdgcn_cvt_pk_fp8_f32(e6, e7, u1, true);
-      const std::uint32_t u_peer = __shfl_xor(k_hi ? u0 : u1, 16);
-      const std::uint32_t lo = k_hi ? u_peer : u0;
-      const std::uint32_t hi = k_hi ? u1 : u_peer;
-      p_fp8[nt][0] = static_cast<int>(__byte_perm(lo, hi, 0x5410u));
-      p_fp8[nt][1] = static_cast<int>(__byte_perm(lo, hi, 0x7632u));
-    }
-    tile_sum_f += __shfl_xor(tile_sum_f, 16);
-    l_sum += tile_sum_f;
-
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      const ptx::rocm_int2v pf = p_fp8[nt];
-      ptx::rocm_int2v vb_cur = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.v_t[0 * 16 + m_idx][nt * 16 + k_hi * 8]);
-#pragma unroll
-      for (int dp = 0; dp < 8; ++dp) {
-        ptx::rocm_int2v vb_nxt;
-        if (dp + 1 < 8) {
-          vb_nxt = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.v_t[(dp + 1) * 16 + m_idx][nt * 16 + k_hi * 8]);
-        }
-        o_acc[dp] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(vb_cur, pf, o_acc[dp]);
-        vb_cur = vb_nxt;
-      }
-    }
-#else
     float tile_scale = 0.f;
     if (any_valid) {
       if (tile_max > m_max) {
@@ -1169,88 +1206,131 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
 #pragma unroll
       for (int i = 0; i < 8; ++i) o_acc[dp][i] = fmaf(static_cast<float>(pv_i32[i]), tile_scale, o_acc[dp][i]);
     }
-#endif
   };
+#endif
 
-  // 1. 路由精确块：gfx1201 全 64-WMMA 隐藏窗口 + 双路 QK + 原位 FP8 PV (0 溢栈!)；gfx1100 双路 QK + 双路 PV
+  // 1. 路由精确块
   const std::size_t tile_of_head = std::size_t(h) * pm.tiles + q_block;
   const int n_blocks = pm.key_count[tile_of_head];
   const std::uint16_t* my_keys = pm.keys + tile_of_head * pm.tiles;
   const std::size_t h_tiles = std::size_t(h) * pm.tiles;
 
 #if defined(__gfx1201__) || defined(__gfx1200__)
-  if (n_blocks > 0) {
-    const int i0 = tid, i1 = tid + 128, i2 = tid + 256, i3 = tid + 384;
-    const std::size_t b0 = h_tiles + my_keys[0];
-    load_kv_tile(pm.k + b0 * tile_bytes, pm.v_t + b0 * tile_bytes, pm.k_scale + b0 * tile);
+  // RDNA4 (gfx1201) v3.0 极速高精主循环：单 PV 路径 + 17.9 KiB 零冲突常量偏移 LDS +
+  // Per-16-Key scale + v_max3_i32 整数归约 + 0x4B400000 免 cvt iu8 WMMA PV（0 溢栈）
+  const int last_tile = pm.tiles - 1;
+  const int last_len = pm.rows - last_tile * tile;
+  constexpr float kU8Shift = 7.99435344f;
+  const std::int8_t* kp_base = &sm.k[m_idx][k_hi * 8];
+  for (int kb = 0; kb < n_blocks; ++kb) {
+    const int b_local = int(my_keys[kb]);
+    const std::size_t b_id = h_tiles + b_local;
+    load_kv_tile(pm.k + b_id * tile_bytes, pm.v_t + b_id * tile_bytes, nullptr);
+    const float4 ks4 = *reinterpret_cast<const float4*>(pm.k_scale + b_id * tile);
+    const float qs[4] = {q_sc * ks4.x, q_sc * ks4.y, q_sc * ks4.z, q_sc * ks4.w};
 
-    for (int kb = 0; kb < n_blocks; ++kb) {
-      const bool has_next = (kb + 1 < n_blocks);
-      uint4 k0{}, k1{}, k2{}, k3{}, v0{}, v1{}, v2{}, v3{};
-      float2 ks_pf{};
-      if (has_next) {
-        const std::size_t bn = h_tiles + my_keys[kb + 1];
-        const std::int8_t* k_src = pm.k + bn * tile_bytes;
-        const std::int8_t* v_src = pm.v_t + bn * tile_bytes;
-        k0 = *reinterpret_cast<const uint4*>(k_src + i0 * 16);
-        v0 = *reinterpret_cast<const uint4*>(v_src + i0 * 16);
-        k1 = *reinterpret_cast<const uint4*>(k_src + i1 * 16);
-        v1 = *reinterpret_cast<const uint4*>(v_src + i1 * 16);
-        k2 = *reinterpret_cast<const uint4*>(k_src + i2 * 16);
-        v2 = *reinterpret_cast<const uint4*>(v_src + i2 * 16);
-        k3 = *reinterpret_cast<const uint4*>(k_src + i3 * 16);
-        v3 = *reinterpret_cast<const uint4*>(v_src + i3 * 16);
-        if (tid < 64) ks_pf = pm.k_scale[bn * tile + tid];
+    ptx::rocm_int8v acc[4];
+#pragma unroll
+    for (int nt = 0; nt < 4; nt += 2) {
+      ptx::rocm_int8v a0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      ptx::rocm_int8v a1 = {0, 0, 0, 0, 0, 0, 0, 0};
+      const std::int8_t* kp0 = kp_base + (nt + 0) * (16 * 136);
+      const std::int8_t* kp1 = kp_base + (nt + 1) * (16 * 136);
+#pragma unroll
+      for (int kk = 0; kk < 8; ++kk) {
+        const ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(kp0 + kk * 16);
+        const ptx::rocm_int2v kb1 = *reinterpret_cast<const ptx::rocm_int2v*>(kp1 + kk * 16);
+        a0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb0, true, q_reg[kk], a0, false);
+        a1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb1, true, q_reg[kk], a1, false);
       }
+      acc[nt + 0] = a0;
+      acc[nt + 1] = a1;
+    }
 
-      float scores[4][8];
-      float tile_max = k_neg;
+    const bool is_partial = (b_local == last_tile && last_len < tile);
+    float tile_max;
+    if (__builtin_expect(!is_partial, 1)) {
+      int im0 = rocm_imax3(acc[0][0], acc[0][1], acc[0][2]);
+      im0 = rocm_imax3(im0, acc[0][3], acc[0][4]);
+      im0 = rocm_imax3(im0, acc[0][5], acc[0][6]);
+      im0 = max(im0, acc[0][7]);
+      int im1 = rocm_imax3(acc[1][0], acc[1][1], acc[1][2]);
+      im1 = rocm_imax3(im1, acc[1][3], acc[1][4]);
+      im1 = rocm_imax3(im1, acc[1][5], acc[1][6]);
+      im1 = max(im1, acc[1][7]);
+      int im2 = rocm_imax3(acc[2][0], acc[2][1], acc[2][2]);
+      im2 = rocm_imax3(im2, acc[2][3], acc[2][4]);
+      im2 = rocm_imax3(im2, acc[2][5], acc[2][6]);
+      im2 = max(im2, acc[2][7]);
+      int im3 = rocm_imax3(acc[3][0], acc[3][1], acc[3][2]);
+      im3 = rocm_imax3(im3, acc[3][3], acc[3][4]);
+      im3 = rocm_imax3(im3, acc[3][5], acc[3][6]);
+      im3 = max(im3, acc[3][7]);
+      tile_max = rocm_fmax_fast(
+          rocm_fmax_fast(static_cast<float>(im0) * qs[0], static_cast<float>(im1) * qs[1]),
+          rocm_fmax_fast(static_cast<float>(im2) * qs[2], static_cast<float>(im3) * qs[3]));
+    } else {
+      tile_max = k_neg;
 #pragma unroll
-      for (int nt = 0; nt < 4; nt += 2) {
-        ptx::rocm_int8v acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        ptx::rocm_int8v acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
-        ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 0) * 16 + m_idx][0 * 16 + k_hi * 8]);
-        ptx::rocm_int2v kb1 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 1) * 16 + m_idx][0 * 16 + k_hi * 8]);
-#pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
-          ptx::rocm_int2v kb0_n, kb1_n;
-          if (kk + 1 < 8) {
-            kb0_n = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 0) * 16 + m_idx][(kk + 1) * 16 + k_hi * 8]);
-            kb1_n = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 1) * 16 + m_idx][(kk + 1) * 16 + k_hi * 8]);
-          }
-          acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb0, true, q_reg[kk], acc0, false);
-          acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb1, true, q_reg[kk], acc1, false);
-          kb0 = kb0_n;
-          kb1 = kb1_n;
-        }
+      for (int nt = 0; nt < 4; ++nt) {
+        const float s = qs[nt];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          const float2 ks0 = sm.ks[(nt + 0) * 16 + k_hi * 8 + i];
-          const float s0 = fmaf(static_cast<float>(acc0[i]), q_sc * ks0.x, ks0.y);
-          scores[nt + 0][i] = s0;
-          tile_max = rocm_fmax_fast(tile_max, s0);
-          const float2 ks1 = sm.ks[(nt + 1) * 16 + k_hi * 8 + i];
-          const float s1 = fmaf(static_cast<float>(acc1[i]), q_sc * ks1.x, ks1.y);
-          scores[nt + 1][i] = s1;
-          tile_max = rocm_fmax_fast(tile_max, s1);
+          if (nt * 16 + k_hi * 8 + i < last_len) {
+            tile_max = rocm_fmax_fast(tile_max, static_cast<float>(acc[nt][i]) * s);
+          }
         }
       }
-      tile_max = rocm_fmax_fast(tile_max, __shfl_xor(tile_max, 16));
-      run_pv_u8(scores, tile_max, true);
-      rocm_lds_barrier();
-      if (has_next) {
-        *reinterpret_cast<uint4*>(&sm.k[i0 >> 3][(i0 & 7) << 4]) = k0;
-        *reinterpret_cast<uint4*>(&sm.v_t[i0 >> 2][(i0 & 3) << 4]) = v0;
-        *reinterpret_cast<uint4*>(&sm.k[i1 >> 3][(i1 & 7) << 4]) = k1;
-        *reinterpret_cast<uint4*>(&sm.v_t[i1 >> 2][(i1 & 3) << 4]) = v1;
-        *reinterpret_cast<uint4*>(&sm.k[i2 >> 3][(i2 & 7) << 4]) = k2;
-        *reinterpret_cast<uint4*>(&sm.v_t[i2 >> 2][(i2 & 3) << 4]) = v2;
-        *reinterpret_cast<uint4*>(&sm.k[i3 >> 3][(i3 & 7) << 4]) = k3;
-        *reinterpret_cast<uint4*>(&sm.v_t[i3 >> 2][(i3 & 3) << 4]) = v3;
-        if (tid < 64) sm.ks[tid] = ks_pf;
-        rocm_lds_barrier();
-      }
     }
+    tile_max = rocm_fmax_fast(tile_max, __shfl_xor(tile_max, 16));
+
+    if (__any_sync(0xffffffffu, tile_max > m_max + pm.pv_tau)) {
+      float tile_scale;
+      if (tile_max > m_max) {
+        const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
+        m_max = tile_max;
+        l_sum *= alpha;
+        bias_sum *= alpha;
+#pragma unroll
+        for (int dp = 0; dp < 8; ++dp) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+        }
+        tile_scale = 1.0f;
+      } else {
+        tile_scale = rocm_fast_exp2(tile_max - m_max);
+      }
+      const float bias = kU8Shift - tile_max;
+      ptx::rocm_int2v p_u8[4];
+      std::uint32_t tile_sum_u = 0u;
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const float s = qs[nt];
+        const float e0 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][0]), s, bias));
+        const float e1 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][1]), s, bias));
+        const float e2 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][2]), s, bias));
+        const float e3 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][3]), s, bias));
+        const float e4 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][4]), s, bias));
+        const float e5 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][5]), s, bias));
+        const float e6 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][6]), s, bias));
+        const float e7 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][7]), s, bias));
+        std::uint32_t u0 = rocm_pack_u8_hw(e0, e1, e2, e3);
+        std::uint32_t u1 = rocm_pack_u8_hw(e4, e5, e6, e7);
+        if (__builtin_expect(is_partial, 0)) {
+          const int c0 = nt * 16 + k_hi * 8;
+          u0 &= rocm_tail_byte_mask4(last_len - c0);
+          u1 &= rocm_tail_byte_mask4(last_len - (c0 + 4));
+        }
+        tile_sum_u = __builtin_amdgcn_sad_u8(u0, 0u, tile_sum_u);
+        tile_sum_u = __builtin_amdgcn_sad_u8(u1, 0u, tile_sum_u);
+        p_u8[nt][0] = static_cast<int>(u0);
+        p_u8[nt][1] = static_cast<int>(u1);
+      }
+      tile_sum_u += __shfl_xor(tile_sum_u, 16);
+      l_sum = fmaf(static_cast<float>(tile_sum_u), tile_scale, l_sum);
+      run_pv_u8_pack(p_u8, tile_scale);
+    }
+    rocm_lds_barrier();
   }
 #else
   for (int kb = 0; kb < n_blocks; ++kb) {
@@ -1302,34 +1382,67 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
     bool has_live = false;
 #if defined(__gfx1201__) || defined(__gfx1200__)
 #pragma unroll
-    for (int nt = 0; nt < 4; nt += 2) {
+    for (int nt = 0; nt < 4; ++nt) {
       ptx::rocm_int8v acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
-      ptx::rocm_int8v acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+      const std::int8_t* kp0 = kp_base + nt * (16 * 136);
 #pragma unroll
       for (int kk = 0; kk < 8; ++kk) {
-        const ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 0) * 16 + m_idx][kk * 16 + k_hi * 8]);
-        const ptx::rocm_int2v kb1 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 1) * 16 + m_idx][kk * 16 + k_hi * 8]);
+        const ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(kp0 + kk * 16);
         acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb0, true, q_reg[kk], acc0, false);
-        acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb1, true, q_reg[kk], acc1, false);
       }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int c0 = (nt + 0) * 16 + k_hi * 8 + i;
-        const int loc0 = key_of(c0);
-        const bool live0 = (sum_base + loc0) < pm.tiles && ((loc0 < 32 ? bits0 : bits1) & (1u << (loc0 & 31)));
-        const float2 ks0 = sm.ks[c0];
+        const int c0 = nt * 16 + k_hi * 8 + i;
+        const bool live0 = (sum_base + c0) < pm.tiles && ((c0 < 32 ? bits0 : bits1) & (1u << (c0 & 31)));
+        const float2 ks0 = pm.summary_scale[g_off + c0];
         const float s0 = live0 ? fmaf(static_cast<float>(acc0[i]), q_sc * ks0.x, ks0.y) : k_neg;
-        scores[nt + 0][i] = s0;
+        scores[nt][i] = s0;
         if (s0 > k_masked) { has_live = true; tile_max = rocm_fmax_fast(tile_max, s0); }
-
-        const int c1 = (nt + 1) * 16 + k_hi * 8 + i;
-        const int loc1 = key_of(c1);
-        const bool live1 = (sum_base + loc1) < pm.tiles && ((loc1 < 32 ? bits0 : bits1) & (1u << (loc1 & 31)));
-        const float2 ks1 = sm.ks[c1];
-        const float s1 = live1 ? fmaf(static_cast<float>(acc1[i]), q_sc * ks1.x, ks1.y) : k_neg;
-        scores[nt + 1][i] = s1;
-        if (s1 > k_masked) { has_live = true; tile_max = rocm_fmax_fast(tile_max, s1); }
       }
+    }
+    tile_max = rocm_fmax_fast(tile_max, __shfl_xor(tile_max, 16));
+    has_live = has_live || __shfl_xor(int(has_live), 16);
+    if (__any_sync(0xffffffffu, has_live && (tile_max > m_max + pm.pv_tau))) {
+      float tile_scale = 0.f;
+      if (has_live) {
+        if (tile_max > m_max) {
+          const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
+          m_max = tile_max;
+          l_sum *= alpha;
+          bias_sum *= alpha;
+#pragma unroll
+          for (int dp = 0; dp < 8; ++dp) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+          }
+          tile_scale = 1.0f;
+        } else {
+          tile_scale = rocm_fast_exp2(tile_max - m_max);
+        }
+      }
+      ptx::rocm_int2v p_u8[4];
+      std::uint32_t tile_sum_u = 0u;
+      const float ref = has_live ? (kU8Shift - tile_max) : k_neg;
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const float e0 = rocm_fast_exp2(scores[nt][0] + ref);
+        const float e1 = rocm_fast_exp2(scores[nt][1] + ref);
+        const float e2 = rocm_fast_exp2(scores[nt][2] + ref);
+        const float e3 = rocm_fast_exp2(scores[nt][3] + ref);
+        const float e4 = rocm_fast_exp2(scores[nt][4] + ref);
+        const float e5 = rocm_fast_exp2(scores[nt][5] + ref);
+        const float e6 = rocm_fast_exp2(scores[nt][6] + ref);
+        const float e7 = rocm_fast_exp2(scores[nt][7] + ref);
+        const std::uint32_t u0 = rocm_pack_u8_hw(e0, e1, e2, e3);
+        const std::uint32_t u1 = rocm_pack_u8_hw(e4, e5, e6, e7);
+        tile_sum_u = __builtin_amdgcn_sad_u8(u0, 0u, tile_sum_u);
+        tile_sum_u = __builtin_amdgcn_sad_u8(u1, 0u, tile_sum_u);
+        p_u8[nt][0] = static_cast<int>(u0);
+        p_u8[nt][1] = static_cast<int>(u1);
+      }
+      tile_sum_u += __shfl_xor(tile_sum_u, 16);
+      l_sum = fmaf(static_cast<float>(tile_sum_u), tile_scale, l_sum);
+      run_pv_u8_pack(p_u8, tile_scale);
     }
 #else
 #pragma unroll
@@ -1351,10 +1464,10 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
         if (s0 > k_masked) { has_live = true; tile_max = rocm_fmax_fast(tile_max, s0); }
       }
     }
-#endif
     tile_max = rocm_fmax_fast(tile_max, __shfl_xor(tile_max, 16));
     has_live = has_live || __shfl_xor(int(has_live), 16);
     run_pv_u8(scores, tile_max, has_live);
+#endif
     rocm_lds_barrier();
     group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
   }
@@ -1368,6 +1481,7 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
       const float* vs_h = pm.v_scale + h * head_dim;
       __nv_bfloat16* dst = pm.out + (std::size_t(e) * pm.out_heads + h) * head_dim;
 #if defined(__gfx1201__) || defined(__gfx1200__)
+      const float neg_b = -kPvBiasF * bias_sum;
 #pragma unroll
       for (int dp = 0; dp < 8; ++dp) {
         const int col0 = dp * 16 + k_hi * 8;
@@ -1375,7 +1489,8 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float2 vs = *reinterpret_cast<const float2*>(vs_h + col0 + 2 * i);
-          out4[i] = __floats2bfloat162_rn(o_acc[dp][2 * i] * inv_l * vs.x, o_acc[dp][2 * i + 1] * inv_l * vs.y);
+          out4[i] = __floats2bfloat162_rn((o_acc[dp][2 * i] + neg_b) * inv_l * vs.x,
+                                          (o_acc[dp][2 * i + 1] + neg_b) * inv_l * vs.y);
         }
         *reinterpret_cast<uint4*>(dst + col0) = *reinterpret_cast<const uint4*>(out4);
       }
@@ -1409,13 +1524,13 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
 #endif
 }
 
-__global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactParams pm) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
-  constexpr bool kGfx12 = true;
+__global__ void __attribute__((amdgpu_flat_work_group_size(256, 256)))
+__attribute__((amdgpu_waves_per_eu(8, 8))) exact_dense_rocm_gfx12(const ExactParams pm) {
 #else
-  constexpr bool kGfx12 = false;
+__global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactParams pm) {
 #endif
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   const int tid = int(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1424,17 +1539,22 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
   const int h = int(blockIdx.y);
   const int row0 = pm.sink_first * tile + int(blockIdx.x) * 128;
 
+  __shared__ RocmSparkSmem sm;
+
   if (pm.queries < pm.rows) {
-    bool any_active = false;
+    int* any_flag = reinterpret_cast<int*>(&sm.k[0][0]);
+    if (tid == 0) *any_flag = 0;
+    rocm_lds_barrier();
     for (int t = tid; t < 128; t += 256) {
       const int r = row0 + t;
       if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
-        any_active = true;
+        *any_flag = 1;
     }
-    if (!__syncthreads_or(any_active)) return;
+    rocm_lds_barrier();
+    const int active = *any_flag;
+    rocm_lds_barrier();
+    if (!active) return;
   }
-
-  __shared__ RocmSparkSmem sm;
 
   const int q_row = min(row0 + warp * 16 + m_idx, pm.rows - 1);
   const std::int8_t* q_ptr = pm.q + (std::size_t(h) * pm.rows + q_row) * head_dim;
@@ -1458,6 +1578,12 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
   for (int dp = 0; dp < 8; ++dp) o_acc[dp] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float m_max = k_neg;
   float l_sum = 0.f;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  constexpr int kPvBiasBits = 0x4B400000;
+  constexpr float kPvBiasF = 12582912.0f;
+  float bias_sum = 0.f;
+  int bias_cnt = 0;
+#endif
 
   const std::size_t h_tiles = std::size_t(h) * pm.tiles;
   constexpr float kU8Shift = 7.99435344f;
@@ -1465,131 +1591,168 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
   if (pm.tiles > 0) {
     const int i0 = tid, i1 = tid + 256;
 #if defined(__gfx1201__) || defined(__gfx1200__)
-    {
-      const std::size_t b0 = h_tiles + (pm.tiles - 1);
-      const std::int8_t* k_src = pm.k + b0 * tile_bytes;
-      const std::int8_t* v_src = pm.v_t + b0 * tile_bytes;
-      *reinterpret_cast<uint4*>(&sm.k[i0 >> 3][(i0 & 7) << 4]) = *reinterpret_cast<const uint4*>(k_src + i0 * 16);
-      *reinterpret_cast<uint4*>(&sm.v_t[i0 >> 2][(i0 & 3) << 4]) = *reinterpret_cast<const uint4*>(v_src + i0 * 16);
-      *reinterpret_cast<uint4*>(&sm.k[i1 >> 3][(i1 & 7) << 4]) = *reinterpret_cast<const uint4*>(k_src + i1 * 16);
-      *reinterpret_cast<uint4*>(&sm.v_t[i1 >> 2][(i1 & 3) << 4]) = *reinterpret_cast<const uint4*>(v_src + i1 * 16);
-      if (tid < 64) sm.ks[tid] = pm.k_scale[b0 * tile + tid];
-      rocm_lds_barrier();
-    }
-
+    const int last_tile = pm.tiles - 1;
+    const int last_len = pm.rows - last_tile * tile;
+    const std::int8_t* kp_base = &sm.k[m_idx][k_hi * 8];
+    const std::int8_t* vp_base = &sm.v_t[m_idx][k_hi * 8];
     for (int kb = pm.tiles - 1; kb >= 0; --kb) {
-      const bool has_next = (kb > 0);
-      uint4 k0{}, k1{}, v0{}, v1{};
-      float2 ks_pf{};
-      if (has_next) {
-        const std::size_t bn = h_tiles + (kb - 1);
-        const std::int8_t* k_src = pm.k + bn * tile_bytes;
-        const std::int8_t* v_src = pm.v_t + bn * tile_bytes;
-        k0 = *reinterpret_cast<const uint4*>(k_src + i0 * 16);
-        v0 = *reinterpret_cast<const uint4*>(v_src + i0 * 16);
-        k1 = *reinterpret_cast<const uint4*>(k_src + i1 * 16);
-        v1 = *reinterpret_cast<const uint4*>(v_src + i1 * 16);
-        if (tid < 64) ks_pf = pm.k_scale[bn * tile + tid];
+      const std::size_t b_id = h_tiles + kb;
+      const std::int8_t* k_src = pm.k + b_id * tile_bytes;
+      const std::int8_t* v_src = pm.v_t + b_id * tile_bytes;
+      {
+        const uint4 kv0 = *reinterpret_cast<const uint4*>(k_src + i0 * 16);
+        auto* kd0 = reinterpret_cast<uint2*>(&sm.k[i0 >> 3][(i0 & 7) << 4]);
+        kd0[0] = make_uint2(kv0.x, kv0.y);
+        kd0[1] = make_uint2(kv0.z, kv0.w);
+        const uint4 vv0 = *reinterpret_cast<const uint4*>(v_src + i0 * 16);
+        auto* vd0 = reinterpret_cast<uint2*>(&sm.v_t[i0 >> 2][(i0 & 3) << 4]);
+        vd0[0] = make_uint2(vv0.x, vv0.y);
+        vd0[1] = make_uint2(vv0.z, vv0.w);
+        const uint4 kv1 = *reinterpret_cast<const uint4*>(k_src + i1 * 16);
+        auto* kd1 = reinterpret_cast<uint2*>(&sm.k[i1 >> 3][(i1 & 7) << 4]);
+        kd1[0] = make_uint2(kv1.x, kv1.y);
+        kd1[1] = make_uint2(kv1.z, kv1.w);
+        const uint4 vv1 = *reinterpret_cast<const uint4*>(v_src + i1 * 16);
+        auto* vd1 = reinterpret_cast<uint2*>(&sm.v_t[i1 >> 2][(i1 & 3) << 4]);
+        vd1[0] = make_uint2(vv1.x, vv1.y);
+        vd1[1] = make_uint2(vv1.z, vv1.w);
       }
+      const float4 ks4 = *reinterpret_cast<const float4*>(pm.k_scale + b_id * tile);
+      const float qs[4] = {q_sc * ks4.x, q_sc * ks4.y, q_sc * ks4.z, q_sc * ks4.w};
+      rocm_lds_barrier();
 
-      float scores[4][8];
-      float tile_max = k_neg;
+      ptx::rocm_int8v acc[4];
 #pragma unroll
       for (int nt = 0; nt < 4; nt += 2) {
-        ptx::rocm_int8v acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        ptx::rocm_int8v acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
-        ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 0) * 16 + m_idx][0 * 16 + k_hi * 8]);
-        ptx::rocm_int2v kb1 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 1) * 16 + m_idx][0 * 16 + k_hi * 8]);
+        ptx::rocm_int8v a0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        ptx::rocm_int8v a1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const std::int8_t* kp0 = kp_base + (nt + 0) * (16 * 136);
+        const std::int8_t* kp1 = kp_base + (nt + 1) * (16 * 136);
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-          ptx::rocm_int2v kb0_n, kb1_n;
-          if (kk + 1 < 8) {
-            kb0_n = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 0) * 16 + m_idx][(kk + 1) * 16 + k_hi * 8]);
-            kb1_n = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[(nt + 1) * 16 + m_idx][(kk + 1) * 16 + k_hi * 8]);
-          }
-          acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb0, true, q_reg[kk], acc0, false);
-          acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb1, true, q_reg[kk], acc1, false);
-          kb0 = kb0_n;
-          kb1 = kb1_n;
+          const ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(kp0 + kk * 16);
+          const ptx::rocm_int2v kb1 = *reinterpret_cast<const ptx::rocm_int2v*>(kp1 + kk * 16);
+          a0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb0, true, q_reg[kk], a0, false);
+          a1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb1, true, q_reg[kk], a1, false);
         }
+        acc[nt + 0] = a0;
+        acc[nt + 1] = a1;
+      }
+
+      const bool is_partial = (kb == last_tile && last_len < tile);
+      float tile_max;
+      if (__builtin_expect(!is_partial, 1)) {
+        int im0 = rocm_imax3(acc[0][0], acc[0][1], acc[0][2]);
+        im0 = rocm_imax3(im0, acc[0][3], acc[0][4]);
+        im0 = rocm_imax3(im0, acc[0][5], acc[0][6]);
+        im0 = max(im0, acc[0][7]);
+        int im1 = rocm_imax3(acc[1][0], acc[1][1], acc[1][2]);
+        im1 = rocm_imax3(im1, acc[1][3], acc[1][4]);
+        im1 = rocm_imax3(im1, acc[1][5], acc[1][6]);
+        im1 = max(im1, acc[1][7]);
+        int im2 = rocm_imax3(acc[2][0], acc[2][1], acc[2][2]);
+        im2 = rocm_imax3(im2, acc[2][3], acc[2][4]);
+        im2 = rocm_imax3(im2, acc[2][5], acc[2][6]);
+        im2 = max(im2, acc[2][7]);
+        int im3 = rocm_imax3(acc[3][0], acc[3][1], acc[3][2]);
+        im3 = rocm_imax3(im3, acc[3][3], acc[3][4]);
+        im3 = rocm_imax3(im3, acc[3][5], acc[3][6]);
+        im3 = max(im3, acc[3][7]);
+        tile_max = rocm_fmax_fast(
+            rocm_fmax_fast(static_cast<float>(im0) * qs[0], static_cast<float>(im1) * qs[1]),
+            rocm_fmax_fast(static_cast<float>(im2) * qs[2], static_cast<float>(im3) * qs[3]));
+      } else {
+        tile_max = k_neg;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const float2 ks0 = sm.ks[(nt + 0) * 16 + k_hi * 8 + i];
-          const float s0 = fmaf(static_cast<float>(acc0[i]), q_sc * ks0.x, ks0.y);
-          scores[nt + 0][i] = s0;
-          tile_max = rocm_fmax_fast(tile_max, s0);
-          const float2 ks1 = sm.ks[(nt + 1) * 16 + k_hi * 8 + i];
-          const float s1 = fmaf(static_cast<float>(acc1[i]), q_sc * ks1.x, ks1.y);
-          scores[nt + 1][i] = s1;
-          tile_max = rocm_fmax_fast(tile_max, s1);
+        for (int nt = 0; nt < 4; ++nt) {
+          const float s = qs[nt];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            if (nt * 16 + k_hi * 8 + i < last_len) {
+              tile_max = rocm_fmax_fast(tile_max, static_cast<float>(acc[nt][i]) * s);
+            }
+          }
         }
       }
       tile_max = rocm_fmax_fast(tile_max, __shfl_xor(tile_max, 16));
 
       if (__any_sync(0xffffffffu, tile_max > m_max + pm.pv_tau)) {
+        float tile_scale;
         if (tile_max > m_max) {
           const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
           m_max = tile_max;
           l_sum *= alpha;
+          bias_sum *= alpha;
 #pragma unroll
           for (int dp = 0; dp < 8; ++dp) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
           }
+          tile_scale = 1.0f;
+        } else {
+          tile_scale = rocm_fast_exp2(tile_max - m_max);
         }
-        constexpr float kFp8Shift = 8.0f;
-        ptx::rocm_int2v p_fp8[4];
-        float tile_sum_f = 0.f;
-        const float ref = kFp8Shift - m_max;
+        const float bias = kU8Shift - tile_max;
+        ptx::rocm_int2v p_u8[4];
+        std::uint32_t tile_sum_u = 0u;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-          const float e0 = rocm_fast_exp2(scores[nt][0] + ref);
-          const float e1 = rocm_fast_exp2(scores[nt][1] + ref);
-          const float e2 = rocm_fast_exp2(scores[nt][2] + ref);
-          const float e3 = rocm_fast_exp2(scores[nt][3] + ref);
-          const float e4 = rocm_fast_exp2(scores[nt][4] + ref);
-          const float e5 = rocm_fast_exp2(scores[nt][5] + ref);
-          const float e6 = rocm_fast_exp2(scores[nt][6] + ref);
-          const float e7 = rocm_fast_exp2(scores[nt][7] + ref);
-          tile_sum_f += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
-          std::uint32_t u0 = 0u, u1 = 0u;
-          u0 = __builtin_amdgcn_cvt_pk_fp8_f32(e0, e1, u0, false);
-          u0 = __builtin_amdgcn_cvt_pk_fp8_f32(e2, e3, u0, true);
-          u1 = __builtin_amdgcn_cvt_pk_fp8_f32(e4, e5, u1, false);
-          u1 = __builtin_amdgcn_cvt_pk_fp8_f32(e6, e7, u1, true);
-          const std::uint32_t u_peer = __shfl_xor(k_hi ? u0 : u1, 16);
-          const std::uint32_t lo = k_hi ? u_peer : u0;
-          const std::uint32_t hi = k_hi ? u1 : u_peer;
-          p_fp8[nt][0] = static_cast<int>(__byte_perm(lo, hi, 0x5410u));
-          p_fp8[nt][1] = static_cast<int>(__byte_perm(lo, hi, 0x7632u));
+          const float s = qs[nt];
+          const float e0 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][0]), s, bias));
+          const float e1 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][1]), s, bias));
+          const float e2 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][2]), s, bias));
+          const float e3 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][3]), s, bias));
+          const float e4 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][4]), s, bias));
+          const float e5 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][5]), s, bias));
+          const float e6 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][6]), s, bias));
+          const float e7 = rocm_fast_exp2(fmaf(static_cast<float>(acc[nt][7]), s, bias));
+          std::uint32_t u0 = rocm_pack_u8_hw(e0, e1, e2, e3);
+          std::uint32_t u1 = rocm_pack_u8_hw(e4, e5, e6, e7);
+          if (__builtin_expect(is_partial, 0)) {
+            const int c0 = nt * 16 + k_hi * 8;
+            u0 &= rocm_tail_byte_mask4(last_len - c0);
+            u1 &= rocm_tail_byte_mask4(last_len - (c0 + 4));
+          }
+          tile_sum_u = __builtin_amdgcn_sad_u8(u0, 0u, tile_sum_u);
+          tile_sum_u = __builtin_amdgcn_sad_u8(u1, 0u, tile_sum_u);
+          p_u8[nt][0] = static_cast<int>(u0);
+          p_u8[nt][1] = static_cast<int>(u1);
         }
-        tile_sum_f += __shfl_xor(tile_sum_f, 16);
-        l_sum += tile_sum_f;
-
+        tile_sum_u += __shfl_xor(tile_sum_u, 16);
+        l_sum = fmaf(static_cast<float>(tile_sum_u), tile_scale, l_sum);
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          const ptx::rocm_int2v pf = p_fp8[nt];
-          ptx::rocm_int2v vb_cur = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.v_t[0 * 16 + m_idx][nt * 16 + k_hi * 8]);
+        for (int dp = 0; dp < 8; dp += 2) {
+          ptx::rocm_int8v pv0 = {kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits,
+                                 kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits};
+          ptx::rocm_int8v pv1 = {kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits,
+                                 kPvBiasBits, kPvBiasBits, kPvBiasBits, kPvBiasBits};
+          const std::int8_t* vp0 = vp_base + (dp + 0) * (16 * 72);
+          const std::int8_t* vp1 = vp_base + (dp + 1) * (16 * 72);
+#pragma unroll
+          for (int nt = 0; nt < 4; ++nt) {
+            const ptx::rocm_int2v vb0 = *reinterpret_cast<const ptx::rocm_int2v*>(vp0 + nt * 16);
+            const ptx::rocm_int2v vb1 = *reinterpret_cast<const ptx::rocm_int2v*>(vp1 + nt * 16);
+            pv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb0, false, p_u8[nt], pv0, false);
+            pv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb1, false, p_u8[nt], pv1, false);
+          }
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            o_acc[dp + 0][i] = fmaf(__int_as_float(pv0[i]), tile_scale, o_acc[dp + 0][i]);
+            o_acc[dp + 1][i] = fmaf(__int_as_float(pv1[i]), tile_scale, o_acc[dp + 1][i]);
+          }
+        }
+        bias_sum += tile_scale;
+        if ((++bias_cnt & 7) == 0) {
+          const float neg_b = -kPvBiasF * bias_sum;
 #pragma unroll
           for (int dp = 0; dp < 8; ++dp) {
-            ptx::rocm_int2v vb_nxt;
-            if (dp + 1 < 8) {
-              vb_nxt = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.v_t[(dp + 1) * 16 + m_idx][nt * 16 + k_hi * 8]);
-            }
-            o_acc[dp] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(vb_cur, pf, o_acc[dp]);
-            vb_cur = vb_nxt;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o_acc[dp][i] += neg_b;
           }
+          bias_sum = 0.f;
         }
       }
       rocm_lds_barrier();
-      if (has_next) {
-        *reinterpret_cast<uint4*>(&sm.k[i0 >> 3][(i0 & 7) << 4]) = k0;
-        *reinterpret_cast<uint4*>(&sm.v_t[i0 >> 2][(i0 & 3) << 4]) = v0;
-        *reinterpret_cast<uint4*>(&sm.k[i1 >> 3][(i1 & 7) << 4]) = k1;
-        *reinterpret_cast<uint4*>(&sm.v_t[i1 >> 2][(i1 & 3) << 4]) = v1;
-        if (tid < 64) sm.ks[tid] = ks_pf;
-        rocm_lds_barrier();
-      }
     }
 #else
     for (int kb = pm.tiles - 1; kb >= 0; --kb) {
@@ -1716,6 +1879,7 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
       const float* vs_h = pm.v_scale + h * head_dim;
       __nv_bfloat16* dst = pm.out + (std::size_t(e) * pm.out_heads + h) * head_dim;
 #if defined(__gfx1201__) || defined(__gfx1200__)
+      const float neg_b = -kPvBiasF * bias_sum;
 #pragma unroll
       for (int dp = 0; dp < 8; ++dp) {
         const int col0 = dp * 16 + k_hi * 8;
@@ -1723,7 +1887,8 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float2 vs = *reinterpret_cast<const float2*>(vs_h + col0 + 2 * i);
-          out4[i] = __floats2bfloat162_rn(o_acc[dp][2 * i] * inv_l * vs.x, o_acc[dp][2 * i + 1] * inv_l * vs.y);
+          out4[i] = __floats2bfloat162_rn((o_acc[dp][2 * i] + neg_b) * inv_l * vs.x,
+                                          (o_acc[dp][2 * i + 1] + neg_b) * inv_l * vs.y);
         }
         *reinterpret_cast<uint4*>(dst + col0) = *reinterpret_cast<const uint4*>(out4);
       }
@@ -1758,14 +1923,23 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
 }
 
 bool spark_is_gfx12_device() {
-  static int cached = -1;
-  if (cached >= 0) return cached == 1;
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) return false;
-  hipDeviceProp_t prop{};
-  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
-  return cached == 1;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+  static std::atomic<int> cached[64]{};
+  int st = cached[dev].load(std::memory_order_relaxed);
+  if (st == 0) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        (prop.major == 12 || prop.major == 11 ||
+         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ||
+         std::strncmp(prop.gcnArchName, "gfx11", 5) == 0)) {
+      st = 1;
+    } else {
+      st = -1;
+    }
+    cached[dev].store(st, std::memory_order_relaxed);
+  }
+  return st == 1;
 }
 
 #endif

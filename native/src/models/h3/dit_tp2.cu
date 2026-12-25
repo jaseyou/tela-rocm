@@ -170,36 +170,12 @@ __global__ void __launch_bounds__(256) tp2_add_gated_local_bf16_128_kernel(
     const std::int32_t* __restrict__ row_mod,
     __nv_bfloat16* __restrict__ h_local,
     int rows, int cols) {
-  const int row = static_cast<int>(blockIdx.y);
   const int col8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int col = col8 << 3;
-  if (row >= rows || col >= cols) return;
+  if (col >= cols) return;
 
   const std::uint32_t s = tp2_load_step(d_local_step);
   const __nv_bfloat16* __restrict__ y_peer = static_cast<const __nv_bfloat16*>((s & 1u) ? my_slot1 : my_slot0);
-
-  const int mod = norm::find_mod(ranges, range_count, row_mod, row);
-  const float* gp = gate_table + std::size_t(mod) * gate_stride + col;
-  const float4 g0 = *reinterpret_cast<const float4*>(gp);
-  const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
-
-  const std::size_t off8 = (std::size_t(row) * cols + col) >> 3;
-#if defined(__HIP_DEVICE_COMPILE__)
-  const u32x4 yl_v = reinterpret_cast<const u32x4*>(y_local)[off8];
-  // 非临时读确保绕过 RDNA4 本地 L1/L2 缓存，读到对端 SDMA 或 P2P 推送落盘的最新数据
-  const u32x4 yp_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(y_peer) + off8);
-  const u32x4 hl_v = reinterpret_cast<const u32x4*>(h_local)[off8];
-  const std::uint32_t yl[4] = {yl_v[0], yl_v[1], yl_v[2], yl_v[3]};
-  const std::uint32_t yp[4] = {yp_v[0], yp_v[1], yp_v[2], yp_v[3]};
-  const std::uint32_t hl[4] = {hl_v[0], hl_v[1], hl_v[2], hl_v[3]};
-#else
-  const uint4 yl_q = reinterpret_cast<const uint4*>(y_local)[off8];
-  const uint4 yp_q = reinterpret_cast<const uint4*>(y_peer)[off8];
-  const uint4 hl_q = reinterpret_cast<const uint4*>(h_local)[off8];
-  const std::uint32_t yl[4] = {yl_q.x, yl_q.y, yl_q.z, yl_q.w};
-  const std::uint32_t yp[4] = {yp_q.x, yp_q.y, yp_q.z, yp_q.w};
-  const std::uint32_t hl[4] = {hl_q.x, hl_q.y, hl_q.z, hl_q.w};
-#endif
 
   auto fuse2 = [](std::uint32_t a_u, std::uint32_t b_u, std::uint32_t h_u, float ga, float gb) -> std::uint32_t {
     const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a_u));
@@ -209,17 +185,42 @@ __global__ void __launch_bounds__(256) tp2_add_gated_local_bf16_128_kernel(
     return *reinterpret_cast<const std::uint32_t*>(&o);
   };
 
-  const std::uint32_t o0 = fuse2(yl[0], yp[0], hl[0], g0.x, g0.y);
-  const std::uint32_t o1 = fuse2(yl[1], yp[1], hl[1], g0.z, g0.w);
-  const std::uint32_t o2 = fuse2(yl[2], yp[2], hl[2], g1.x, g1.y);
-  const std::uint32_t o3 = fuse2(yl[3], yp[3], hl[3], g1.z, g1.w);
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    const int mod = norm::find_mod(ranges, range_count, row_mod, row);
+    const float* gp = gate_table + std::size_t(mod) * gate_stride + col;
+    const float4 g0 = *reinterpret_cast<const float4*>(gp);
+    const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
+
+    const std::size_t off8 = (std::size_t(row) * cols + col) >> 3;
 #if defined(__HIP_DEVICE_COMPILE__)
-  u32x4 out_v;
-  out_v[0] = o0; out_v[1] = o1; out_v[2] = o2; out_v[3] = o3;
-  reinterpret_cast<u32x4*>(h_local)[off8] = out_v;
+    const u32x4 yl_v = reinterpret_cast<const u32x4*>(y_local)[off8];
+    // 非临时读确保绕过 RDNA4 本地 L1/L2 缓存，读到对端 SDMA 或 P2P 推送落盘的最新数据
+    const u32x4 yp_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(y_peer) + off8);
+    const u32x4 hl_v = reinterpret_cast<const u32x4*>(h_local)[off8];
+    const std::uint32_t yl[4] = {yl_v[0], yl_v[1], yl_v[2], yl_v[3]};
+    const std::uint32_t yp[4] = {yp_v[0], yp_v[1], yp_v[2], yp_v[3]};
+    const std::uint32_t hl[4] = {hl_v[0], hl_v[1], hl_v[2], hl_v[3]};
 #else
-  reinterpret_cast<uint4*>(h_local)[off8] = make_uint4(o0, o1, o2, o3);
+    const uint4 yl_q = reinterpret_cast<const uint4*>(y_local)[off8];
+    const uint4 yp_q = reinterpret_cast<const uint4*>(y_peer)[off8];
+    const uint4 hl_q = reinterpret_cast<const uint4*>(h_local)[off8];
+    const std::uint32_t yl[4] = {yl_q.x, yl_q.y, yl_q.z, yl_q.w};
+    const std::uint32_t yp[4] = {yp_q.x, yp_q.y, yp_q.z, yp_q.w};
+    const std::uint32_t hl[4] = {hl_q.x, hl_q.y, hl_q.z, hl_q.w};
 #endif
+
+    const std::uint32_t o0 = fuse2(yl[0], yp[0], hl[0], g0.x, g0.y);
+    const std::uint32_t o1 = fuse2(yl[1], yp[1], hl[1], g0.z, g0.w);
+    const std::uint32_t o2 = fuse2(yl[2], yp[2], hl[2], g1.x, g1.y);
+    const std::uint32_t o3 = fuse2(yl[3], yp[3], hl[3], g1.z, g1.w);
+#if defined(__HIP_DEVICE_COMPILE__)
+    u32x4 out_v;
+    out_v[0] = o0; out_v[1] = o1; out_v[2] = o2; out_v[3] = o3;
+    reinterpret_cast<u32x4*>(h_local)[off8] = out_v;
+#else
+    reinterpret_cast<uint4*>(h_local)[off8] = make_uint4(o0, o1, o2, o3);
+#endif
+  }
 }
 
 // 128-bit Posted Push Q8_1（每 32 维独立 fp16 scale，PCIe 流量较 BF16 再砍 46.9%，要求 total_elems % 32 == 0）
@@ -325,71 +326,72 @@ __global__ void __launch_bounds__(256) tp2_add_gated_local_q8_128_kernel(
     const std::int32_t* __restrict__ row_mod,
     __nv_bfloat16* __restrict__ h_local,
     int rows, int cols) {
-  const int row = static_cast<int>(blockIdx.y);
   const int col8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int col = col8 << 3;
-  if (row >= rows || col >= cols) return;
+  if (col >= cols) return;
 
   const std::uint32_t s = tp2_load_step(d_local_step);
   const std::uint8_t* __restrict__ base = static_cast<const std::uint8_t*>((s & 1u) ? my_slot1 : my_slot0);
   const std::uint16_t* __restrict__ sc16 = reinterpret_cast<const std::uint16_t*>(base + sc_off);
 
-  const std::size_t elem_base = std::size_t(row) * cols + col;
-  const std::size_t off8 = elem_base >> 3;
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    const std::size_t elem_base = std::size_t(row) * cols + col;
+    const std::size_t off8 = elem_base >> 3;
 
-  float sc = 0.0f;
+    float sc = 0.0f;
 #if defined(__HIP_DEVICE_COMPILE__)
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const u32x2 raw8 = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(base) + off8);
-  if ((lane & 3) == 0) {
-    sc = __half2float(__ushort_as_half(__builtin_nontemporal_load(sc16 + (elem_base >> 5))));
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const u32x2 raw8 = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(base) + off8);
+    if ((lane & 3) == 0) {
+      sc = __half2float(__ushort_as_half(__builtin_nontemporal_load(sc16 + (elem_base >> 5))));
+    }
+    sc = __shfl(sc, lane & ~3, 32);
+    const std::uint32_t r0 = raw8[0], r1 = raw8[1];
+    const u32x4 yl_v = reinterpret_cast<const u32x4*>(y_local)[off8];
+    const u32x4 hl_v = reinterpret_cast<const u32x4*>(h_local)[off8];
+    const std::uint32_t yl[4] = {yl_v[0], yl_v[1], yl_v[2], yl_v[3]};
+    const std::uint32_t hl[4] = {hl_v[0], hl_v[1], hl_v[2], hl_v[3]};
+#else
+    const uint2 raw8 = reinterpret_cast<const uint2*>(base)[off8];
+    sc = __half2float(__ushort_as_half(sc16[elem_base >> 5]));
+    const std::uint32_t r0 = raw8.x, r1 = raw8.y;
+    const uint4 yl_q = reinterpret_cast<const uint4*>(y_local)[off8];
+    const uint4 hl_q = reinterpret_cast<const uint4*>(h_local)[off8];
+    const std::uint32_t yl[4] = {yl_q.x, yl_q.y, yl_q.z, yl_q.w};
+    const std::uint32_t hl[4] = {hl_q.x, hl_q.y, hl_q.z, hl_q.w};
+#endif
+
+    const int mod = norm::find_mod(ranges, range_count, row_mod, row);
+    const float* gp = gate_table + std::size_t(mod) * gate_stride + col;
+    const float4 g0 = *reinterpret_cast<const float4*>(gp);
+    const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
+
+    auto fuse2_q8 = [&](std::uint32_t yl_u, std::uint32_t hl_u, std::int8_t qa, std::int8_t qb,
+                        float ga, float gb) -> std::uint32_t {
+      const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl_u));
+      const float2 h = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl_u));
+      const float pa = static_cast<float>(qa) * sc;
+      const float pb = static_cast<float>(qb) * sc;
+      const __nv_bfloat162 o = __floats2bfloat162_rn(fmaf(ga, a.x + pa, h.x), fmaf(gb, a.y + pb, h.y));
+      return *reinterpret_cast<const std::uint32_t*>(&o);
+    };
+
+    const std::uint32_t o0 = fuse2_q8(yl[0], hl[0], static_cast<std::int8_t>(r0 & 0xFFu),
+                                      static_cast<std::int8_t>((r0 >> 8) & 0xFFu), g0.x, g0.y);
+    const std::uint32_t o1 = fuse2_q8(yl[1], hl[1], static_cast<std::int8_t>((r0 >> 16) & 0xFFu),
+                                      static_cast<std::int8_t>(r0 >> 24), g0.z, g0.w);
+    const std::uint32_t o2 = fuse2_q8(yl[2], hl[2], static_cast<std::int8_t>(r1 & 0xFFu),
+                                      static_cast<std::int8_t>((r1 >> 8) & 0xFFu), g1.x, g1.y);
+    const std::uint32_t o3 = fuse2_q8(yl[3], hl[3], static_cast<std::int8_t>((r1 >> 16) & 0xFFu),
+                                      static_cast<std::int8_t>(r1 >> 24), g1.z, g1.w);
+#if defined(__HIP_DEVICE_COMPILE__)
+    u32x4 out_v;
+    out_v[0] = o0; out_v[1] = o1; out_v[2] = o2; out_v[3] = o3;
+    reinterpret_cast<u32x4*>(h_local)[off8] = out_v;
+#else
+    reinterpret_cast<uint4*>(h_local)[off8] = make_uint4(o0, o1, o2, o3);
+#endif
   }
-  sc = __shfl(sc, lane & ~3, 32);
-  const std::uint32_t r0 = raw8[0], r1 = raw8[1];
-  const u32x4 yl_v = reinterpret_cast<const u32x4*>(y_local)[off8];
-  const u32x4 hl_v = reinterpret_cast<const u32x4*>(h_local)[off8];
-  const std::uint32_t yl[4] = {yl_v[0], yl_v[1], yl_v[2], yl_v[3]};
-  const std::uint32_t hl[4] = {hl_v[0], hl_v[1], hl_v[2], hl_v[3]};
-#else
-  const uint2 raw8 = reinterpret_cast<const uint2*>(base)[off8];
-  sc = __half2float(__ushort_as_half(sc16[elem_base >> 5]));
-  const std::uint32_t r0 = raw8.x, r1 = raw8.y;
-  const uint4 yl_q = reinterpret_cast<const uint4*>(y_local)[off8];
-  const uint4 hl_q = reinterpret_cast<const uint4*>(h_local)[off8];
-  const std::uint32_t yl[4] = {yl_q.x, yl_q.y, yl_q.z, yl_q.w};
-  const std::uint32_t hl[4] = {hl_q.x, hl_q.y, hl_q.z, hl_q.w};
-#endif
-
-  const int mod = norm::find_mod(ranges, range_count, row_mod, row);
-  const float* gp = gate_table + std::size_t(mod) * gate_stride + col;
-  const float4 g0 = *reinterpret_cast<const float4*>(gp);
-  const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
-
-  auto fuse2_q8 = [&](std::uint32_t yl_u, std::uint32_t hl_u, std::int8_t qa, std::int8_t qb,
-                      float ga, float gb) -> std::uint32_t {
-    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl_u));
-    const float2 h = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl_u));
-    const float pa = static_cast<float>(qa) * sc;
-    const float pb = static_cast<float>(qb) * sc;
-    const __nv_bfloat162 o = __floats2bfloat162_rn(fmaf(ga, a.x + pa, h.x), fmaf(gb, a.y + pb, h.y));
-    return *reinterpret_cast<const std::uint32_t*>(&o);
-  };
-
-  const std::uint32_t o0 = fuse2_q8(yl[0], hl[0], static_cast<std::int8_t>(r0 & 0xFFu),
-                                    static_cast<std::int8_t>((r0 >> 8) & 0xFFu), g0.x, g0.y);
-  const std::uint32_t o1 = fuse2_q8(yl[1], hl[1], static_cast<std::int8_t>((r0 >> 16) & 0xFFu),
-                                    static_cast<std::int8_t>(r0 >> 24), g0.z, g0.w);
-  const std::uint32_t o2 = fuse2_q8(yl[2], hl[2], static_cast<std::int8_t>(r1 & 0xFFu),
-                                    static_cast<std::int8_t>((r1 >> 8) & 0xFFu), g1.x, g1.y);
-  const std::uint32_t o3 = fuse2_q8(yl[3], hl[3], static_cast<std::int8_t>((r1 >> 16) & 0xFFu),
-                                    static_cast<std::int8_t>(r1 >> 24), g1.z, g1.w);
-#if defined(__HIP_DEVICE_COMPILE__)
-  u32x4 out_v;
-  out_v[0] = o0; out_v[1] = o1; out_v[2] = o2; out_v[3] = o3;
-  reinterpret_cast<u32x4*>(h_local)[off8] = out_v;
-#else
-  reinterpret_cast<uint4*>(h_local)[off8] = make_uint4(o0, o1, o2, o3);
-#endif
 }
 
 // 行连续 Q8_1 本地分块量化核：每行 [0..cols) int8 + [cols..cols+(cols>>5)*2) uint16 fp16 scale（行长 5712B，16B 对齐）
@@ -398,43 +400,44 @@ __global__ void __launch_bounds__(256) tp2_quant_chunk_bf16_to_q8_row_kernel(
     const __nv_bfloat16* __restrict__ y_chunk,
     std::uint8_t* __restrict__ q8_chunk_dst,
     int chunk_rows, int cols, std::size_t row_stride_q8) {
-  const int r = static_cast<int>(blockIdx.y);
   const int g16 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int n_g16 = cols >> 4;
-  if (r >= chunk_rows || g16 >= n_g16) return;
+  if (g16 >= n_g16) return;
 
-  const uint4* src4 = reinterpret_cast<const uint4*>(y_chunk + std::size_t(r) * cols) + g16 * 2;
-  const uint4 q0 = src4[0];
-  const uint4 q1 = src4[1];
-  const std::uint32_t words[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-  float vals[16];
-  float amax = 0.0f;
+  for (int r = static_cast<int>(blockIdx.y); r < chunk_rows; r += static_cast<int>(gridDim.y)) {
+    const uint4* src4 = reinterpret_cast<const uint4*>(y_chunk + std::size_t(r) * cols) + g16 * 2;
+    const uint4 q0 = src4[0];
+    const uint4 q1 = src4[1];
+    const std::uint32_t words[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    float vals[16];
+    float amax = 0.0f;
 #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[k]));
-    vals[k * 2 + 0] = f2.x;
-    vals[k * 2 + 1] = f2.y;
-    amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
-  }
+    for (int k = 0; k < 8; ++k) {
+      const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[k]));
+      vals[k * 2 + 0] = f2.x;
+      vals[k * 2 + 1] = f2.y;
+      amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+    }
 #if defined(__HIP_DEVICE_COMPILE__)
-  amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
 #else
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 32));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 32));
 #endif
-  const std::uint16_t sc_u16 = __half_as_ushort(__float2half_rn(amax * (1.0f / 127.0f)));
-  const float sc_f = __half2float(__ushort_as_half(sc_u16));
-  const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
-  auto pack4 = [&](int base) -> std::uint32_t {
-    const std::uint8_t b0 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 0], inv_sc));
-    const std::uint8_t b1 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 1], inv_sc));
-    const std::uint8_t b2 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 2], inv_sc));
-    const std::uint8_t b3 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 3], inv_sc));
-    return std::uint32_t(b0) | (std::uint32_t(b1) << 8) | (std::uint32_t(b2) << 16) | (std::uint32_t(b3) << 24);
-  };
-  std::uint8_t* row_dst = q8_chunk_dst + std::size_t(r) * row_stride_q8;
-  reinterpret_cast<uint4*>(row_dst)[g16] = make_uint4(pack4(0), pack4(4), pack4(8), pack4(12));
-  if ((g16 & 1) == 0) {
-    reinterpret_cast<std::uint16_t*>(row_dst + cols)[g16 >> 1] = sc_u16;
+    const std::uint16_t sc_u16 = __half_as_ushort(__float2half_rn(amax * (1.0f / 127.0f)));
+    const float sc_f = __half2float(__ushort_as_half(sc_u16));
+    const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    auto pack4 = [&](int base) -> std::uint32_t {
+      const std::uint8_t b0 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 0], inv_sc));
+      const std::uint8_t b1 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 1], inv_sc));
+      const std::uint8_t b2 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 2], inv_sc));
+      const std::uint8_t b3 = static_cast<std::uint8_t>(tp2_quant_i8(vals[base + 3], inv_sc));
+      return std::uint32_t(b0) | (std::uint32_t(b1) << 8) | (std::uint32_t(b2) << 16) | (std::uint32_t(b3) << 24);
+    };
+    std::uint8_t* row_dst = q8_chunk_dst + std::size_t(r) * row_stride_q8;
+    reinterpret_cast<uint4*>(row_dst)[g16] = make_uint4(pack4(0), pack4(4), pack4(8), pack4(12));
+    if ((g16 & 1) == 0) {
+      reinterpret_cast<std::uint16_t*>(row_dst + cols)[g16 >> 1] = sc_u16;
+    }
   }
 }
 
@@ -452,70 +455,72 @@ __global__ void __launch_bounds__(256) tp2_add_gated_local_q8_row_128_kernel(
     const std::int32_t* __restrict__ row_mod,
     __nv_bfloat16* __restrict__ h_local,
     int rows, int cols) {
-  const int row = static_cast<int>(blockIdx.y);
   const int col8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int col = col8 << 3;
-  if (row >= rows || col >= cols) return;
+  if (col >= cols) return;
 
   const std::uint32_t s = tp2_load_step(d_local_step);
-  const std::uint8_t* __restrict__ row_base =
-      static_cast<const std::uint8_t*>((s & 1u) ? my_slot1 : my_slot0) + std::size_t(row) * row_stride_q8;
-  const std::uint16_t* __restrict__ sc16 = reinterpret_cast<const std::uint16_t*>(row_base + cols);
-  const std::size_t off8 = (std::size_t(row) * cols + col) >> 3;
+  const std::uint8_t* __restrict__ slot_base = static_cast<const std::uint8_t*>((s & 1u) ? my_slot1 : my_slot0);
 
-  float sc = 0.0f;
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    const std::uint8_t* __restrict__ row_base = slot_base + std::size_t(row) * row_stride_q8;
+    const std::uint16_t* __restrict__ sc16 = reinterpret_cast<const std::uint16_t*>(row_base + cols);
+    const std::size_t off8 = (std::size_t(row) * cols + col) >> 3;
+
+    float sc = 0.0f;
 #if defined(__HIP_DEVICE_COMPILE__)
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const u32x2 raw8 = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(row_base) + col8);
-  if ((lane & 3) == 0) {
-    sc = __half2float(__ushort_as_half(__builtin_nontemporal_load(sc16 + (col8 >> 2))));
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const u32x2 raw8 = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(row_base) + col8);
+    if ((lane & 3) == 0) {
+      sc = __half2float(__ushort_as_half(__builtin_nontemporal_load(sc16 + (col8 >> 2))));
+    }
+    sc = __shfl(sc, lane & ~3, 32);
+    const std::uint32_t r0 = raw8[0], r1 = raw8[1];
+    const u32x4 yl_v = reinterpret_cast<const u32x4*>(y_local)[off8];
+    const u32x4 hl_v = reinterpret_cast<const u32x4*>(h_local)[off8];
+    const std::uint32_t yl[4] = {yl_v[0], yl_v[1], yl_v[2], yl_v[3]};
+    const std::uint32_t hl[4] = {hl_v[0], hl_v[1], hl_v[2], hl_v[3]};
+#else
+    const uint2 raw8 = reinterpret_cast<const uint2*>(row_base)[col8];
+    sc = __half2float(__ushort_as_half(sc16[col8 >> 2]));
+    const std::uint32_t r0 = raw8.x, r1 = raw8.y;
+    const uint4 yl_q = reinterpret_cast<const uint4*>(y_local)[off8];
+    const uint4 hl_q = reinterpret_cast<const uint4*>(h_local)[off8];
+    const std::uint32_t yl[4] = {yl_q.x, yl_q.y, yl_q.z, yl_q.w};
+    const std::uint32_t hl[4] = {hl_q.x, hl_q.y, hl_q.z, hl_q.w};
+#endif
+
+    const int mod = norm::find_mod(ranges, range_count, row_mod, row);
+    const float* gp = gate_table + std::size_t(mod) * gate_stride + col;
+    const float4 g0 = *reinterpret_cast<const float4*>(gp);
+    const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
+
+    auto fuse2_q8 = [&](std::uint32_t yl_u, std::uint32_t hl_u, std::int8_t qa, std::int8_t qb,
+                        float ga, float gb) -> std::uint32_t {
+      const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl_u));
+      const float2 h = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl_u));
+      const float pa = static_cast<float>(qa) * sc;
+      const float pb = static_cast<float>(qb) * sc;
+      const __nv_bfloat162 o = __floats2bfloat162_rn(fmaf(ga, a.x + pa, h.x), fmaf(gb, a.y + pb, h.y));
+      return *reinterpret_cast<const std::uint32_t*>(&o);
+    };
+
+    const std::uint32_t o0 = fuse2_q8(yl[0], hl[0], static_cast<std::int8_t>(r0 & 0xFFu),
+                                      static_cast<std::int8_t>((r0 >> 8) & 0xFFu), g0.x, g0.y);
+    const std::uint32_t o1 = fuse2_q8(yl[1], hl[1], static_cast<std::int8_t>((r0 >> 16) & 0xFFu),
+                                      static_cast<std::int8_t>(r0 >> 24), g0.z, g0.w);
+    const std::uint32_t o2 = fuse2_q8(yl[2], hl[2], static_cast<std::int8_t>(r1 & 0xFFu),
+                                      static_cast<std::int8_t>((r1 >> 8) & 0xFFu), g1.x, g1.y);
+    const std::uint32_t o3 = fuse2_q8(yl[3], hl[3], static_cast<std::int8_t>((r1 >> 16) & 0xFFu),
+                                      static_cast<std::int8_t>(r1 >> 24), g1.z, g1.w);
+#if defined(__HIP_DEVICE_COMPILE__)
+    u32x4 out_v;
+    out_v[0] = o0; out_v[1] = o1; out_v[2] = o2; out_v[3] = o3;
+    reinterpret_cast<u32x4*>(h_local)[off8] = out_v;
+#else
+    reinterpret_cast<uint4*>(h_local)[off8] = make_uint4(o0, o1, o2, o3);
+#endif
   }
-  sc = __shfl(sc, lane & ~3, 32);
-  const std::uint32_t r0 = raw8[0], r1 = raw8[1];
-  const u32x4 yl_v = reinterpret_cast<const u32x4*>(y_local)[off8];
-  const u32x4 hl_v = reinterpret_cast<const u32x4*>(h_local)[off8];
-  const std::uint32_t yl[4] = {yl_v[0], yl_v[1], yl_v[2], yl_v[3]};
-  const std::uint32_t hl[4] = {hl_v[0], hl_v[1], hl_v[2], hl_v[3]};
-#else
-  const uint2 raw8 = reinterpret_cast<const uint2*>(row_base)[col8];
-  sc = __half2float(__ushort_as_half(sc16[col8 >> 2]));
-  const std::uint32_t r0 = raw8.x, r1 = raw8.y;
-  const uint4 yl_q = reinterpret_cast<const uint4*>(y_local)[off8];
-  const uint4 hl_q = reinterpret_cast<const uint4*>(h_local)[off8];
-  const std::uint32_t yl[4] = {yl_q.x, yl_q.y, yl_q.z, yl_q.w};
-  const std::uint32_t hl[4] = {hl_q.x, hl_q.y, hl_q.z, hl_q.w};
-#endif
-
-  const int mod = norm::find_mod(ranges, range_count, row_mod, row);
-  const float* gp = gate_table + std::size_t(mod) * gate_stride + col;
-  const float4 g0 = *reinterpret_cast<const float4*>(gp);
-  const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
-
-  auto fuse2_q8 = [&](std::uint32_t yl_u, std::uint32_t hl_u, std::int8_t qa, std::int8_t qb,
-                      float ga, float gb) -> std::uint32_t {
-    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl_u));
-    const float2 h = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl_u));
-    const float pa = static_cast<float>(qa) * sc;
-    const float pb = static_cast<float>(qb) * sc;
-    const __nv_bfloat162 o = __floats2bfloat162_rn(fmaf(ga, a.x + pa, h.x), fmaf(gb, a.y + pb, h.y));
-    return *reinterpret_cast<const std::uint32_t*>(&o);
-  };
-
-  const std::uint32_t o0 = fuse2_q8(yl[0], hl[0], static_cast<std::int8_t>(r0 & 0xFFu),
-                                    static_cast<std::int8_t>((r0 >> 8) & 0xFFu), g0.x, g0.y);
-  const std::uint32_t o1 = fuse2_q8(yl[1], hl[1], static_cast<std::int8_t>((r0 >> 16) & 0xFFu),
-                                    static_cast<std::int8_t>(r0 >> 24), g0.z, g0.w);
-  const std::uint32_t o2 = fuse2_q8(yl[2], hl[2], static_cast<std::int8_t>(r1 & 0xFFu),
-                                    static_cast<std::int8_t>((r1 >> 8) & 0xFFu), g1.x, g1.y);
-  const std::uint32_t o3 = fuse2_q8(yl[3], hl[3], static_cast<std::int8_t>((r1 >> 16) & 0xFFu),
-                                    static_cast<std::int8_t>(r1 >> 24), g1.z, g1.w);
-#if defined(__HIP_DEVICE_COMPILE__)
-  u32x4 out_v;
-  out_v[0] = o0; out_v[1] = o1; out_v[2] = o2; out_v[3] = o3;
-  reinterpret_cast<u32x4*>(h_local)[off8] = out_v;
-#else
-  reinterpret_cast<uint4*>(h_local)[off8] = make_uint4(o0, o1, o2, o3);
-#endif
 }
 
 // 兼容旧版 / 无 P2P 宿主中转回退核函数（8B 向量化）
@@ -528,28 +533,29 @@ __global__ void tp2_allreduce_add_gated_vec4_kernel(const __nv_bfloat16* __restr
                                                     const std::int32_t* __restrict__ row_mod,
                                                     __nv_bfloat16* __restrict__ h_local,
                                                     int rows, int cols) {
-  const int row = static_cast<int>(blockIdx.y);
   const int col4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int col = col4 << 2;
-  if (row >= rows || col >= cols) return;
-  const int mod = norm::find_mod(ranges, range_count, row_mod, row);
-  const float4 g = *reinterpret_cast<const float4*>(gate_table + std::size_t(mod) * gate_stride + col);
-  const std::size_t off = std::size_t(row) * cols + col;
-  const uint2 yl = *reinterpret_cast<const uint2*>(y_local + off);
-  const uint2 yp = *reinterpret_cast<const uint2*>(y_peer + off);
-  const uint2 hl = *reinterpret_cast<const uint2*>(h_local + off);
-  const float2 yl01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl.x));
-  const float2 yl23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl.y));
-  const float2 yp01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yp.x));
-  const float2 yp23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yp.y));
-  const float2 h01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl.x));
-  const float2 h23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl.y));
-  uint2 out;
-  *reinterpret_cast<__nv_bfloat162*>(&out.x) =
-      __floats2bfloat162_rn(fmaf(g.x, yl01.x + yp01.x, h01.x), fmaf(g.y, yl01.y + yp01.y, h01.y));
-  *reinterpret_cast<__nv_bfloat162*>(&out.y) =
-      __floats2bfloat162_rn(fmaf(g.z, yl23.x + yp23.x, h23.x), fmaf(g.w, yl23.y + yp23.y, h23.y));
-  *reinterpret_cast<uint2*>(h_local + off) = out;
+  if (col >= cols) return;
+  for (int row = static_cast<int>(blockIdx.y); row < rows; row += static_cast<int>(gridDim.y)) {
+    const int mod = norm::find_mod(ranges, range_count, row_mod, row);
+    const float4 g = *reinterpret_cast<const float4*>(gate_table + std::size_t(mod) * gate_stride + col);
+    const std::size_t off = std::size_t(row) * cols + col;
+    const uint2 yl = *reinterpret_cast<const uint2*>(y_local + off);
+    const uint2 yp = *reinterpret_cast<const uint2*>(y_peer + off);
+    const uint2 hl = *reinterpret_cast<const uint2*>(h_local + off);
+    const float2 yl01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl.x));
+    const float2 yl23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yl.y));
+    const float2 yp01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yp.x));
+    const float2 yp23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yp.y));
+    const float2 h01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl.x));
+    const float2 h23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hl.y));
+    uint2 out;
+    *reinterpret_cast<__nv_bfloat162*>(&out.x) =
+        __floats2bfloat162_rn(fmaf(g.x, yl01.x + yp01.x, h01.x), fmaf(g.y, yl01.y + yp01.y, h01.y));
+    *reinterpret_cast<__nv_bfloat162*>(&out.y) =
+        __floats2bfloat162_rn(fmaf(g.z, yl23.x + yp23.x, h23.x), fmaf(g.w, yl23.y + yp23.y, h23.y));
+    *reinterpret_cast<uint2*>(h_local + off) = out;
+  }
 }
 
 // ============================================================================
@@ -1098,7 +1104,7 @@ void tp2_sdma_on_chunk(void* raw_ctx, int row_begin, int rows, cudaStream_t stre
     const std::size_t bytes = std::size_t(rows) * row_stride_q8;
     auto* local_q8 = static_cast<std::uint8_t*>(tp2.q8_stage[rank]) + byte_off;
     auto* peer_q8 = static_cast<std::uint8_t*>(tp2.p2p_slot[peer][slot]) + byte_off;
-    const dim3 qgrid(((c->cols >> 4) + 255) / 256, rows);
+    const dim3 qgrid(((c->cols >> 4) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
     tp2_quant_chunk_bf16_to_q8_row_kernel<<<qgrid, 256, 0, stream>>>(
         c->y_local + std::size_t(row_begin) * c->cols, local_q8, rows, c->cols, row_stride_q8);
     CUDA_CHECK(cudaEventRecord(tp2.ev_chunk[rank][ev_idx], stream));
@@ -1777,7 +1783,7 @@ void tp2_allreduce_add_gated(Tp2State& tp2, int rank, int phase, const __nv_bflo
                                      std::size_t(rows) * cols * sizeof(__nv_bfloat16), stream));
       peer_ptr = tp2.peer_y_buf[rank];
     }
-    const dim3 grid(((cols >> 2) + 255) / 256, rows);
+    const dim3 grid(((cols >> 2) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
     tp2_allreduce_add_gated_vec4_kernel<<<grid, 256, 0, stream>>>(
         y_local, peer_ptr, gate_table, gate_stride, ranges, range_count, row_mod, h_local, rows, cols);
     CUDA_CHECK(cudaGetLastError());
@@ -1798,7 +1804,7 @@ void tp2_allreduce_add_gated(Tp2State& tp2, int rank, int phase, const __nv_bflo
       const int my_dev = (rank == 0) ? tp2.dev0 : tp2.dev1;
       const int peer_dev = (peer == 0) ? tp2.dev0 : tp2.dev1;
       const int slot = static_cast<int>((tp2.host_step[rank] + 1u) & 1u);
-      const dim3 qgrid(((cols >> 4) + 255) / 256, rows);
+      const dim3 qgrid(((cols >> 4) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
       tp2_quant_chunk_bf16_to_q8_row_kernel<<<qgrid, 256, 0, stream>>>(
           y_local, static_cast<std::uint8_t*>(tp2.q8_stage[rank]), rows, cols, row_stride_q8);
       CUDA_CHECK(cudaEventRecord(tp2.ev_chunk[rank][0], stream));
@@ -1809,7 +1815,7 @@ void tp2_allreduce_add_gated(Tp2State& tp2, int rank, int phase, const __nv_bflo
     CUDA_CHECK(cudaEventRecord(tp2.ev_copy_done[rank], tp2.copy_stream[rank]));
     CUDA_CHECK(cudaStreamWaitEvent(stream, tp2.ev_copy_done[rank], 0));
     tp2_p2p_sync_kernel<<<1, 1, 0, stream>>>(tp2.p2p_flag[rank], tp2.p2p_flag[peer], tp2.p2p_step[rank]);
-    const dim3 grid(((cols >> 3) + 255) / 256, rows);
+    const dim3 grid(((cols >> 3) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
     tp2_add_gated_local_q8_row_128_kernel<<<grid, 256, 0, stream>>>(
         y_local, tp2.p2p_slot[rank][0], tp2.p2p_slot[rank][1], tp2.p2p_step[rank], row_stride_q8,
         gate_table, gate_stride, ranges, range_count, row_mod, h_local, rows, cols);
@@ -1832,7 +1838,7 @@ void tp2_allreduce_add_gated(Tp2State& tp2, int rank, int phase, const __nv_bflo
     CUDA_CHECK(cudaEventRecord(tp2.ev_copy_done[rank], tp2.copy_stream[rank]));
     CUDA_CHECK(cudaStreamWaitEvent(stream, tp2.ev_copy_done[rank], 0));
     tp2_p2p_sync_kernel<<<1, 1, 0, stream>>>(tp2.p2p_flag[rank], tp2.p2p_flag[peer], tp2.p2p_step[rank]);
-    const dim3 grid(((cols >> 3) + 255) / 256, rows);
+    const dim3 grid(((cols >> 3) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
     tp2_add_gated_local_bf16_128_kernel<<<grid, 256, 0, stream>>>(
         y_local, tp2.p2p_slot[rank][0], tp2.p2p_slot[rank][1], tp2.p2p_step[rank],
         gate_table, gate_stride, ranges, range_count, row_mod, h_local, rows, cols);
@@ -1849,7 +1855,7 @@ void tp2_allreduce_add_gated(Tp2State& tp2, int rank, int phase, const __nv_bflo
     tp2_push_bf16_to_peer_q8_128_kernel<<<blocks_q8, 256, 0, stream>>>(
         y_local, tp2.p2p_slot[peer][0], tp2.p2p_slot[peer][1], tp2.p2p_step[rank], total_elems, sc_off);
     tp2_p2p_sync_kernel<<<1, 1, 0, stream>>>(tp2.p2p_flag[rank], tp2.p2p_flag[peer], tp2.p2p_step[rank]);
-    const dim3 grid(((cols >> 3) + 255) / 256, rows);
+    const dim3 grid(((cols >> 3) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
     tp2_add_gated_local_q8_128_kernel<<<grid, 256, 0, stream>>>(
         y_local, tp2.p2p_slot[rank][0], tp2.p2p_slot[rank][1], tp2.p2p_step[rank], sc_off,
         gate_table, gate_stride, ranges, range_count, row_mod, h_local, rows, cols);
@@ -1864,7 +1870,7 @@ void tp2_allreduce_add_gated(Tp2State& tp2, int rank, int phase, const __nv_bflo
   tp2_push_bf16_128_kernel<<<blocks8, 256, 0, stream>>>(
       y_local, tp2.p2p_slot[peer][0], tp2.p2p_slot[peer][1], tp2.p2p_step[rank], nvec8);
   tp2_p2p_sync_kernel<<<1, 1, 0, stream>>>(tp2.p2p_flag[rank], tp2.p2p_flag[peer], tp2.p2p_step[rank]);
-  const dim3 grid(((cols >> 3) + 255) / 256, rows);
+  const dim3 grid(((cols >> 3) + 255) / 256, static_cast<unsigned>(std::min(rows, 65535)));
   tp2_add_gated_local_bf16_128_kernel<<<grid, 256, 0, stream>>>(
       y_local, tp2.p2p_slot[rank][0], tp2.p2p_slot[rank][1], tp2.p2p_step[rank],
       gate_table, gate_stride, ranges, range_count, row_mod, h_local, rows, cols);

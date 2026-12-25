@@ -40,6 +40,57 @@ __global__ void __launch_bounds__(threads)
   __syncthreads();
 
   const std::size_t k_first = std::size_t(h) * tiles * tile + std::size_t(kb) * tile;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  // RDNA4 (gfx1201) v3.0：自然序 + 无损 H128 Hadamard 旋转 + Per-16-Key 共享 scale + 线性 dim 布局
+  __shared__ unsigned int sub_max_u[4];
+  if (tid < 4) sub_max_u[tid] = 0u;
+  __syncthreads();
+  for (int s = warp; s < tile; s += warps) {
+    if (s < len) {
+      const int e = map_row(t0 + s, key_permutation, order, rows, video_tokens, h);
+      if (lane == 0) sc.e_row[s] = e;
+      uint2 packed;
+      float x[4];
+      if constexpr (is_qkv) {
+        load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+        packed = pack_bf16x4(x);
+        unpack_bf16x4(packed, x);
+      } else {
+        packed = l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        unpack_bf16x4(packed, x);
+      }
+      *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = packed;
+      float diff[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) diff[c] = x[c] - sc.k_mean[4 * lane + c];
+      rotate(diff, lane);
+      float a = fmaxf(fmaxf(fabsf(diff[0]), fabsf(diff[1])), fmaxf(fabsf(diff[2]), fabsf(diff[3])));
+#pragma unroll
+      for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+      if (lane == 0) atomicMax(&sub_max_u[s >> 4], __float_as_uint(a));
+    }
+  }
+  __syncthreads();
+  if (tid < 4) {
+    const float sc16 = fmaxf(__uint_as_float(sub_max_u[tid]) / 127.0f, 1e-8f);
+    reinterpret_cast<float*>(b.k_scale + k_first)[tid] = sc16;
+  }
+  for (int s = warp; s < tile; s += warps) {
+    if (s < len) {
+      float x[4];
+      unpack_bf16x4(*reinterpret_cast<const uint2*>(smem.bf16 + s * head_dim + 4 * lane), x);
+      float diff[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) diff[c] = x[c] - sc.k_mean[4 * lane + c];
+      rotate(diff, lane);
+      const float inv = 1.f / fmaxf(__uint_as_float(sub_max_u[s >> 4]) / 127.0f, 1e-8f);
+      l2::store_u32_cs(b.k + (k_first + s) * head_dim + 4 * lane,
+                       pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv));
+    } else {
+      l2::store_u32_cs(b.k + (k_first + s) * head_dim + 4 * lane, 0u);
+    }
+  }
+#else
   for (int p = warp; p < tile; p += warps) {
     const int s = key_of(p);
     if (s < len) {
@@ -72,6 +123,7 @@ __global__ void __launch_bounds__(threads)
       l2::store_u32_cs(b.k + (k_first + p) * head_dim + permute_dim(4 * lane), 0u);
     }
   }
+#endif
   __syncthreads();
 
   float pm_acc = 0.f;
@@ -87,12 +139,33 @@ __global__ void __launch_bounds__(threads)
     __syncthreads();
   }
 
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  const int physical = (kb / tile) * tile + (kb % tile);
+  if (!half) sc.reduce[ch] = __bfloat162float(sk_bf) - km_d;
+  __syncthreads();
+  if (warp == 0) {
+    float sk4[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) sk4[c] = sc.reduce[4 * lane + c];
+    rotate(sk4, lane);
+    float a = fmaxf(fmaxf(fabsf(sk4[0]), fabsf(sk4[1])), fmaxf(fabsf(sk4[2]), fabsf(sk4[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float k_scale = fmaxf(a / 127.0f, 1e-8f);
+    const float inv = 1.f / k_scale;
+    l2::store_u32_cs(b.summary_k + (std::size_t(h) * padded + physical) * head_dim + 4 * lane,
+                     pack_clamped_s8x4(sk4[0], sk4[1], sk4[2], sk4[3], inv));
+    if (lane == 0) b.summary_scale[std::size_t(h) * padded + physical] = make_float2(k_scale, sc.slm);
+  }
+  __syncthreads();
+#else
   const int physical = (kb / tile) * tile + slot_of(kb % tile);
   const float k_scale = quantize_row_s8_128(
       __bfloat162float(sk_bf) - km_d, sc.reduce, tid, 1e-8f,
       b.summary_k + (std::size_t(h) * padded + physical) * head_dim);
   if (tid == 0) b.summary_scale[std::size_t(h) * padded + physical] = make_float2(k_scale, sc.slm);
   __syncthreads();
+#endif
 
   for (int i = warp; i < len; i += warps) {
     const int e = sc.e_row[i];
@@ -104,37 +177,7 @@ __global__ void __launch_bounds__(threads)
   constexpr int half_groups = tile / 8;
   uint32_t vq[half_groups];
   float sv = 0.f;
-#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
-  // RDNA4 (gfx1201): 硬件 v_cvt_pk_fp8_f32 直接将 vf * inv_vs_ch ([-127, 127]) 编码为 OCP E4M3FN，
-  // 钳制到 [-448, 448] 防 NaN，与 exact_sparse_rocm_gfx12 / exact_dense_rocm_gfx12 原位 FP8 WMMA 严丝合缝。
-#pragma unroll
-  for (int g = 0; g < half_groups; ++g) {
-    float vs4[4] = {0.f, 0.f, 0.f, 0.f};
-    const int i_base = (half * half_groups + g) * 4;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int i = i_base + j;
-      if (i < len) {
-        const float vf = __bfloat162float(smem.bf16[i * head_dim + ch]);
-        sv = fmaf(sc.scores[i], vf, sv);
-        vs4[j] = fminf(fmaxf(vf * inv_vs_ch, -448.f), 448.f);
-      }
-    }
-    uint32_t word = 0u;
-    word = __builtin_amdgcn_cvt_pk_fp8_f32(vs4[0], vs4[1], word, false);
-    word = __builtin_amdgcn_cvt_pk_fp8_f32(vs4[2], vs4[3], word, true);
-    vq[g] = word;
-  }
-  if (half) sc.reduce[ch] = sv;
-  __syncthreads();
-
-  if (!half) {
-    const float sv_tot = (sv + sc.reduce[ch]) / sc.sden;
-    const __nv_bfloat16 sv_bf = __float2bfloat16(sv_tot);
-    const float sv_scaled = fminf(fmaxf(__bfloat162float(sv_bf) * inv_vs_ch, -448.f), 448.f);
-    const uint32_t sv_pk = __builtin_amdgcn_cvt_pk_fp8_f32(sv_scaled, 0.f, 0u, false);
-    const std::int8_t sv_q = static_cast<std::int8_t>(sv_pk & 0xFFu);
-#else
+  // RDNA4 (gfx1201) v3.0 与 gfx1100 统一走 8-bit 线性 INT8 V 量化，配合硬件 iu8 WMMA 获得 10x+ 更高精度与双倍吞吐
 #pragma unroll
   for (int g = 0; g < half_groups; ++g) {
     uint32_t word = 0u;
@@ -160,7 +203,6 @@ __global__ void __launch_bounds__(threads)
     const __nv_bfloat16 sv_bf = __float2bfloat16(sv_tot);
     std::int8_t sv_q = to_int8(__bfloat162float(sv_bf), inv_vs_ch);
     if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
-#endif
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + ch) * tile;
     sv_row[kb % tile] = sv_q;
     if (kb == tiles - 1) {

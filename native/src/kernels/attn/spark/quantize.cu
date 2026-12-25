@@ -95,6 +95,17 @@ __global__ void __launch_bounds__(gather_threads)
       }
     }
     *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+    rotate(x, lane);
+    float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float scale = fmaxf(a / 127.0f, 1e-8f);
+    if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
+    const float inv = 1.f / scale;
+    l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + 4 * lane,
+                     pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+#else
     float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
     for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -103,6 +114,7 @@ __global__ void __launch_bounds__(gather_threads)
     const float inv = 1.f / scale;
     l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
                      pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+#endif
   }
   __syncthreads();
   store_tile_centroid(staged, scratch, len, tid, h, qb, gridDim.y, padded, b);
@@ -168,6 +180,17 @@ __global__ void __launch_bounds__(gather_threads)
     }
     *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
 
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+    rotate(x, lane);
+    float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float scale = fmaxf(a / 127.0f, 1e-8f);
+    if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
+    const float inv = 1.f / scale;
+    l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + 4 * lane,
+                     pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+#else
     float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
     for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -176,6 +199,7 @@ __global__ void __launch_bounds__(gather_threads)
     const float inv = 1.f / scale;
     l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
                      pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+#endif
 
     float v[4];
     unpack_bf16x4(

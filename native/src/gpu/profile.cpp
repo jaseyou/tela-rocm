@@ -100,7 +100,7 @@ attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm
 
 Profile pick(const Facts& facts, const Overrides& overrides) {
 #if defined(TELA_ROCM)
-  const bool tested = facts.cc == 110 || facts.cc == 115 || facts.cc == 120;
+  const bool tested = (facts.cc >= 110 && facts.cc <= 115) || facts.cc == 120 || facts.cc == 121;
   const bool unsupported = false;
 #else
   // sm_75: Tesla T4 / RTX 20xx e2e + Spark verified on #365 after the #361 SMEM fit.

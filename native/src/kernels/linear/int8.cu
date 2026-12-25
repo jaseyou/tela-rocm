@@ -6,7 +6,9 @@
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
-#if !defined(TELA_ROCM)
+#if defined(TELA_ROCM)
+#include "kernels/linear/int8_rocm_wmma.cuh"
+#else
 #include "kernels/linear/int8_sm75.h"
 #endif
 #include "kernels/linear/linear.h"
@@ -1064,6 +1066,47 @@ std::int32_t* rocm_int32_scratch(std::size_t elems) {
   return rocm_int32_scratch_table()[cur].ensure(elems, cur);
 }
 
+// 轻量级 L3 常驻 BF16 分块暂存（<= 24 MiB），供原生 Dual-SwiGLU WMMA + 零 LDS ConvRot 串联使用
+std::array<Int32Scratch, kMaxScratchDevices>& rocm_bf16_scratch_table() noexcept {
+  static std::array<Int32Scratch, kMaxScratchDevices> table;
+  return table;
+}
+
+__nv_bfloat16* rocm_bf16_scratch(std::size_t elems) {
+  int cur = 0;
+  (void)cudaGetDevice(&cur);
+  if (cur < 0 || cur >= kMaxScratchDevices) cur = 0;
+  const std::size_t words = (elems + 1) >> 1;
+  return reinterpret_cast<__nv_bfloat16*>(rocm_bf16_scratch_table()[cur].ensure(words, cur));
+}
+
+inline int rocm_swiglu_bf16_chunk_m(int m, int h, int k) {
+  const std::size_t w_bytes = std::size_t(2 * h) * std::size_t(k);
+  const std::size_t row_bytes = std::size_t(h) * sizeof(__nv_bfloat16);
+  // 小权重层（如 Video VAE <= 36 MiB）压在 24 MiB 内让权重与 BF16 同时驻留 L3；
+  // 大权重层（如 H3 DiT FC1 147 MiB）按空闲显存放宽至 224~448 MiB（8192~16384 行），避免重复读取 HBM 权重，同时比旧 INT32 省 4x 显存。
+  if (w_bytes <= (36ull << 20)) {
+    const int by_l3 = static_cast<int>((24ull << 20) / std::max<std::size_t>(row_bytes, 1));
+    const int cm = std::clamp((by_l3 / 128) * 128, 256, 2048);
+    return std::min(m, cm);
+  }
+  std::size_t free_b = 0, total_b = 0;
+  std::size_t max_bytes = 128ull << 20;
+  int max_rows = 4096;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (free_b >= (1536ull << 20)) {
+      max_bytes = 448ull << 20;
+      max_rows = 16384;
+    } else if (free_b >= (768ull << 20)) {
+      max_bytes = 224ull << 20;
+      max_rows = 8192;
+    }
+  }
+  const int by_mem = static_cast<int>(max_bytes / std::max<std::size_t>(row_bytes, 1));
+  const int aligned = std::max(256, (by_mem / 128) * 128);
+  return std::min(m, std::min(max_rows, aligned));
+}
+
 inline int rocm_int8_chunk_m(int m, int n, int k) {
   // 当权重矩阵可常驻 AMD Infinity Cache（<= 36 MiB）且行数较大时，将 INT32 累加缓冲压在 24 MiB 内（128 行对齐、上限 1024 行），
   // 让权重与 INT32 输出同时命中末级缓存，避免大块 INT32 写穿 HBM 再回读；大权重层（如 DiT > 36 MiB）保持大块减少权重重复读取。
@@ -2025,6 +2068,10 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
+  if (rocm_int8::enabled_for_current_device()) {
+    rocm_int8::multiply(x, w, y, stream);
+    return;
+  }
   const int m = x.rows, n = w.rows, k = w.cols;
   const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
@@ -2163,6 +2210,10 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (rocm_int8::enabled_for_current_device()) {
+    rocm_int8::multiply_gate(x, w, gate, stream);
+    return;
+  }
   const int m = x.rows, n = w.rows, k = w.cols;
   const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
@@ -2184,6 +2235,10 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (rocm_int8::enabled_for_current_device()) {
+    rocm_int8::multiply_swiglu(x, w, y, stream);
+    return;
+  }
   const int m = x.rows, n = w.rows, h = w.rows / 2, k = w.cols;
   const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
@@ -2341,6 +2396,24 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   if (m == 0) return out.view();
 #if defined(TELA_ROCM)
   (void)scratch_f32;
+  if (rocm_int8::enabled_for_current_device()) {
+    if (act_out) {
+      rocm_int8::multiply_swiglu(x, w, act_out, stream);
+      quantize_to<false>(Activations<Input::plain>{act_out}, out.codes, out.scale, m, h, false, 0, stream);
+      return out.view();
+    }
+    const int chunk_m = rocm_swiglu_bf16_chunk_m(m, h, k);
+    __nv_bfloat16* bf16_buf = rocm_bf16_scratch(std::size_t(chunk_m) * h);
+    const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
+    for (int r0 = 0; r0 < m; r0 += chunk_m) {
+      const int cm = std::min(chunk_m, m - r0);
+      const Coded sub_x{.codes = x_bytes + std::size_t(r0) * k, .scale = x.scale + r0, .rows = cm, .cols = k};
+      rocm_int8::multiply_swiglu(sub_x, w, bf16_buf, stream);
+      quantize_to<false>(Activations<Input::plain>{bf16_buf}, out.codes + std::size_t(r0) * h, out.scale + r0,
+                         cm, h, false, 0, stream);
+    }
+    return out.view();
+  }
   const int n = w.rows;
   const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
@@ -2407,6 +2480,7 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
 void release_rocm_scratch() noexcept {
 #if defined(TELA_ROCM)
   for (auto& slot : rocm_int32_scratch_table()) slot.release();
+  for (auto& slot : rocm_bf16_scratch_table()) slot.release();
 #endif
 }
 

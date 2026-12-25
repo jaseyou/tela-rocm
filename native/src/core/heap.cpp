@@ -317,10 +317,26 @@ void Heap::reserve(std::size_t bytes) {
 #if defined(TELA_ROCM)
   const hipMemAllocationProp prop = device_prop(dev);
   std::size_t gran = 0;
-  check_driver(hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum), "granularity", dev);
+  const hipError_t gran_err = hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum);
+#  if defined(_WIN32)
+  if (gran_err == hipErrorNotSupported) {
+    throw std::runtime_error(
+        "Heap: HIP virtual memory (hipMemGetAllocationGranularity) is not supported by this Windows AMD driver / "
+        "ROCm runtime; update to AMD Adrenalin + ROCm 7.x/10.x Windows runtime");
+  }
+#  endif
+  check_driver(gran_err, "granularity", dev);
   const std::size_t res = round_up(bytes, gran);
   void* address_ptr = nullptr;
-  check_driver(hipMemAddressReserve(&address_ptr, res, gran, nullptr, 0), "address reserve", dev);
+  const hipError_t res_err = hipMemAddressReserve(&address_ptr, res, gran, nullptr, 0);
+#  if defined(_WIN32)
+  if (res_err == hipErrorNotSupported) {
+    throw std::runtime_error(
+        "Heap: HIP virtual memory (hipMemAddressReserve) is not supported by this Windows AMD driver / "
+        "ROCm runtime; update to AMD Adrenalin + ROCm 7.x/10.x Windows runtime");
+  }
+#  endif
+  check_driver(res_err, "address reserve", dev);
   const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(address_ptr);
 #else
   const CUmemAllocationProp prop = device_prop(dev);
@@ -352,7 +368,26 @@ void Heap::ensure_reserved() {
   }
   std::size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
+#if defined(TELA_ROCM) && defined(_WIN32)
+  // Windows WDDM 的 GPU 虚拟地址保留上限比 Linux 严格，逐档回退至 1x 显存上限
+  const std::size_t want = std::max<std::size_t>(total + os::host_mem_info().total_bytes, std::size_t(128) << 30);
+  const std::size_t candidates[] = {
+      std::min<std::size_t>(want, std::max<std::size_t>(total * 2, std::size_t(32) << 30)),
+      total + (total / 2),
+      total,
+  };
+  for (std::size_t i = 0; i < 3; ++i) {
+    if (candidates[i] == 0) continue;
+    try {
+      reserve(candidates[i]);
+      return;
+    } catch (const std::runtime_error&) {
+      if (i + 1 == 3) throw;
+    }
+  }
+#else
   reserve(std::max<std::size_t>(total + os::host_mem_info().total_bytes, std::size_t(128) << 30));
+#endif
 }
 
 void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {

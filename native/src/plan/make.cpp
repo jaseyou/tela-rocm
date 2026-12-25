@@ -178,8 +178,7 @@ int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
   if (settings.qkv_chunk == 0) return 0;
   if (settings.qkv_chunk > 0) return rows > settings.qkv_chunk ? settings.qkv_chunk : 0;
 #if defined(TELA_ROCM)
-  const char* bf16 = std::getenv("TELA_ATTN_BF16");
-  if (bf16 && bf16[0] != '\0' && bf16[0] != '0') return rows > 65536 ? 4096 : 0;
+  if (attn::rocm_bf16_attn_enabled()) return rows > 65536 ? 4096 : 0;
 #endif
   return rows > 32768 ? 4096 : 0;
 }

@@ -13,6 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(TELA_ROCM)
+extern "C" __device__ float __ocml_native_exp2_f32(float);
+#endif
+
 namespace tela::attn::ptx {
 
 #if defined(TELA_ROCM)
@@ -595,15 +599,26 @@ __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::u
   __trap();
 }
 
-__device__ __forceinline__ float ex2(float x) { return exp2f(x); }
+__device__ __forceinline__ float ex2(float x) {
+  return __ocml_native_exp2_f32(x);
+}
 
 __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+  // RDNA3/4 硬件 v_cvt_pk_u8_f32 原生按当前 IEEE-754 RNE 舍入并饱和至 [0, 255]，严禁加 +0.5f
+  std::uint32_t r = __builtin_amdgcn_cvt_pk_u8_f32(a, 0, 0u);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(b, 1, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(c, 2, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(d, 3, r);
+  return r;
+#else
   auto clamp_u8 = [](float x) -> std::uint32_t {
     int v = __float2int_rn(x);
     v = v < 0 ? 0 : (v > 255 ? 255 : v);
     return static_cast<std::uint32_t>(v);
   };
   return clamp_u8(a) | (clamp_u8(b) << 8) | (clamp_u8(c) << 16) | (clamp_u8(d) << 24);
+#endif
 }
 
 __device__ __forceinline__ std::uint32_t pack_f16(float lo, float hi) {

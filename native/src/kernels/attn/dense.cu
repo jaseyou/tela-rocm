@@ -8,8 +8,10 @@
 
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -768,13 +770,17 @@ struct RocmDenseSmem {
       alignas(128) std::int8_t k[64][144];     // 9,216 B (36 banks -> 0 bank conflict)
       alignas(16) float2 ks[64];               // 512 B
     } k;
-    alignas(128) _Float16 v_t[4][128][18];     // 18,432 B (9 banks, gcd(9,32)=1 -> 绝对 0 bank conflict, 3 blocks/CU!)
+    alignas(128) _Float16 v_t[4][128][24];     // 24,576 B (48 B/行 = 16B 对齐 12 bank，配 d ^ ((d>>3)&3) 读写全 128b 零冲突，2 blocks/CU = 8 waves/SIMD)
     struct {
       alignas(128) std::int8_t q8[8][16][128]; // 16,384 B
       alignas(16) float qscale[8][16];         // 512 B
     } q;
   };
 };
+
+__device__ __forceinline__ int rocm_dense_v_swiz_d(int d) {
+  return d ^ ((d >> 3) & 3);
+}
 
 extern "C" __device__ float __ocml_native_exp2_f32(float);
 
@@ -802,7 +808,11 @@ __device__ __forceinline__ float rocm_dense_fmax(float a, float b) {
 #endif
 }
 
+#if defined(__gfx1201__) || defined(__gfx1200__)
+__global__ void __launch_bounds__(256, 4) attend_dense_rocm_gfx12(const Params p) {
+#else
 __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p) {
+#endif
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   __shared__ RocmDenseSmem sm;
   const int tid = threadIdx.x;
@@ -833,7 +843,7 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
   } else {
     for (int i = 0; i < 16; ++i) {
       const int r = row0 + i;
-      const int e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+      const int e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
       float x[4] = {0.f, 0.f, 0.f, 0.f};
       if (e >= 0 && e < p.src.queries) {
         any_query = true;
@@ -896,21 +906,16 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
     const std::ptrdiff_t tile_id = start_tile + t_idx * step_dir;
     const _Float16* v_tile = vg + tile_id * (tile * head_dim);
 
-    // 阶段 A：将已预取的 K[t] 写入 0-bank-conflict sm.k，并立刻异步发射 V[t] 全局读（与 QK^T 32 WMMA 并行隐藏延迟！）
+    // 阶段 A：将已预取的 K[t] 写入 0-bank-conflict sm.k（V[t] 延后至 block_active 分支，压低 QK^T 活寄存器至 <=192 VGPR 并跳过非活跃块）
     {
       const int i0 = tid, i1 = tid + 256;
       *reinterpret_cast<uint4*>(&sm.k.k[i0 >> 3][(i0 & 7) << 4]) = k_reg0;
       *reinterpret_cast<uint4*>(&sm.k.k[i1 >> 3][(i1 & 7) << 4]) = k_reg1;
     }
     if (tid < 64) sm.k.ks[tid] = ks_reg;
-
-    const rocm_half8 v0 = *reinterpret_cast<const rocm_half8*>(v_tile + (tid + 0) * 8);
-    const rocm_half8 v1 = *reinterpret_cast<const rocm_half8*>(v_tile + (tid + 256) * 8);
-    const rocm_half8 v2 = *reinterpret_cast<const rocm_half8*>(v_tile + (tid + 512) * 8);
-    const rocm_half8 v3 = *reinterpret_cast<const rocm_half8*>(v_tile + (tid + 768) * 8);
     rocm_dense_lds_barrier();
 
-    // 阶段 B：QK^T 4 路独立累加器 + 4 路双缓冲 LDS 预取 + sched_barrier 背靠背 WMMA（0 私有栈！）
+    // 阶段 B：QK^T 4 路独立累加器 + 4 路双缓冲 LDS 预取（去掉硬 sched_barrier 让编译器重叠 LDS 读与 WMMA）
     rocm_float8 sc0, sc1, sc2, sc3;
     float tile_max = -1e38f;
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -974,32 +979,23 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
 #endif
     tile_max = rocm_dense_fmax(tile_max, __shfl_xor(tile_max, 16));
 
-    // 预取下一块 K[t+1]（无论 PV 是否执行都提前发射，与 PV 32 WMMA 并行隐藏！）
-    if (t_idx + 1 < p.tiles) {
-      const std::ptrdiff_t next_id = start_tile + (t_idx + 1) * step_dir;
-      const std::int8_t* k_next = kg + next_id * k_bytes;
-      k_reg0 = *reinterpret_cast<const uint4*>(k_next + tid * 16);
-      k_reg1 = *reinterpret_cast<const uint4*>(k_next + (tid + 256) * 16);
-      if (tid < 64) ks_reg = ksg[next_id * tile + tid];
-    }
+    // 注意：延后 K[t+1] 预取至 store_v 之后（与 do_pv 32 条 WMMA 重叠），
+    // 让 k_reg0/k_reg1/ks_reg（9 VGPRs）在 QK^T、make_pf 与 store_v 阶段全部释放，
+    // 一举把 gfx1201 压至 <=192 VGPR（突破 8 waves/SIMD 占用率悬崖）并清零 gfx1100 栈溢出！
+    auto prefetch_next_k = [&]() {
+      if (t_idx + 1 < p.tiles) {
+        const std::ptrdiff_t next_id = start_tile + (t_idx + 1) * step_dir;
+        const std::int8_t* k_next = kg + next_id * k_bytes;
+        k_reg0 = *reinterpret_cast<const uint4*>(k_next + tid * 16);
+        k_reg1 = *reinterpret_cast<const uint4*>(k_next + (tid + 256) * 16);
+        if (tid < 64) ks_reg = ksg[next_id * tile + tid];
+      }
+    };
 
     const bool active_row = live_q && (tile_max > m_max + p.pv_tau);
     const bool block_active = __syncthreads_or(active_row);  // 兼任 K->V 切换屏障！
     if (block_active) {
-      // 阶段 C：将已在寄存器就绪的 V[t] 写入 0-bank-conflict sm.v_t[4][128][18]
-      auto store_v = [&](int idx, const rocm_half8& vv) {
-        const int vr = idx >> 4;
-        const int vc = (idx & 15) << 3;
-        const int nt_v = vr >> 4;
-        const int k_in = vr & 15;
-#pragma unroll
-        for (int c = 0; c < 8; ++c) sm.v_t[nt_v][vc + c][k_in] = vv[c];
-      };
-      store_v(tid + 0, v0);
-      store_v(tid + 256, v1);
-      store_v(tid + 512, v2);
-      store_v(tid + 768, v3);
-
+      // 阶段 C：先算 p0..p3 释放 sc0..sc3（32 VGPRs），再读 V[t] 并寄存器转置 4x128b 写入 sm.v_t
       const bool warp_active = __any_sync(0xffffffffu, active_row);
       rocm_half8 p0{}, p1{}, p2{}, p3{};
       if (warp_active) {
@@ -1019,8 +1015,16 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
           const float w4 = __ocml_native_exp2_f32(sc[4] - m_max), w5 = __ocml_native_exp2_f32(sc[5] - m_max);
           const float w6 = __ocml_native_exp2_f32(sc[6] - m_max), w7 = __ocml_native_exp2_f32(sc[7] - m_max);
           ts += ((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7));
-          return {static_cast<_Float16>(w0), static_cast<_Float16>(w1), static_cast<_Float16>(w2), static_cast<_Float16>(w3),
-                  static_cast<_Float16>(w4), static_cast<_Float16>(w5), static_cast<_Float16>(w6), static_cast<_Float16>(w7)};
+          // 硬件 v_cvt_pkrtz_f16_f32 一次打包 2 个 FP16，消除 64 条 v_cmp_u_f32 与标量分支
+          const auto h0 = __builtin_amdgcn_cvt_pkrtz(w0, w1);
+          const auto h1 = __builtin_amdgcn_cvt_pkrtz(w2, w3);
+          const auto h2 = __builtin_amdgcn_cvt_pkrtz(w4, w5);
+          const auto h3 = __builtin_amdgcn_cvt_pkrtz(w6, w7);
+          const uint4 packed = make_uint4(*reinterpret_cast<const std::uint32_t*>(&h0),
+                                          *reinterpret_cast<const std::uint32_t*>(&h1),
+                                          *reinterpret_cast<const std::uint32_t*>(&h2),
+                                          *reinterpret_cast<const std::uint32_t*>(&h3));
+          return *reinterpret_cast<const rocm_half8*>(&packed);
         };
         float tile_sum = 0.f;
         p0 = make_pf(sc0, tile_sum);
@@ -1030,19 +1034,51 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
         tile_sum += __shfl_xor(tile_sum, 16);
         l_sum += tile_sum;
       }
+
+      // 此时 sc0..sc3 已全部释放，再加载 V[t] 8x uint2（256B 满合并）并逐条打包 128b 写入 sm.v_t
+      const int nt_v = warp >> 1;
+      const int k_base = (warp & 1) << 3;
+      const int vr_base = warp << 3;
+      const int d_base = lane << 2;
+      uint2 vr_raw[8];
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        vr_raw[r] = *reinterpret_cast<const uint2*>(v_tile + (vr_base + r) * head_dim + d_base);
+      }
+      auto pack_lo16 = [](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+        return (a & 0xFFFFu) | (b << 16);
+      };
+      auto pack_hi16 = [](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+        return (a >> 16) | (b & 0xFFFF0000u);
+      };
+      *reinterpret_cast<uint4*>(&sm.v_t[nt_v][rocm_dense_v_swiz_d(d_base + 0)][k_base]) =
+          make_uint4(pack_lo16(vr_raw[0].x, vr_raw[1].x), pack_lo16(vr_raw[2].x, vr_raw[3].x),
+                     pack_lo16(vr_raw[4].x, vr_raw[5].x), pack_lo16(vr_raw[6].x, vr_raw[7].x));
+      *reinterpret_cast<uint4*>(&sm.v_t[nt_v][rocm_dense_v_swiz_d(d_base + 1)][k_base]) =
+          make_uint4(pack_hi16(vr_raw[0].x, vr_raw[1].x), pack_hi16(vr_raw[2].x, vr_raw[3].x),
+                     pack_hi16(vr_raw[4].x, vr_raw[5].x), pack_hi16(vr_raw[6].x, vr_raw[7].x));
+      *reinterpret_cast<uint4*>(&sm.v_t[nt_v][rocm_dense_v_swiz_d(d_base + 2)][k_base]) =
+          make_uint4(pack_lo16(vr_raw[0].y, vr_raw[1].y), pack_lo16(vr_raw[2].y, vr_raw[3].y),
+                     pack_lo16(vr_raw[4].y, vr_raw[5].y), pack_lo16(vr_raw[6].y, vr_raw[7].y));
+      *reinterpret_cast<uint4*>(&sm.v_t[nt_v][rocm_dense_v_swiz_d(d_base + 3)][k_base]) =
+          make_uint4(pack_hi16(vr_raw[0].y, vr_raw[1].y), pack_hi16(vr_raw[2].y, vr_raw[3].y),
+                     pack_hi16(vr_raw[4].y, vr_raw[5].y), pack_hi16(vr_raw[6].y, vr_raw[7].y));
       rocm_dense_lds_barrier();
+
+      // 此时 vr_raw 已全部落盘 LDS 并释放 16 VGPRs，发射 K[t+1] 异步预取，与下方 32 条 PV WMMA 完全重叠！
+      prefetch_next_k();
 
       if (warp_active) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
         auto do_pv = [&](int nt, const rocm_half8& pf) {
-          rocm_half8 vb0 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][0 * 16 + m_idx][k_hi * 8]);
-          rocm_half8 vb1 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][1 * 16 + m_idx][k_hi * 8]);
+          rocm_half8 vb0 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][rocm_dense_v_swiz_d(0 * 16 + m_idx)][k_hi * 8]);
+          rocm_half8 vb1 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][rocm_dense_v_swiz_d(1 * 16 + m_idx)][k_hi * 8]);
 #pragma unroll
           for (int dp = 0; dp < 8; dp += 2) {
             rocm_half8 n0, n1;
             if (dp + 2 < 8) {
-              n0 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][(dp + 2) * 16 + m_idx][k_hi * 8]);
-              n1 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][(dp + 3) * 16 + m_idx][k_hi * 8]);
+              n0 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][rocm_dense_v_swiz_d((dp + 2) * 16 + m_idx)][k_hi * 8]);
+              n1 = *reinterpret_cast<const rocm_half8*>(&sm.v_t[nt][rocm_dense_v_swiz_d((dp + 3) * 16 + m_idx)][k_hi * 8]);
             }
             __builtin_amdgcn_sched_barrier(0);
             o_acc[dp + 0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vb0, pf, o_acc[dp + 0]);
@@ -1067,21 +1103,25 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
           }
 #pragma unroll
           for (int dp = 0; dp < 8; ++dp) {
-            const rocm_half16 vb = *reinterpret_cast<const rocm_half16*>(&sm.v_t[nt][dp * 16 + m_idx][0]);
+            const rocm_half16 vb = *reinterpret_cast<const rocm_half16*>(&sm.v_t[nt][rocm_dense_v_swiz_d(dp * 16 + m_idx)][0]);
+            __builtin_amdgcn_sched_barrier(0);
             o_acc[dp] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vb, pf16, o_acc[dp]);
+            __builtin_amdgcn_sched_barrier(0);
           }
         };
         do_pv11(0, p0); do_pv11(1, p1); do_pv11(2, p2); do_pv11(3, p3);
 #endif
       }
       rocm_dense_lds_barrier();
+    } else {
+      prefetch_next_k();
     }
   }
 
   // Write output (128-bit vectorized bf16x8 stores)
   const int r = row0 + m_idx;
   if (r < p.rows && live_q) {
-    const int e = p.order[std::size_t(h) * p.rows + r];
+    const int e = p.order ? p.order[std::size_t(h) * p.rows + r] : r;
     if (e >= 0 && e < p.src.queries) {
       const float inv_l = l_sum > 0.f ? (1.f / l_sum) : 0.f;
       __nv_bfloat16* dst = p.out + (std::size_t(e) * p.out_heads + h) * head_dim;
@@ -1123,15 +1163,32 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
 #endif
 }
 
-bool is_gfx12_device() {
-  static int cached = -1;
-  if (cached >= 0) return cached == 1;
+int rocm_arch_gen_for_device() {
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) return false;
-  hipDeviceProp_t prop{};
-  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
-  return cached == 1;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return 0;
+  static std::atomic<int> arch_gen[64]{};
+  int gen = arch_gen[dev].load(std::memory_order_relaxed);
+  if (gen == 0) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+      if (prop.major == 12 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) gen = 12;
+      else if (prop.major == 11 || std::strncmp(prop.gcnArchName, "gfx11", 5) == 0) gen = 11;
+      else gen = -1;
+    } else {
+      gen = -1;
+    }
+    arch_gen[dev].store(gen, std::memory_order_relaxed);
+  }
+  return gen;
+}
+
+bool is_rdna34_device() {
+  const int gen = rocm_arch_gen_for_device();
+  return gen == 12 || gen == 11;
+}
+
+bool is_rdna4_device() {
+  return rocm_arch_gen_for_device() == 12;
 }
 
 struct RocmBf16Smem {
@@ -1154,9 +1211,10 @@ __device__ __forceinline__ rocm_bf16_16 join_bf16_16(uint4 lo, uint4 hi) {
 #endif
 
 __global__ void __launch_bounds__(256, 2)
-prepare_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int rows, int tiles, int heads,
+prepare_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int kv_rows, int tiles, int /*heads*/,
                         short* __restrict__ k_out, short* __restrict__ vt_out) {
-  __shared__ alignas(128) short sv_t[128][64];
+  // 16 KiB 8-way XOR swizzled V^T staging: eliminates 32-way LDS bank conflicts and cuts stores 8x (32x16b -> 4x128b)
+  __shared__ alignas(128) uint4 sv_t[128][8];
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1165,41 +1223,66 @@ prepare_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int 
   const int k_base = t_idx * tile;
   const std::size_t tile_elems = std::size_t(tile) * head_dim;
   const std::size_t tile_off = (std::size_t(h) * tiles + t_idx) * tile_elems;
+  const long long v_stride = kv_stride_of(src);
 
   short* k_dst = k_out + tile_off;
+  uint2 vr[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const int kr = warp * 8 + j;
     const int r_k = k_base + kr;
-    const int e_k = (r_k < rows) ? (order ? order[std::size_t(h) * rows + r_k] : r_k) : -1;
-    const bool valid_k = (e_k >= 0 && e_k < rows);
+    const int e_k = (r_k < kv_rows) ? (order ? order[std::size_t(h) * kv_rows + r_k] : r_k) : -1;
+    const bool valid_k = (e_k >= 0 && e_k < kv_rows);
     float kx[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 v_raw = make_uint2(0u, 0u);
     if (valid_k) {
       load_head_row(src.k, src.k_norm, src, e_k, h, lane, kx);
-      v_raw = *reinterpret_cast<const uint2*>(src.v + std::size_t(e_k) * src.row_stride +
+      v_raw = *reinterpret_cast<const uint2*>(src.v + std::size_t(e_k) * std::size_t(v_stride) +
                                               std::size_t(h) * src.head_stride + 4 * lane);
     }
     *reinterpret_cast<uint2*>(k_dst + kr * head_dim + 4 * lane) = pack_bf16x4(kx);
-    const short* vs = reinterpret_cast<const short*>(&v_raw);
-#pragma unroll
-    for (int c = 0; c < 4; ++c) sv_t[4 * lane + c][kr] = vs[c];
+    vr[j] = v_raw;
   }
-  __syncthreads();
+
+  auto pack_lo16 = [](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+    return (a & 0xFFFFu) | (b << 16);
+  };
+  auto pack_hi16 = [](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+    return (a >> 16) | (b & 0xFFFF0000u);
+  };
+  const int d0 = 4 * lane;
+  sv_t[d0 + 0][warp ^ ((d0 + 0) & 7)] =
+      make_uint4(pack_lo16(vr[0].x, vr[1].x), pack_lo16(vr[2].x, vr[3].x),
+                 pack_lo16(vr[4].x, vr[5].x), pack_lo16(vr[6].x, vr[7].x));
+  sv_t[d0 + 1][warp ^ ((d0 + 1) & 7)] =
+      make_uint4(pack_hi16(vr[0].x, vr[1].x), pack_hi16(vr[2].x, vr[3].x),
+                 pack_hi16(vr[4].x, vr[5].x), pack_hi16(vr[6].x, vr[7].x));
+  sv_t[d0 + 2][warp ^ ((d0 + 2) & 7)] =
+      make_uint4(pack_lo16(vr[0].y, vr[1].y), pack_lo16(vr[2].y, vr[3].y),
+                 pack_lo16(vr[4].y, vr[5].y), pack_lo16(vr[6].y, vr[7].y));
+  sv_t[d0 + 3][warp ^ ((d0 + 3) & 7)] =
+      make_uint4(pack_hi16(vr[0].y, vr[1].y), pack_hi16(vr[2].y, vr[3].y),
+                 pack_hi16(vr[4].y, vr[5].y), pack_hi16(vr[6].y, vr[7].y));
+  rocm_dense_lds_barrier();
 
   // Coalesced 128-bit store of pre-transposed V tile [128][64] (16 KiB = 1024 uint4, 4 per thread)
   uint4* vt_dst = reinterpret_cast<uint4*>(vt_out + tile_off);
-  const uint4* vt_src = reinterpret_cast<const uint4*>(&sv_t[0][0]);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int idx = tid + i * 256;
-    vt_dst[idx] = vt_src[idx];
+    const int d = idx >> 3;
+    const int c = (idx & 7) ^ (d & 7);
+    vt_dst[idx] = sv_t[d][c];
   }
 }
 
+#if defined(__gfx1201__) || defined(__gfx1200__)
+__global__ void __launch_bounds__(256, 3)
+#else
 __global__ void __launch_bounds__(256, 2)
-attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int rows, int tiles, int heads,
-                       const short* __restrict__ k_in, const short* __restrict__ vt_in,
+#endif
+attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int q_rows, int kv_rows, int tiles,
+                       int /*heads*/, int out_heads, const short* __restrict__ k_in, const short* __restrict__ vt_in,
                        __nv_bfloat16* __restrict__ out) {
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -1228,7 +1311,7 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
       const int w = warp & 3;
       for (int i = 0; i < 16; ++i) {
         const int r = row0 + i;
-        const int e = (r < rows) ? (order ? order[std::size_t(h) * rows + r] : r) : -1;
+        const int e = (r < q_rows) ? (order ? order[std::size_t(h) * q_rows + r] : r) : -1;
         float x[4] = {0.f, 0.f, 0.f, 0.f};
         if (e >= 0 && e < src.queries) {
           any_query = true;
@@ -1247,10 +1330,10 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
         q_reg[kk] = *reinterpret_cast<const rocm_bf16_16*>(&sm.q[w][m_idx][kk * 16]);
 #endif
     }
-    if (half == 0) __syncthreads();
+    if (half == 0) rocm_dense_lds_barrier();
   }
   const int q_r = row0 + m_idx;
-  const int q_e = (q_r < rows) ? (order ? order[std::size_t(h) * rows + q_r] : q_r) : -1;
+  const int q_e = (q_r < q_rows) ? (order ? order[std::size_t(h) * q_rows + q_r] : q_r) : -1;
   const bool live_q = (q_e >= 0 && q_e < src.queries);
   if (!__syncthreads_or(any_query)) return;
 
@@ -1282,12 +1365,13 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
       const int c = (idx & 15) ^ (kr & 7);
       sm.kv[kr * 16 + c] = k_reg[i];
     }
-    // Issue V_t[t] global prefetch immediately so it overlaps with QK^T WMMA
+    // Issue V_t[t] global prefetch immediately; rocm_dense_lds_barrier only waits on LDS dscnt,
+    // keeping in-flight global HBM loads overlapped with the 32 QK^T WMMA instructions!
     uint4 v_reg[4];
     const uint4* vt_src_u4 = reinterpret_cast<const uint4*>(vt_head + std::size_t(t_idx) * tile_elems);
 #pragma unroll
     for (int i = 0; i < 4; ++i) v_reg[i] = vt_src_u4[tid + i * 256];
-    __syncthreads();
+    rocm_dense_lds_barrier();
 
     // QK^T: 4 independent accumulators + 4-way double-buffered LDS prefetch -> back-to-back v_wmma
     const bool is_last = (t_idx == tiles - 1);
@@ -1356,7 +1440,7 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
         for (int i = 0; i < 8; ++i) {
           const float s = acc[nt][i] * scale_log2;
           acc[nt][i] = s;
-          tile_max = fmaxf(tile_max, s);
+          tile_max = rocm_dense_fmax(tile_max, s);
         }
       }
     } else {
@@ -1365,16 +1449,16 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int k_col = kGfx12 ? (nt * 16 + k_hi * 8 + i) : (nt * 16 + 2 * i + k_hi);
-          const float s = (k_base + k_col < rows) ? (acc[nt][i] * scale_log2) : -1e38f;
+          const float s = (k_base + k_col < kv_rows) ? (acc[nt][i] * scale_log2) : -1e38f;
           acc[nt][i] = s;
-          tile_max = fmaxf(tile_max, s);
+          tile_max = rocm_dense_fmax(tile_max, s);
         }
       }
     }
-    tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
+    tile_max = rocm_dense_fmax(tile_max, __shfl_xor(tile_max, 16));
 
     if (tile_max > m_max) {
-      const float alpha = (m_max > -1e30f) ? exp2f(m_max - tile_max) : 0.f;
+      const float alpha = (m_max > -1e30f) ? __ocml_native_exp2_f32(m_max - tile_max) : 0.f;
       m_max = tile_max;
       l_sum *= alpha;
 #pragma unroll
@@ -1387,13 +1471,31 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
 #if defined(__gfx1201__) || defined(__gfx1200__)
     rocm_bf16_8 p_bf16[4];
     float tile_sum = 0.f;
+    if (!is_last) {
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+      for (int nt = 0; nt < 4; ++nt) {
+        __nv_bfloat162 pk4[4];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float w = (acc[nt][i] > -1e30f) ? exp2f(acc[nt][i] - m_max) : 0.f;
-        p_bf16[nt][i] = f32_to_bf16_bits(w);
-        tile_sum += w;
+        for (int p = 0; p < 4; ++p) {
+          const float w0 = __ocml_native_exp2_f32(acc[nt][2 * p] - m_max);
+          const float w1 = __ocml_native_exp2_f32(acc[nt][2 * p + 1] - m_max);
+          tile_sum += w0 + w1;
+          pk4[p] = __floats2bfloat162_rn(w0, w1);
+        }
+        p_bf16[nt] = *reinterpret_cast<const rocm_bf16_8*>(pk4);
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        __nv_bfloat162 pk4[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const float w0 = (acc[nt][2 * p] > -1e30f) ? __ocml_native_exp2_f32(acc[nt][2 * p] - m_max) : 0.f;
+          const float w1 = (acc[nt][2 * p + 1] > -1e30f) ? __ocml_native_exp2_f32(acc[nt][2 * p + 1] - m_max) : 0.f;
+          tile_sum += w0 + w1;
+          pk4[p] = __floats2bfloat162_rn(w0, w1);
+        }
+        p_bf16[nt] = *reinterpret_cast<const rocm_bf16_8*>(pk4);
       }
     }
     tile_sum += __shfl_xor(tile_sum, 16);
@@ -1406,7 +1508,7 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
       short w_loc[8];
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const float w = (acc[nt][i] > -1e30f) ? exp2f(acc[nt][i] - m_max) : 0.f;
+        const float w = (acc[nt][i] > -1e30f) ? __ocml_native_exp2_f32(acc[nt][i] - m_max) : 0.f;
         w_loc[i] = f32_to_bf16_bits(w);
         tile_sum += w;
       }
@@ -1425,7 +1527,7 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
     tile_sum += __shfl_xor(tile_sum, 16);
     l_sum += tile_sum;
 #endif
-    __syncthreads();
+    rocm_dense_lds_barrier();
 
     // Reuse the same 16 KiB LDS for V_t[t] with 8-way XOR swizzle (zero bank conflict)
 #pragma unroll
@@ -1435,13 +1537,13 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
       const int c = (idx & 7) ^ (d & 7);
       sm.kv[d * 8 + c] = v_reg[i];
     }
-    // Issue K[t+1] global prefetch immediately so it overlaps with PV WMMA
+    // Issue K[t+1] global prefetch immediately so it overlaps with 32 PV WMMA instructions
     if (!is_last) {
       const uint4* kn_src_u4 = reinterpret_cast<const uint4*>(k_head + std::size_t(t_idx + 1) * tile_elems);
 #pragma unroll
       for (int i = 0; i < 4; ++i) k_reg[i] = kn_src_u4[tid + i * 256];
     }
-    __syncthreads();
+    rocm_dense_lds_barrier();
 
     // PV: 4-way double-buffered LDS prefetch + back-to-back v_wmma (zero s_wait_dscnt(0) stalls)
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -1498,12 +1600,12 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
       }
     }
 #endif
-    __syncthreads();
+    if (!is_last) rocm_dense_lds_barrier();
   }
 
   if (live_q) {
     const float inv_l = l_sum > 0.f ? (1.f / l_sum) : 0.f;
-    __nv_bfloat16* dst = out + (std::size_t(q_e) * heads + h) * head_dim;
+    __nv_bfloat16* dst = out + (std::size_t(q_e) * out_heads + h) * head_dim;
 #if defined(__gfx1201__) || defined(__gfx1200__)
 #pragma unroll
     for (int dp = 0; dp < 8; ++dp) {
@@ -1537,7 +1639,7 @@ attend_dense_bf16_rocm(Source src, const std::int32_t* __restrict__ order, int r
 #endif
   }
 #else
-  (void)src; (void)order; (void)rows; (void)tiles; (void)heads; (void)k_in; (void)vt_in; (void)out;
+  (void)src; (void)order; (void)q_rows; (void)kv_rows; (void)tiles; (void)out_heads; (void)k_in; (void)vt_in; (void)out;
 #endif
 }
 
@@ -1633,7 +1735,7 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
   switch (path) {
     case Path::mma_int8_f16: {
 #if defined(TELA_ROCM)
-      if (is_gfx12_device()) {
+      if (is_rdna34_device()) {
         const Params p = make_params(PvF16::pv_tau);
         const dim3 grid((p.rows + 127) / 128, p.heads);
         attend_dense_rocm_gfx12<<<grid, 256, 0, stream>>>(p);
@@ -1653,36 +1755,44 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
 
 #if defined(TELA_ROCM)
 bool rocm_bf16_attn_enabled() {
-  static int cached = -1;
-  if (cached >= 0) return cached == 1;
-  const char* env = std::getenv("TELA_ATTN_BF16");
-  cached = (env && env[0] != '\0' && env[0] != '0' && is_gfx12_device()) ? 1 : 0;
-  return cached == 1;
+  static const int env_mode = []() {
+    const char* env = std::getenv("TELA_ATTN_BF16");
+    if (!env || env[0] == '\0') return -1;  // RDNA4 (gfx1201/gfx1200) 默认开启，RDNA3 默认走 INT8/FP16 路径
+    if (env[0] == '0' || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return 0;
+    return 1;
+  }();
+  if (env_mode == 0) return false;
+  if (env_mode == 1) return is_rdna34_device();
+  return is_rdna4_device();
 }
 
-std::size_t rocm_bf16_dense_bytes(int rows, int heads) {
-  const std::size_t tiles = div_up(rows, tile);
+std::size_t rocm_bf16_dense_bytes(int kv_rows, int heads) {
+  const std::size_t tiles = div_up(kv_rows, tile);
   const std::size_t rows_p = tiles * tile;
   const std::size_t kv_bytes = round_up(std::size_t(heads) * rows_p * head_dim * sizeof(short), std::size_t(256));
   return kv_bytes * 2;
 }
 
-void run_dense_bf16_rocm(const Source& src, const std::int32_t* order, int rows, int heads, void* workspace,
-                         std::size_t ws_bytes, __nv_bfloat16* out, cudaStream_t stream) {
-  const std::size_t need = rocm_bf16_dense_bytes(rows, heads);
+void run_dense_bf16_rocm(const Source& src, const std::int32_t* order, int q_rows, int kv_rows, int heads,
+                         void* workspace, std::size_t ws_bytes, __nv_bfloat16* out, cudaStream_t stream,
+                         int out_heads) {
+  const int eff_kv = kv_rows > 0 ? kv_rows : q_rows;
+  const int eff_out_heads = out_heads > 0 ? out_heads : heads;
+  const std::size_t need = rocm_bf16_dense_bytes(eff_kv, heads);
   if (!workspace || ws_bytes < need)
     throw std::runtime_error("attend_bf16_rocm: workspace smaller than rocm_bf16_dense_bytes()");
-  const int tiles = div_up(rows, tile);
+  const int tiles = div_up(eff_kv, tile);
   const std::size_t rows_p = std::size_t(tiles) * tile;
   const std::size_t kv_bytes = round_up(std::size_t(heads) * rows_p * head_dim * sizeof(short), std::size_t(256));
   auto* base = static_cast<std::byte*>(workspace);
   auto* k_buf = reinterpret_cast<short*>(base);
   auto* vt_buf = reinterpret_cast<short*>(base + kv_bytes);
 
-  prepare_dense_bf16_rocm<<<dim3(tiles, heads), 256, 0, stream>>>(src, order, rows, tiles, heads, k_buf, vt_buf);
+  prepare_dense_bf16_rocm<<<dim3(tiles, heads), 256, 0, stream>>>(src, order, eff_kv, tiles, heads, k_buf, vt_buf);
   CUDA_CHECK(cudaGetLastError());
-  const dim3 grid((rows + 127) / 128, heads);
-  attend_dense_bf16_rocm<<<grid, 256, 0, stream>>>(src, order, rows, tiles, heads, k_buf, vt_buf, out);
+  const dim3 grid((q_rows + 127) / 128, heads);
+  attend_dense_bf16_rocm<<<grid, 256, 0, stream>>>(src, order, q_rows, eff_kv, tiles, heads, eff_out_heads, k_buf,
+                                                   vt_buf, out);
   CUDA_CHECK(cudaGetLastError());
 }
 #endif

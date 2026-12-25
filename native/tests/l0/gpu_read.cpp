@@ -15,6 +15,18 @@ int main() {
   return test_gpu::run("gpu_read", [] {
     const gpu::Facts facts = gpu::read(0);
 
+#if defined(TELA_ROCM)
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    const gpu::Profile profile = gpu::pick(facts, {});
+    std::cerr << "read cc=" << facts.cc << " sms=" << facts.sms << " l2=" << facts.l2 << " smem_per_sm=" << facts.smem_per_sm
+              << " smem=" << facts.smem << " vram=" << facts.vram << " has_fp8=" << facts.has_fp8
+              << " precision=" << gpu::name(profile.precision) << "  rocm_arch=" << prop.gcnArchName << "\n";
+    check::require(facts.cc == prop.major * 10 + prop.minor, "cc matches hipDeviceProp_t");
+    check::require(!facts.has_fp8, "has_fp8 is false on ROCm");
+    check::require(!facts.has_fp4, "has_fp4 is false on ROCm");
+    check::require(facts.vram == prop.totalGlobalMem && facts.vram > 0, "vram matches totalGlobalMem");
+#else
     std::string line;
 #ifdef _WIN32
     FILE* pipe = _popen("nvidia-smi -i 0 --query-gpu=compute_cap,memory.total --format=csv,noheader,nounits", "r");
@@ -45,6 +57,7 @@ int main() {
     check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");
     check::require(facts.has_fp4 == (facts.cc >= 120), "has_fp4 is cc >= 12.0");
     check::require(facts.vram <= total && facts.vram > total / 100 * 95, "vram matches memory.total within the driver reserve");
+#endif
     check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
     check::require(!check::error_of([] { (void)gpu::read(-1); }).empty(), "gpu::read(-1) must throw");
     check::require(!check::error_of([] { (void)gpu::read(999); }).empty(), "gpu::read(999) must throw");

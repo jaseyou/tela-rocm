@@ -79,9 +79,10 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
                Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0, int kv_rows = 0);
 #if defined(TELA_ROCM)
 bool rocm_bf16_attn_enabled();
-std::size_t rocm_bf16_dense_bytes(int rows, int heads);
-void run_dense_bf16_rocm(const Source& src, const std::int32_t* order, int rows, int heads, void* workspace,
-                         std::size_t workspace_bytes, __nv_bfloat16* out, cudaStream_t stream);
+std::size_t rocm_bf16_dense_bytes(int kv_rows, int heads);
+void run_dense_bf16_rocm(const Source& src, const std::int32_t* order, int q_rows, int kv_rows, int heads,
+                         void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out, cudaStream_t stream,
+                         int out_heads = 0);
 #endif
 
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,

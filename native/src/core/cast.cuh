@@ -16,7 +16,7 @@
 namespace tela {
 
 TELA_CAST_HD std::uint32_t f32_to_bits(float x) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
   return __float_as_uint(x);
 #else
   std::uint32_t u = 0;
@@ -26,7 +26,7 @@ TELA_CAST_HD std::uint32_t f32_to_bits(float x) {
 }
 
 TELA_CAST_HD float bits_to_f32(std::uint32_t u) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
   return __uint_as_float(u);
 #else
   float x = 0.0f;

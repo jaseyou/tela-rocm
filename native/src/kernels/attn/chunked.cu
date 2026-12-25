@@ -55,23 +55,13 @@ __device__ __forceinline__ uint32_t quantize_spark_row(const float (&x)[4], floa
 
 template <bool is_fp8_v>
 __device__ __forceinline__ uint32_t pack_spark_v_word(const float (&v)[4], float inv0, float inv1, float inv2, float inv3) {
-#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
-  const float x0 = fminf(fmaxf(v[0] * inv0, -448.f), 448.f);
-  const float x1 = fminf(fmaxf(v[1] * inv1, -448.f), 448.f);
-  const float x2 = fminf(fmaxf(v[2] * inv2, -448.f), 448.f);
-  const float x3 = fminf(fmaxf(v[3] * inv3, -448.f), 448.f);
-  uint32_t w = 0u;
-  w = __builtin_amdgcn_cvt_pk_fp8_f32(x0, x1, w, false);
-  w = __builtin_amdgcn_cvt_pk_fp8_f32(x2, x3, w, true);
-  return w;
-#else
+  // RDNA4 (gfx1201) v3.0 与 gfx1100 统一走 8-bit 线性 INT8 V 量化，与 exact.cu v3.0 严格对齐
   uint32_t w = static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[0], inv0))) |
                (static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[1], inv1))) << 8) |
                (static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[2], inv2))) << 16) |
                (static_cast<uint32_t>(static_cast<std::uint8_t>(spark::to_int8(v[3], inv3))) << 24);
   if constexpr (is_fp8_v) w = spark::s8x4_to_e4m3x4(w);
   return w;
-#endif
 }
 
 __device__ __forceinline__ void load_chunk_qk(const __nv_bfloat16* base, std::size_t row_stride, int local_r, int e,
@@ -425,7 +415,11 @@ __global__ void __launch_bounds__(warps * 32)
 
     if constexpr (is_tail) {
       if (lane == 0) b.q_scale[std::size_t(h) * dims.rows + pos_q] = 1e-8f;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * dims.rows + pos_q) * head_dim + 4 * lane) = 0u;
+#else
       *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * dims.rows + pos_q) * head_dim + spark::permute_dim(4 * lane)) = 0u;
+#endif
     } else {
       float qx[4] = {0.f, 0.f, 0.f, 0.f};
       if (e < dims.queries) {
@@ -435,7 +429,11 @@ __global__ void __launch_bounds__(warps * 32)
       float qsc = 0.f;
       const uint32_t qw = quantize_spark_row(qx, qsc);
       if (lane == 0) b.q_scale[std::size_t(h) * dims.rows + pos_q] = qsc;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * dims.rows + pos_q) * head_dim + 4 * lane) = qw;
+#else
       *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * dims.rows + pos_q) * head_dim + spark::permute_dim(4 * lane)) = qw;
+#endif
     }
 
     {
@@ -449,10 +447,17 @@ __global__ void __launch_bounds__(warps * 32)
       float diff[4] = {kx[0] - km.x, kx[1] - km.y, kx[2] - km.z, kx[3] - km.w};
       float ksc = 0.f;
       const uint32_t kw = quantize_spark_row(diff, ksc);
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      const int kb = pos_k / tile, s = pos_k % tile;
+      const std::size_t k_at = (std::size_t(h) * dims.tiles + kb) * tile + s;
+      if (lane == 0) b.k_scale[k_at] = make_float2(ksc, 0.f);
+      *reinterpret_cast<uint32_t*>(b.k + k_at * head_dim + 4 * lane) = kw;
+#else
       const int kb = pos_k / tile, p = slot_of(pos_k % tile);
       const std::size_t k_at = (std::size_t(h) * dims.tiles + kb) * tile + p;
       if (lane == 0) b.k_scale[k_at] = make_float2(ksc, 0.f);
       *reinterpret_cast<uint32_t*>(b.k + k_at * head_dim + spark::permute_dim(4 * lane)) = kw;
+#endif
     }
 
     {
@@ -483,7 +488,11 @@ __global__ void __launch_bounds__(head_dim)
 #pragma unroll 4
   for (int t = 0; t < len; ++t) {
     const std::size_t row = std::size_t(h) * dims.rows + (t0 + t);
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+    c += float(b.q[row * head_dim + d]) * b.q_scale[row];
+#else
     c += float(b.q[row * head_dim + pd]) * b.q_scale[row];
+#endif
   }
   c /= float(len);
   const float cscale = fmaxf(spark::max_of_block(fabsf(c), scratch) / 127.0f, 1e-8f);
@@ -495,6 +504,21 @@ __global__ void __launch_bounds__(head_dim)
     reinterpret_cast<uint4*>(b.centroid + tile_of_head * head_dim)[d] = reinterpret_cast<const uint4*>(bytes)[d];
   if (d == 0) b.centroid_scale[tile_of_head] = cscale;
   b.centroid_mean[(std::size_t(h) * dims.padded + qb) * head_dim + d] = c;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  __syncthreads();
+  // 在未旋转空间完成质心与均值统计后，就地对 b.q 做 H128 旋转并重编码以对齐 exact.cu v3.0
+  const int warp = d >> 5, lane = d & 31;
+  for (int t = warp; t < len; t += 4) {
+    const std::size_t row = std::size_t(h) * dims.rows + (t0 + t);
+    float qx[4];
+    unpack_s8x4(*reinterpret_cast<const uint32_t*>(b.q + row * head_dim + 4 * lane), b.q_scale[row], qx);
+    rotate(qx, lane);
+    float qsc = 0.f;
+    const uint32_t qw = quantize_spark_row(qx, qsc);
+    if (lane == 0) b.q_scale[row] = qsc;
+    *reinterpret_cast<uint32_t*>(b.q + row * head_dim + 4 * lane) = qw;
+  }
+#endif
 }
 
 __global__ void __launch_bounds__(head_dim)
@@ -542,6 +566,54 @@ __global__ void __launch_bounds__(threads)
   __syncthreads();
 
   const std::size_t k_first = (std::size_t(h) * dims.tiles + kb) * tile;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  __shared__ unsigned int sub_max_u[4];
+  if (tid < 4) sub_max_u[tid] = 0u;
+  __syncthreads();
+  for (int s = warp; s < len; s += warps) {
+    float x[4];
+    if constexpr (is_even) {
+      const int e = spark::map_row(t0 + s, key_perm, order, dims.rows, dims.video_tokens, h);
+      if (lane == 0) sc.e_row[s] = e;
+      const std::size_t src_row = std::size_t(e) * dims.heads + h;
+      unpack_s8x4(*reinterpret_cast<const uint32_t*>(k_eng + src_row * head_dim + 4 * lane), k_scale_eng[src_row], x);
+    } else {
+      unpack_s8x4(*reinterpret_cast<const uint32_t*>(b.k + (k_first + s) * head_dim + 4 * lane),
+                  b.k_scale[k_first + s].x, x);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) x[c] += sc.k_mean[4 * lane + c];
+    }
+    *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = pack_bf16x4(x);
+    float diff[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) diff[c] = x[c] - sc.k_mean[4 * lane + c];
+    rotate(diff, lane);
+    float a = fmaxf(fmaxf(fabsf(diff[0]), fabsf(diff[1])), fmaxf(fabsf(diff[2]), fabsf(diff[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    if (lane == 0) atomicMax(&sub_max_u[s >> 4], __float_as_uint(a));
+  }
+  __syncthreads();
+  if (tid < 4) {
+    const float sc16 = fmaxf(__uint_as_float(sub_max_u[tid]) / 127.0f, 1e-8f);
+    reinterpret_cast<float*>(b.k_scale + k_first)[tid] = sc16;
+  }
+  for (int s = warp; s < tile; s += warps) {
+    if (s < len) {
+      float x[4];
+      unpack_bf16x4(*reinterpret_cast<const uint2*>(smem.bf16 + s * head_dim + 4 * lane), x);
+      float diff[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) diff[c] = x[c] - sc.k_mean[4 * lane + c];
+      rotate(diff, lane);
+      const float inv = 1.f / fmaxf(__uint_as_float(sub_max_u[s >> 4]) / 127.0f, 1e-8f);
+      l2::store_u32_cs(b.k + (k_first + s) * head_dim + 4 * lane,
+                       spark::pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv));
+    } else {
+      l2::store_u32_cs(b.k + (k_first + s) * head_dim + 4 * lane, 0u);
+    }
+  }
+#else
   for (int p = warp; p < tile; p += warps) {
     const int s = key_of(p);
     if (s < len) {
@@ -569,6 +641,7 @@ __global__ void __launch_bounds__(threads)
       *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + spark::permute_dim(4 * lane)) = 0u;
     }
   }
+#endif
   __syncthreads();
 
   float pm_acc = 0.f;
@@ -582,12 +655,33 @@ __global__ void __launch_bounds__(threads)
   if (tid == 0) b.pool_scale[std::size_t(h) * dims.padded + kb] = pscale;
   __syncthreads();
 
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  const int physical = (kb / tile) * tile + (kb % tile);
+  if (tid < head_dim) sc.reduce[tid] = __bfloat162float(sk_bf) - km_d;
+  __syncthreads();
+  if (warp == 0) {
+    float sk4[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) sk4[c] = sc.reduce[4 * lane + c];
+    rotate(sk4, lane);
+    float a = fmaxf(fmaxf(fabsf(sk4[0]), fabsf(sk4[1])), fmaxf(fabsf(sk4[2]), fabsf(sk4[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float k_scale = fmaxf(a / 127.0f, 1e-8f);
+    const float inv = 1.f / k_scale;
+    l2::store_u32_cs(b.summary_k + (std::size_t(h) * dims.padded + physical) * head_dim + 4 * lane,
+                     spark::pack_clamped_s8x4(sk4[0], sk4[1], sk4[2], sk4[3], inv));
+    if (lane == 0) b.summary_scale[std::size_t(h) * dims.padded + physical] = make_float2(k_scale, sc.slm);
+  }
+  __syncthreads();
+#else
   const int physical = (kb / tile) * tile + slot_of(kb % tile);
   const float k_scale = spark::quantize_row_s8_128(
       __bfloat162float(sk_bf) - km_d, sc.reduce, tid, 1e-8f,
       b.summary_k + (std::size_t(h) * dims.padded + physical) * head_dim);
   if (tid == 0) b.summary_scale[std::size_t(h) * dims.padded + physical] = make_float2(k_scale, sc.slm);
   __syncthreads();
+#endif
 
   std::int8_t* v_tile = b.v_t + (std::size_t(h) * dims.tiles + kb) * (head_dim * tile);
   if constexpr (is_even) {
@@ -618,11 +712,7 @@ __global__ void __launch_bounds__(threads)
         const int i = g * 4 + j;
         const std::int8_t vb = i < len ? static_cast<std::int8_t>(smem.v_in[i * head_dim + tid]) : std::int8_t(0);
         if (i < len) {
-#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
-          const float vf_u = __builtin_amdgcn_cvt_f32_fp8(static_cast<uint32_t>(static_cast<std::uint8_t>(vb)), 0);
-#else
           const float vf_u = is_fp8_v ? e4m3_to_s8_unit(vb) : float(vb);
-#endif
           sv_unit = fmaf(sc.scores[i], vf_u, sv_unit);
         }
         word |= static_cast<uint32_t>(static_cast<std::uint8_t>(vb)) << (j * 8);
@@ -630,13 +720,8 @@ __global__ void __launch_bounds__(threads)
       vq[g] = word;
     }
     sv_unit /= sc.sden;
-#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
-    const float sv_clamped = fminf(fmaxf(sv_unit, -448.f), 448.f);
-    const std::int8_t sv_q = static_cast<std::int8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(sv_clamped, 0.f, 0u, false) & 0xFFu);
-#else
     std::int8_t sv_q = spark::to_int8(sv_unit, 1.f);
     if constexpr (is_fp8_v) sv_q = spark::s8_to_e4m3(sv_q);
-#endif
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (dims.padded / tile) + (kb / tile)) * head_dim + tid) * tile;
     sv_row[kb % tile] = sv_q;
     if (kb == dims.tiles - 1) {
@@ -694,7 +779,11 @@ __global__ void __launch_bounds__(warps * 32)
 
     if constexpr (is_tail) {
       if (lane == 0) q_scale_eng[row_h] = 1e-8f;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      *reinterpret_cast<uint32_t*>(q_eng + row_h * head_dim + 4 * lane) = 0u;
+#else
       *reinterpret_cast<uint32_t*>(q_eng + row_h * head_dim + spark::permute_dim(4 * lane)) = 0u;
+#endif
       const int slot = sample_slot[e];
       if (slot >= 0) {
         *reinterpret_cast<uint2*>(q_samples_bf16 + (std::size_t(slot) * heads + h) * head_dim + 4 * lane) = make_uint2(0u, 0u);
@@ -714,7 +803,11 @@ __global__ void __launch_bounds__(warps * 32)
       float qsc = 0.f;
       const uint32_t qw = quantize_spark_row(qx, qsc);
       if (lane == 0) q_scale_eng[row_h] = qsc;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      *reinterpret_cast<uint32_t*>(q_eng + row_h * head_dim + 4 * lane) = qw;
+#else
       *reinterpret_cast<uint32_t*>(q_eng + row_h * head_dim + spark::permute_dim(4 * lane)) = qw;
+#endif
     }
 
     {
@@ -756,7 +849,7 @@ __global__ void __launch_bounds__(threads)
   const int qb = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, dims.rows - t0);
-  const int pd4 = spark::permute_dim(4 * lane);
+  [[maybe_unused]] const int pd4 = spark::permute_dim(4 * lane);
 
   for (int t = warp; t < len; t += warps) {
     const int e = spark::map_row(t0 + t, query_perm, order, dims.rows, dims.video_tokens, h);
@@ -764,14 +857,30 @@ __global__ void __launch_bounds__(threads)
     if (e < dims.queries) {
       const std::size_t src_row = std::size_t(e) * dims.heads + h;
       const float sc = q_scale_eng[src_row];
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(q_eng + src_row * head_dim + 4 * lane);
+      float qx[4];
+      unpack_s8x4(w, sc, qx);
+      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = pack_bf16x4(qx);
+      rotate(qx, lane);
+      float qsc_rot = 0.f;
+      const uint32_t qw_rot = quantize_spark_row(qx, qsc_rot);
+      *reinterpret_cast<uint32_t*>(b.q + dst_row * head_dim + 4 * lane) = qw_rot;
+      if (lane == 0) b.q_scale[dst_row] = qsc_rot;
+#else
       const uint32_t w = *reinterpret_cast<const uint32_t*>(q_eng + src_row * head_dim + pd4);
       *reinterpret_cast<uint32_t*>(b.q + dst_row * head_dim + pd4) = w;
       if (lane == 0) b.q_scale[dst_row] = sc;
       float qx[4];
       unpack_s8x4(w, sc, qx);
       *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = pack_bf16x4(qx);
+#endif
     } else {
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+      *reinterpret_cast<uint32_t*>(b.q + dst_row * head_dim + 4 * lane) = 0u;
+#else
       *reinterpret_cast<uint32_t*>(b.q + dst_row * head_dim + pd4) = 0u;
+#endif
       if (lane == 0) b.q_scale[dst_row] = 1e-8f;
       *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = make_uint2(0u, 0u);
     }

@@ -6,7 +6,9 @@
 #include "core/check.h"
 #include "core/math.h"
 
+#include <atomic>
 #include <cstddef>
+#include <cstring>
 
 namespace tela::vae {
 namespace {
@@ -535,13 +537,44 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 }
 
 #if defined(TELA_ROCM)
+// gfx12 采用 72B 行步距（18 bank，ds_load_b64 16 通道零 bank 冲突）；gfx11 采用 80B 行步距（16B 对齐）
+#if defined(__gfx1201__) || defined(__gfx1200__)
+constexpr int kRocmDecSmemStride = 72;
+#else
+constexpr int kRocmDecSmemStride = 80;
+#endif
+
 struct RocmDecAttnSmem {
-  alignas(128) std::int8_t k[64][64];
-  alignas(128) std::int8_t vt[64][64];
+  alignas(128) std::int8_t k[64][kRocmDecSmemStride];
+  alignas(128) std::int8_t vt[64][kRocmDecSmemStride];
   alignas(16) float vs[64];
 };
 
-__global__ void __launch_bounds__(256, 2)
+__device__ __forceinline__ void rocm_vae_lds_barrier() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+  __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ float rocm_vae_fmax(float a, float b) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  float r;
+  asm("v_max_num_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+  return r;
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+  float r;
+  asm("v_max_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+  return r;
+#else
+  return fmaxf(a, b);
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4)
 attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restrict__ bf16_out) {
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -591,46 +624,95 @@ attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restr
   const std::size_t vs_bh_base = std::size_t(bh) * n_tiles * k_dec_head_dim;
   constexpr float kU8Shift = 7.99435344f;
 
+  const int r_loc = tid >> 2;
+  const int c_loc = (tid & 3) << 4;
+
+  // 软件流水预取第 0 块 K / Vt / Vs 到寄存器
+  uint4 k_reg{}, vt_reg{};
+  float vs_reg = 0.f;
+  if (n_tiles > 0) {
+    k_reg = *reinterpret_cast<const uint4*>(bufs.k_i8 + k_bh_base + tid * 16);
+    vt_reg = *reinterpret_cast<const uint4*>(reinterpret_cast<const std::int8_t*>(bufs.vt_q) + vt_bh_base + tid * 16);
+    if (tid < 64) vs_reg = bufs.v_scale[vs_bh_base + tid];
+  }
+
   for (int t = 0; t < n_tiles; ++t) {
-    // 64x64 int8 = 4096 bytes = 256 uint4 -> 1 uint4 per thread
-    const int r_loc = tid >> 2;
-    const int c_loc = (tid & 3) << 4;
-    const std::int8_t* k_src = bufs.k_i8 + k_bh_base + std::size_t(t) * (k_attn_tile * k_dec_head_dim);
-    const std::int8_t* vt_src = reinterpret_cast<const std::int8_t*>(bufs.vt_q) + vt_bh_base + std::size_t(t) * (k_dec_head_dim * k_attn_tile);
-    *reinterpret_cast<uint4*>(&sm.k[r_loc][c_loc]) = *reinterpret_cast<const uint4*>(k_src + tid * 16);
-    *reinterpret_cast<uint4*>(&sm.vt[r_loc][c_loc]) = *reinterpret_cast<const uint4*>(vt_src + tid * 16);
-    if (tid < 64) sm.vs[tid] = bufs.v_scale[vs_bh_base + std::size_t(t) * k_dec_head_dim + tid];
-    __syncthreads();
+    // 写入零 bank 冲突 LDS（gfx12 用两条 8B 写适配 72B 步距，gfx11 用 16B 写适配 80B 步距）
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    *reinterpret_cast<uint2*>(&sm.k[r_loc][c_loc]) = make_uint2(k_reg.x, k_reg.y);
+    *reinterpret_cast<uint2*>(&sm.k[r_loc][c_loc + 8]) = make_uint2(k_reg.z, k_reg.w);
+    *reinterpret_cast<uint2*>(&sm.vt[r_loc][c_loc]) = make_uint2(vt_reg.x, vt_reg.y);
+    *reinterpret_cast<uint2*>(&sm.vt[r_loc][c_loc + 8]) = make_uint2(vt_reg.z, vt_reg.w);
+#else
+    *reinterpret_cast<uint4*>(&sm.k[r_loc][c_loc]) = k_reg;
+    *reinterpret_cast<uint4*>(&sm.vt[r_loc][c_loc]) = vt_reg;
+#endif
+    if (tid < 64) sm.vs[tid] = vs_reg;
+    rocm_vae_lds_barrier();
+
+    // 异步预取下一块 t+1，与当前块 QK^T + Softmax + PV 的 32 条 WMMA 完全重叠隐藏 HBM 延迟
+    if (t + 1 < n_tiles) {
+      const std::size_t nt1 = std::size_t(t + 1);
+      k_reg = *reinterpret_cast<const uint4*>(bufs.k_i8 + k_bh_base + nt1 * (k_attn_tile * k_dec_head_dim) + tid * 16);
+      vt_reg = *reinterpret_cast<const uint4*>(reinterpret_cast<const std::int8_t*>(bufs.vt_q) + vt_bh_base + nt1 * (k_dec_head_dim * k_attn_tile) + tid * 16);
+      if (tid < 64) vs_reg = bufs.v_scale[vs_bh_base + nt1 * k_dec_head_dim + tid];
+    }
 
     const float qk_scale = q_sc * bufs.k_scale[ks_bh_base + t];
     const int tile_k0 = t * k_attn_tile;
-    float scores[4][8];
+    const bool full_tile = (tile_k0 + k_attn_tile <= S);
     float tile_max = -1e30f;
+
+    // QK^T：4 路独立累加器交错发射，消除单累加器 RAW 停顿
+    ptx::rocm_int8v acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      ptx::rocm_int8v acc = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
+    for (int kk = 0; kk < 4; ++kk) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
-        const ptx::rocm_int2v kb_v = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[nt * 16 + m_idx][kk * 16 + k_hi * 8]);
-        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb_v, true, q_reg[kk], acc, false);
+      const ptx::rocm_int2v kb0 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[0 * 16 + m_idx][kk * 16 + k_hi * 8]);
+      const ptx::rocm_int2v kb1 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[1 * 16 + m_idx][kk * 16 + k_hi * 8]);
+      const ptx::rocm_int2v kb2 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[2 * 16 + m_idx][kk * 16 + k_hi * 8]);
+      const ptx::rocm_int2v kb3 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.k[3 * 16 + m_idx][kk * 16 + k_hi * 8]);
+      acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb0, true, q_reg[kk], acc0, false);
+      acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb1, true, q_reg[kk], acc1, false);
+      acc2 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb2, true, q_reg[kk], acc2, false);
+      acc3 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kb3, true, q_reg[kk], acc3, false);
+      __builtin_amdgcn_sched_barrier(0);
 #else
-        const ptx::rocm_int4v kb_v = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.k[nt * 16 + m_idx][kk * 16]);
-        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, kb_v, true, q_reg[kk], acc, false);
+      const ptx::rocm_int4v kb0 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.k[0 * 16 + m_idx][kk * 16]);
+      const ptx::rocm_int4v kb1 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.k[1 * 16 + m_idx][kk * 16]);
+      acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, kb0, true, q_reg[kk], acc0, false);
+      acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, kb1, true, q_reg[kk], acc1, false);
+      const ptx::rocm_int4v kb2 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.k[2 * 16 + m_idx][kk * 16]);
+      const ptx::rocm_int4v kb3 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.k[3 * 16 + m_idx][kk * 16]);
+      acc2 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, kb2, true, q_reg[kk], acc2, false);
+      acc3 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, kb3, true, q_reg[kk], acc3, false);
 #endif
-      }
+    }
+
+    ptx::rocm_float8 sc0, sc1, sc2, sc3;
+    auto extract_scores = [&](int nt, const ptx::rocm_int8v& acc, ptx::rocm_float8& sc) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int k_pos = tile_k0 + (kGfx12 ? (nt * 16 + k_hi * 8 + i) : (nt * 16 + 2 * i + k_hi));
-        const float s = (k_pos < S) ? (static_cast<float>(acc[i]) * qk_scale) : -1e30f;
-        scores[nt][i] = s;
-        tile_max = fmaxf(tile_max, s);
+        float s = static_cast<float>(acc[i]) * qk_scale;
+        if (!full_tile) {
+          const int k_pos = tile_k0 + (kGfx12 ? (nt * 16 + k_hi * 8 + i) : (nt * 16 + 2 * i + k_hi));
+          if (k_pos >= S) s = -1e30f;
+        }
+        sc[i] = s;
+        tile_max = rocm_vae_fmax(tile_max, s);
       }
-    }
-    tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
+    };
+    extract_scores(0, acc0, sc0);
+    extract_scores(1, acc1, sc1);
+    extract_scores(2, acc2, sc2);
+    extract_scores(3, acc3, sc3);
+    tile_max = rocm_vae_fmax(tile_max, __shfl_xor(tile_max, 16));
 
     if (tile_max > m_max) {
-      const float alpha = (m_max > -1e29f) ? exp2f(m_max - tile_max) : 0.f;
+      const float alpha = (m_max > -1e29f) ? ptx::ex2(m_max - tile_max) : 0.f;
       m_max = tile_max;
       l_sum *= alpha;
 #pragma unroll
@@ -644,57 +726,69 @@ attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restr
     ptx::rocm_int2v p_u8[4];
     unsigned int tile_sum = 0u;
     const float ref = kU8Shift - m_max;
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+    auto pack_p_tile = [&](int nt, const ptx::rocm_float8& sc) {
       float pw[8];
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        pw[i] = (scores[nt][i] > -1e29f) ? exp2f(scores[nt][i] + ref) : 0.f;
+        // 整块内无越界位，免除 32 次条件掩码；尾块对 -1e30f 经 exp2 直接归零
+        pw[i] = ptx::ex2(sc[i] + ref);
       }
-      float peer[8];
-#pragma unroll
-      for (int i = 0; i < 8; ++i) peer[i] = __shfl_xor(pw[i], 16);
-      const float a0 = k_hi ? peer[4] : pw[0];
-      const float a1 = k_hi ? peer[5] : pw[1];
-      const float a2 = k_hi ? pw[4]   : peer[0];
-      const float a3 = k_hi ? pw[5]   : peer[1];
-      const float a4 = k_hi ? peer[6] : pw[2];
-      const float a5 = k_hi ? peer[7] : pw[3];
-      const float a6 = k_hi ? pw[6]   : peer[2];
-      const float a7 = k_hi ? pw[7]   : peer[3];
-      const std::uint32_t w0 = ptx::pack_u8(a0, a1, a2, a3);
-      const std::uint32_t w1 = ptx::pack_u8(a4, a5, a6, a7);
+      // 先硬件打包为 u8x4 再做 1 次跨半波交换，将 ds_bpermute_b32 从 32 条压至 4 条
+      const std::uint32_t u_lo = ptx::pack_u8(pw[0], pw[1], pw[2], pw[3]);
+      const std::uint32_t u_hi = ptx::pack_u8(pw[4], pw[5], pw[6], pw[7]);
+      tile_sum = __dp4a(u_lo, 0x01010101u, __dp4a(u_hi, 0x01010101u, tile_sum));
+      const std::uint32_t recv_u = __shfl_xor(k_hi ? u_lo : u_hi, 16);
+      const std::uint32_t lo_src = k_hi ? recv_u : u_lo;
+      const std::uint32_t hi_src = k_hi ? u_hi : recv_u;
+      const std::uint32_t w0 = (lo_src & 0xFFFFu) | ((hi_src & 0xFFFFu) << 16);
+      const std::uint32_t w1 = (lo_src >> 16) | (hi_src & 0xFFFF0000u);
       p_u8[nt][0] = static_cast<int>(w0);
       p_u8[nt][1] = static_cast<int>(w1);
-      tile_sum = __dp4a(w0, 0x01010101u, __dp4a(w1, 0x01010101u, tile_sum));
-    }
+    };
+    pack_p_tile(0, sc0);
+    pack_p_tile(1, sc1);
+    pack_p_tile(2, sc2);
+    pack_p_tile(3, sc3);
     tile_sum += __shfl_xor(tile_sum, 16);
     l_sum += static_cast<float>(tile_sum);
 
+    // PV：4 路独立累加器交错发射，零 RAW 停顿
+    ptx::rocm_int8v pv0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v pv1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v pv2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v pv3 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-    for (int dp = 0; dp < 4; ++dp) {
-      ptx::rocm_int8v pv_i32 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-      for (int nt = 0; nt < 4; ++nt) {
-        const ptx::rocm_int2v vb = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.vt[dp * 16 + m_idx][nt * 16 + k_hi * 8]);
-        pv_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb, false, p_u8[nt], pv_i32, false);
-      }
+    for (int nt = 0; nt < 4; ++nt) {
+      const ptx::rocm_int2v vb0 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.vt[0 * 16 + m_idx][nt * 16 + k_hi * 8]);
+      const ptx::rocm_int2v vb1 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.vt[1 * 16 + m_idx][nt * 16 + k_hi * 8]);
+      const ptx::rocm_int2v vb2 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.vt[2 * 16 + m_idx][nt * 16 + k_hi * 8]);
+      const ptx::rocm_int2v vb3 = *reinterpret_cast<const ptx::rocm_int2v*>(&sm.vt[3 * 16 + m_idx][nt * 16 + k_hi * 8]);
+      pv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb0, false, p_u8[nt], pv0, false);
+      pv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb1, false, p_u8[nt], pv1, false);
+      pv2 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb2, false, p_u8[nt], pv2, false);
+      pv3 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vb3, false, p_u8[nt], pv3, false);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    auto accum_pv = [&](int dp, const ptx::rocm_int8v& pv_i32) {
       const int col0 = dp * 16 + k_hi * 8;
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         o_acc[dp][i] = fmaf(static_cast<float>(pv_i32[i]), sm.vs[col0 + i], o_acc[dp][i]);
       }
-    }
+    };
+    accum_pv(0, pv0);
+    accum_pv(1, pv1);
+    accum_pv(2, pv2);
+    accum_pv(3, pv3);
 #else
     ptx::rocm_int4v p_u8[4];
     unsigned int tile_sum = 0u;
     const float ref = kU8Shift - m_max;
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+    auto pack_p_tile11 = [&](int nt, const ptx::rocm_float8& sc) {
       float pw[8];
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        pw[i] = (scores[nt][i] > -1e29f) ? exp2f(scores[nt][i] + ref) : 0.f;
+        pw[i] = ptx::ex2(sc[i] + ref);
       }
       const std::uint32_t u_lo = ptx::pack_u8(pw[0], pw[1], pw[2], pw[3]);
       const std::uint32_t u_hi = ptx::pack_u8(pw[4], pw[5], pw[6], pw[7]);
@@ -709,25 +803,41 @@ attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restr
       p_u8[nt][1] = static_cast<int>(((ev_lo >> 8) & 0xFFu) | (od_lo & 0xFF00u) | ((ev_hi & 0xFF00u) << 8) | ((od_hi & 0xFF00u) << 16));
       p_u8[nt][2] = static_cast<int>(((ev_lo >> 16) & 0xFFu) | (((od_lo >> 16) & 0xFFu) << 8) | (ev_hi & 0xFF0000u) | ((od_hi & 0xFF0000u) << 8));
       p_u8[nt][3] = static_cast<int>((ev_lo >> 24) | ((od_lo >> 16) & 0xFF00u) | ((ev_hi >> 8) & 0xFF0000u) | (od_hi & 0xFF000000u));
-    }
+    };
+    pack_p_tile11(0, sc0);
+    pack_p_tile11(1, sc1);
+    pack_p_tile11(2, sc2);
+    pack_p_tile11(3, sc3);
     tile_sum += __shfl_xor(tile_sum, 16);
     l_sum += static_cast<float>(tile_sum);
 
+    ptx::rocm_int8v pv0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v pv1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v pv2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    ptx::rocm_int8v pv3 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-    for (int dp = 0; dp < 4; ++dp) {
-      ptx::rocm_int8v pv_i32 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-      for (int nt = 0; nt < 4; ++nt) {
-        const ptx::rocm_int4v vb = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.vt[dp * 16 + m_idx][nt * 16]);
-        pv_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb, false, p_u8[nt], pv_i32, false);
-      }
+    for (int nt = 0; nt < 4; ++nt) {
+      const ptx::rocm_int4v vb0 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.vt[0 * 16 + m_idx][nt * 16]);
+      const ptx::rocm_int4v vb1 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.vt[1 * 16 + m_idx][nt * 16]);
+      pv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb0, false, p_u8[nt], pv0, false);
+      pv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb1, false, p_u8[nt], pv1, false);
+      const ptx::rocm_int4v vb2 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.vt[2 * 16 + m_idx][nt * 16]);
+      const ptx::rocm_int4v vb3 = *reinterpret_cast<const ptx::rocm_int4v*>(&sm.vt[3 * 16 + m_idx][nt * 16]);
+      pv2 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb2, false, p_u8[nt], pv2, false);
+      pv3 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb3, false, p_u8[nt], pv3, false);
+    }
+    auto accum_pv11 = [&](int dp, const ptx::rocm_int8v& pv_i32) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         o_acc[dp][i] = fmaf(static_cast<float>(pv_i32[i]), sm.vs[dp * 16 + 2 * i + k_hi], o_acc[dp][i]);
       }
-    }
+    };
+    accum_pv11(0, pv0);
+    accum_pv11(1, pv1);
+    accum_pv11(2, pv2);
+    accum_pv11(3, pv3);
 #endif
-    __syncthreads();
+    if (t + 1 < n_tiles) rocm_vae_lds_barrier();
   }
 
   if (q_row < S) {
@@ -773,14 +883,23 @@ attend_dec_quant_bf16_rocm_gfx12(DecAttnBufs bufs, int S, __nv_bfloat16* __restr
 }
 
 bool vae_is_gfx12_device() {
-  static int cached = -1;
-  if (cached >= 0) return cached == 1;
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) return false;
-  hipDeviceProp_t prop{};
-  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
-  return cached == 1;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+  static std::atomic<int> cached[64]{};
+  int st = cached[dev].load(std::memory_order_relaxed);
+  if (st == 0) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        (prop.major == 12 || prop.major == 11 ||
+         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ||
+         std::strncmp(prop.gcnArchName, "gfx11", 5) == 0)) {
+      st = 1;
+    } else {
+      st = -1;
+    }
+    cached[dev].store(st, std::memory_order_relaxed);
+  }
+  return st == 1;
 }
 #endif
 

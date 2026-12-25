@@ -474,11 +474,13 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
           const int b_base = wn * 32 + (ni2 - ni2_start) * 16;
           int br = b_base + (lane & 7) + ((lane & 16) >> 1);
           // Zero-instruction dependency prevents ptxas from hoisting all 4 ni2 fb[4][4] sets simultaneously (0 spills).
+#if !defined(TELA_ROCM)
           if (ni2 > 0) {
             std::uint32_t dep;
             memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
             asm volatile("" : "+r"(br) : "r"(dep));
           }
+#endif
           const int bc0 = (lane >> 3) & 1;
           const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
           std::uint32_t fb[4][4];

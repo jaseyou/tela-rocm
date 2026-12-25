@@ -34,6 +34,11 @@
 
 ### Highlights of the ROCm `v0.5.23` Port
 
+- **New in `v0.5.23-rocm.1` — `RX 9060 XT (gfx1200)` Support, Windows DXGI VRAM Budget & RDNA 3/4 Kernel Upgrades:**
+  - **Out-of-the-Box `gfx1200` (RDNA 4 / RX 9060 XT 16 GB) Target:** Default `TELA_ROCM_ARCHS` expanded to `"gfx1201;gfx1200;gfx1100"` across CMake and build scripts, with full compile-time and runtime guard coverage (`__gfx1200__` / `gfx1200`), resolving `device kernel image is invalid` on RX 9060 XT.
+  - **Windows ROCm Build & Runtime Fixes:** Added Windows HIP SDK 7.2 + Clang/MSVC build support (`native/CMakeLists.txt` + `scripts/build_rocm_win.ps1`), dynamic `dxgi.dll` `IDXGIAdapter3::QueryVideoMemoryInfo` local VRAM budget queries in `vram.cpp` (preventing WDDM shared-memory spillover on 16 GB GPUs), and skipped `nvidia-smi` invocation under `TELA_ROCM` in `check.cpp` (eliminating `CreateProcessW failed` warnings).
+  - **RDNA 4 / RDNA 3 Attention & INT8 WMMA Kernels:** Added native RDNA 3/4 INT8 WMMA GEMM / Gate / Dual-SwiGLU kernels (`int8_rocm_wmma.cuh`, keeping exact `bit-lock 7fd7eec7a5b27e28` parity and `TELA_ROCM_INT8_WMMA=0` escape hatch), vectorized `blas_rocm_bias.cu`, and `dense.cu` / `chunked.cu` / `spark/*` / `video_vae_attn.cu` / `dit_tp2.cu` attention & streaming refinements (including `gfx12` BF16 attention kernel path via `TELA_ATTN_BF16`). Verified on `R9700 (gfx1201)` with 3-arch fatbin (`gfx1201;gfx1200;gfx1100`), 13/13 core GPU unit tests passing, and `PF_DELTA = 0`.
+
 - **New in `v0.5.23-rocm` — Spectral Tracing, 3.26× Native Video Decode, Dual-GPU `TP=2` & Anti-Burn (`PF_DELTA = 0`):**
   - **Upstream `v0.5.23` on ROCm:** Full support for model-agnostic **Spectral Tracing** (`--spectral on`, coarse-to-fine DCT diffusion), native **BT.709** MP4 VUI color tagging, optional native **FP16** video decoding (`--quant vae-video-dec=fp16`), and per-request HTTP LoRA switching in `tela serve`.
   - **Native Zero-Shuffle RDNA 4 / RDNA 3 `D=64` Video Decode Kernel (`flash.cu` + L3-Tiled GEMM + Fused `SwiGLU-Quant`):**
@@ -79,10 +84,11 @@
 |---|---|---|---|
 | **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **Fully Verified** | All L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2/×4`, `SeedVR2 7B/7B-sharp`, `SelfLift 3D`, `--dial`, `--controlnet`, `--audio` lock, `tela serve` |
 | **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **Fully Verified** | All core L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` tests, `INT8`, `W4A8`, Full `W4A8`, `FL2VA`, `Ref2VA`, `Spark`, `RelayVSR ×2`, `tela serve` |
-| **RDNA 4 / 3 / 3.5 siblings** (`gfx1200`, `gfx1101`, `gfx1102`, `gfx1150`–`gfx1153`) | — | Expected to work | Same hardware `v_wmma` ISA & unified-memory paths; pass `-DTELA_ROCM_ARCHS=...` |
-| **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **Not verified** | Currently unsupported / untested |
+| **RDNA 4 (`gfx1200`)** | AMD Radeon RX 9060 XT (16 GB) | **Community Verified (Windows 11 / HIP SDK 7.2)** | Default build target (`gfx1201;gfx1200;gfx1100`), `INT8` / `W4A8` self-tests, `DXGI` VRAM budget, `MiniMax-H3 Ref2VA` end-to-end rendering |
+| **RDNA 3 / 3.5 siblings** (`gfx1101`, `gfx1102`, `gfx1150`–`gfx1153`) | — | Expected to work | Same hardware `v_wmma` ISA & unified-memory paths; pass `-DTELA_ROCM_ARCHS=...` |
+| **CDNA (MI250/MI300) / RDNA 2** | — | **Not verified** | Currently unsupported / untested |
 
-- **OS:** Linux (`x86_64`) only — **Windows has not been built or tested**; upstream Windows / NVIDIA CUDA install scripts and GitHub Actions workflows have been removed from this fork.
+- **OS:** Linux (`x86_64`, primary CI/verified target) and Windows 11 (`x86_64`, HIP SDK 7.2 + Clang/VS 2022 via `scripts/build_rocm_win.ps1`, community-verified on RX 9060 XT).
 - **ROCm Toolchains:** Auto-detected in `native/CMakeLists.txt`:
   - Standard **ROCm 7.2.4** (`/opt/rocm` or `-DTELA_ROCM_ROOT=/opt/rocm-7.2.4`, Clang 22)
   - **ROCm 10.2 / TheRock** SDK wheels (`-DTELA_ROCM_ROOT=<venv>/lib/python3.12/site-packages/_rocm_sdk_devel`, Clang 24)
@@ -437,6 +443,11 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 
 ### 本次 ROCm `v0.5.23` 移植核心特性
 
+- **`v0.5.23-rocm.1` 核心更新：新增 `RX 9060 XT (gfx1200)` 默认支持、Windows DXGI 显存预算与 RDNA 3/4 底核升级：**
+  - **开箱支持 `gfx1200`（RDNA 4 / RX 9060 XT 16 GB）：** 默认 `TELA_ROCM_ARCHS` 扩充为 `"gfx1201;gfx1200;gfx1100"`，全仓编译期宏与运行时架构守卫补齐 `gfx1200`，彻底解决 RX 9060 XT 上 `device kernel image is invalid` 问题。
+  - **Windows ROCm 构建与运行体验修复：** 补充 Windows HIP SDK 7.2 + Clang/MSVC 构建支持（`native/CMakeLists.txt` 与 `scripts/build_rocm_win.ps1`）；在 `vram.cpp` 接入动态加载 `dxgi.dll` 的 `IDXGIAdapter3::QueryVideoMemoryInfo` 本地显存预算查询，防止 16 GB 显卡在 WDDM 下自动预算溢出到共享系统内存；在 `check.cpp` 的 `TELA_ROCM` 分支跳过 `nvidia-smi` 调用，彻底消除 `CreateProcessW failed` 警告。
+  - **RDNA 4 / RDNA 3 注意力与原生 INT8 WMMA 算子升级：** 引入原生双代 RDNA INT8 WMMA 矩阵乘 / 门控 / Dual-SwiGLU 核（`int8_rocm_wmma.cuh`，严格保持 `bit-lock 7fd7eec7a5b27e28` 逐位一致并保留 `TELA_ROCM_INT8_WMMA=0` 回退开关）、向量化 `blas_rocm_bias.cu`，以及 `dense.cu` / `chunked.cu` / `spark/*` / `video_vae_attn.cu` / `dit_tp2.cu` 注意力与流式优化（含 `gfx12` BF16 注意力核 `TELA_ATTN_BF16`）。已在 `R9700 (gfx1201)` 上完成三架构 fatbin 核验、13 项核心真卡单测全绿与 `PF_DELTA = 0` 验收。
+
 - **`v0.5.23-rocm` 核心新增：频域加速、原生 3.26× 视频解码核、双卡 `TP=2` 与防烧糊续接（全程 `PF_DELTA = 0`）：**
   - **同步上游 `v0.5.23` 全特性：** 完整适配模型无关的 **频域加速（Spectral Tracing，`--spectral on`）**、原生 **BT.709** MP4 色彩标签直出、可选原生 **FP16** 视频解码（`--quant vae-video-dec=fp16`）以及 `tela serve` 按请求动态切换 LoRA。
   - **自研 RDNA 4 / RDNA 3 原生零重排 `D=64` 视频解码注意力核（`flash.cu` + 解码器 L3 分块 + `SwiGLU` 融合量化）：**
@@ -482,10 +493,11 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 |---|---|---|---|
 | **RDNA 4 (`gfx1201`)** | AMD Radeon AI PRO R9700 (32 GB) | **全栈验证通过** | 全部 L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2/×4`、`SeedVR2 7B/7B-sharp`、`SelfLift 3D`、`--dial`、`--controlnet`、`--audio` 局部锁、`tela serve` |
 | **RDNA 3 (`gfx1100`)** | AMD Radeon RX 7900 XTX (24 GB) | **全栈验证通过** | 全部核心 L0 + `Qwen-Image 2.1` + `Krea 2` + `Ideogram 4.6-dev` 单测、`INT8`、`W4A8`、全栈 `W4A8`、`FL2VA`、`Ref2VA`、`Spark`、`RelayVSR ×2`、`tela serve` |
-| **RDNA 4 / 3 / 3.5 同族** (`gfx1200`, `gfx1101`, `gfx1102`, `gfx1150`–`gfx1153`) | — | 理论支持（未实机验证） | 已接入同代硬件 `v_wmma` 守卫与统一内存探测，构建时调整 `-DTELA_ROCM_ARCHS` |
-| **CDNA (MI250/MI300) / RDNA 2 / Windows ROCm** | — | **未验证 / 不在当前范围** | 暂未实测 |
+| **RDNA 4 (`gfx1200`)** | AMD Radeon RX 9060 XT (16 GB) | **社区实机验证（Windows 11 / HIP SDK 7.2）** | 已纳入默认构建目标（`gfx1201;gfx1200;gfx1100`），`INT8` / `W4A8` 自检全绿、`DXGI` 显存预算、`MiniMax-H3 Ref2VA` 端到端出片 |
+| **RDNA 3 / 3.5 同族** (`gfx1101`, `gfx1102`, `gfx1150`–`gfx1153`) | — | 理论支持（未实机验证） | 已接入同代硬件 `v_wmma` 守卫与统一内存探测，构建时调整 `-DTELA_ROCM_ARCHS` |
+| **CDNA (MI250/MI300) / RDNA 2** | — | **未验证 / 不在当前范围** | 暂未实测 |
 
-- **操作系统：** 仅限 Linux（`x86_64`）——**未在 Windows 上做过构建或测试**，已移除上游 Windows / CUDA 安装脚本与自动构建工作流。
+- **操作系统：** Linux（`x86_64`，主验证平台）与 Windows 11（`x86_64`，HIP SDK 7.2 + Clang/VS 2022，配套 `scripts/build_rocm_win.ps1`，已在 RX 9060 XT 社区实测）。
 - **ROCm 工具链：** `native/CMakeLists.txt` 自动探测以下两种工具链：
   - 标准 **ROCm 7.2.4**（`/opt/rocm` 或 `-DTELA_ROCM_ROOT=/opt/rocm-7.2.4`，Clang 22）
   - **ROCm 10.2 / TheRock** SDK（`-DTELA_ROCM_ROOT=<venv>/lib/python3.12/site-packages/_rocm_sdk_devel`，Clang 24）
@@ -496,11 +508,11 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 git clone https://github.com/jaseyou/tela-rocm.git
 cd tela-rocm
 
-# 同时编译 RDNA 4 (gfx1201) 与 RDNA 3 (gfx1100)
+# 同时编译 RDNA 4 (gfx1201/gfx1200) 与 RDNA 3 (gfx1100)
 cmake -S native -B build-rocm -G Ninja \
   -DTELA_ROCM=ON \
   -DTELA_ROCM_ROOT=/opt/rocm \
-  -DTELA_ROCM_ARCHS="gfx1201;gfx1100" \
+  -DTELA_ROCM_ARCHS="gfx1201;gfx1200;gfx1100" \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build-rocm --target tela -j "$(nproc)"

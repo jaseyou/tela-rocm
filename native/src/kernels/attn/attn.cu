@@ -59,7 +59,8 @@ std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows) {
     bytes = std::max({dense, spark_bytes(rows, heads), rb});
   }
 #if defined(TELA_ROCM)
-  if (rocm_bf16_attn_enabled()) bytes = std::max(bytes, rocm_bf16_dense_bytes(eff_kv, heads));
+  if (rocm_bf16_attn_enabled() && path == Path::mma_int8_f16)
+    bytes = std::max(bytes, rocm_bf16_dense_bytes(eff_kv, heads));
 #endif
   return bytes;
 }
@@ -95,19 +96,21 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
 
   Source src = source(args, plan.rows.active_rows);
   if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;
-#if defined(TELA_ROCM)
-  if (rocm_bf16_attn_enabled() && plan.keys == Keys::all) {
-    run_dense_bf16_rocm(src, plan.order, args.rows, args.heads, args.workspace, args.workspace_bytes, args.out, stream);
-    return;
-  }
-#endif
   switch (plan.keys) {
     case Keys::routed: return attend_routed(args, plan, src, stream);
     case Keys::listed: throw std::runtime_error("attend: listed key tiles are not implemented yet");
     case Keys::all: break;
   }
-  const std::size_t need = dense_bytes(args.path, eff_kv, args.heads);
-  if (args.workspace_bytes < need)
+  const std::size_t base_need = dense_bytes(args.path, eff_kv, args.heads);
+#if defined(TELA_ROCM)
+  const std::size_t bf16_need = rocm_bf16_dense_bytes(eff_kv, args.heads);
+  const bool use_rocm_bf16 =
+      rocm_bf16_attn_enabled() && args.path == Path::mma_int8_f16 && args.workspace_bytes >= bf16_need;
+  const std::size_t need = use_rocm_bf16 ? bf16_need : base_need;
+#else
+  const std::size_t need = base_need;
+#endif
+  if (args.workspace_bytes < base_need)
     throw std::runtime_error("attend: workspace smaller than workspace_bytes()");
   const std::size_t out_bytes = std::size_t(args.rows) * args.heads * head_dim * sizeof(__nv_bfloat16);
   if (overlaps(args.workspace, need, args.out, out_bytes))
@@ -124,6 +127,13 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     if (overlaps(args.workspace, need, args.qkv, qkv_bytes) || overlaps(args.qkv, qkv_bytes, args.out, out_bytes))
       throw std::runtime_error("attend: dense workspace, qkv and out must be disjoint");
   }
+#if defined(TELA_ROCM)
+  if (use_rocm_bf16) {
+    run_dense_bf16_rocm(src, plan.order, args.rows, eff_kv, args.heads, args.workspace, args.workspace_bytes, args.out,
+                        stream);
+    return;
+  }
+#endif
   const DenseOperands ops = carve_dense(args.path, args.workspace, eff_kv, args.heads);
   prepare_dense(args.path, src, plan.order, eff_kv, args.heads, ops, stream);
   run_dense(args.path, src, plan.order, args.rows, args.heads, ops, pick_shape(args.path, args.device), args.out,

@@ -18,7 +18,7 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #  include <immintrin.h>
-#  if defined(_MSC_VER) && !defined(__clang__)
+#  if defined(_MSC_VER)
 #    include <intrin.h>
 #  endif
 #endif
@@ -94,7 +94,7 @@ std::size_t host_mem_override_bytes() noexcept {
 
 #if defined(__x86_64__) || defined(_M_X64)
 bool detect_avx2() noexcept {
-#  if defined(_MSC_VER) && !defined(__clang__)
+#  if defined(_MSC_VER)
   int regs[4] = {};
   __cpuid(regs, 0);
   if (regs[0] < 7) return false;

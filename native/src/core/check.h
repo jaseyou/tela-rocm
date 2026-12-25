@@ -81,7 +81,7 @@ inline void sync_setup(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(s
 inline void sync_diagnostic(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void drain_stream(cudaStream_t stream) noexcept { (void)cudaStreamSynchronize(stream); }
 inline void drain_teardown(cudaStream_t stream) noexcept {
-  if (stream) cudaStreamSynchronize(stream);
+  if (stream) (void)cudaStreamSynchronize(stream);
 }
 
 }

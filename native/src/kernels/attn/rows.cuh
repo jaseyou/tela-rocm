@@ -68,6 +68,22 @@ __device__ __forceinline__ void load_reuse_kv_part(const std::int8_t* base, std:
   unpack_s8x4(*reinterpret_cast<const uint32_t*>(base + slot * head_dim + 4 * lane), sc, out);
 }
 
+__device__ __forceinline__ float rocm_rope_partner(float v, int lane) {
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
+  // 零 ds_bpermute 实现 0..11 <-> 12..23 配对：
+  // 同半波 0..3 <-> 12..15 走 permlane16；跨半波 4..11 -> 16..23 与 16..23 -> 4..11 走 permlanex16
+  const uint32_t u = __builtin_bit_cast(uint32_t, v);
+  const uint32_t same = __builtin_amdgcn_permlane16(u, u, 0x0000fedcu, 0x32100000u, false, true);
+  const uint32_t c_lo = __builtin_amdgcn_permlanex16(u, u, 0x32100000u, 0x00007654u, false, true);
+  const uint32_t c_hi = __builtin_amdgcn_permlanex16(u, u, 0xba987654u, 0x00000000u, false, true);
+  const uint32_t r = (lane < 4 || (lane >= 12 && lane < 16)) ? same : (lane < 12 ? c_lo : c_hi);
+  return __builtin_bit_cast(float, r);
+#else
+  const int partner = lane < 12 ? lane + 12 : lane < 24 ? lane - 12 : lane;
+  return __shfl_sync(0xffffffffu, v, partner);
+#endif
+}
+
 __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat16* norm, const __nv_bfloat16* rope,
                                                 float eps, int e, int lane) {
   float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
@@ -79,9 +95,8 @@ __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat
   float n[4], m[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) n[i] = x[i] * r * w[i];
-  const int partner = lane < 12 ? lane + 12 : lane < 24 ? lane - 12 : lane;
 #pragma unroll
-  for (int i = 0; i < 4; ++i) m[i] = __shfl_sync(0xffffffffu, n[i], partner);
+  for (int i = 0; i < 4; ++i) m[i] = rocm_rope_partner(n[i], lane);
   if (lane >= 24) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = n[i];
@@ -123,6 +138,32 @@ __device__ __forceinline__ void rotate(float (&x)[4], int lane) {
   }
   float a = x[0] + x[1], b = x[0] - x[1], c = x[2] + x[3], d = x[2] - x[3];
   x[0] = a + c, x[1] = b + d, x[2] = a - c, x[3] = b - d;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
+  // 零 ds_bpermute 的 RDNA3/4 DPP + permlane16/permlanex16 蝶形 H128 旋转
+  auto shfl_xor_rdna = [&](float v, int o) -> float {
+    if (o == 1) {
+      return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
+    }
+    if (o == 2) {
+      return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true));
+    }
+    const uint32_t u = __builtin_bit_cast(uint32_t, v);
+    if (o == 4) {
+      return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, true));
+    }
+    if (o == 8) {
+      return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, true));
+    }
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, true));
+  };
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float y = shfl_xor_rdna(x[i], o);
+      x[i] = lane & o ? y - x[i] : x[i] + y;
+    }
+#else
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1)
 #pragma unroll
@@ -130,6 +171,7 @@ __device__ __forceinline__ void rotate(float (&x)[4], int lane) {
       const float y = __shfl_xor_sync(0xffffffffu, x[i], o);
       x[i] = lane & o ? y - x[i] : x[i] + y;
     }
+#endif
 #pragma unroll
   for (int i = 0; i < 4; ++i) x[i] *= 0.08838834764831845f;
 }

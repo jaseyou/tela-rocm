@@ -8,9 +8,11 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace tela::models::ideogram4::kernels {
 namespace {
@@ -1486,19 +1488,28 @@ __global__ void __launch_bounds__(k_threads, 1)
 }
 
 bool rocm_use_native_d256() noexcept {
-  static int cached = -1;
-  if (cached >= 0) return cached == 1;
-  const char* legacy = std::getenv("TELA_ROCM_ATTN256_LEGACY");
-  if (legacy && legacy[0] != '\0' && legacy[0] != '0') {
-    cached = 0;
-    return false;
-  }
+  static const bool legacy_off = []() {
+    const char* legacy = std::getenv("TELA_ROCM_ATTN256_LEGACY");
+    return legacy && legacy[0] != '\0' && legacy[0] != '0';
+  }();
+  if (legacy_off) return false;
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) return false;
-  hipDeviceProp_t prop{};
-  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-  cached = (prop.major == 12 || prop.major == 11) ? 1 : 0;
-  return cached == 1;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+  static std::atomic<int> cached[64]{};
+  int st = cached[dev].load(std::memory_order_relaxed);
+  if (st == 0) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        (prop.major == 12 || prop.major == 11 ||
+         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ||
+         std::strncmp(prop.gcnArchName, "gfx11", 5) == 0)) {
+      st = 1;
+    } else {
+      st = -1;
+    }
+    cached[dev].store(st, std::memory_order_relaxed);
+  }
+  return st == 1;
 }
 
 #endif  // defined(TELA_ROCM)

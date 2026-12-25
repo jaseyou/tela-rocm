@@ -177,13 +177,13 @@ __global__ void __launch_bounds__(kThreads, 2)
 
         int br = b_base + (lane & 7) + ((lane & 16) >> 1);
         // Zero-instruction dependency stops ptxas hoisting all 4 ni2 B fragments across acc (0 spills).
+#if !defined(TELA_ROCM)
         if (ni2 > 0) {
           std::uint32_t dep;
           memcpy(&dep, &acc[3][ni2 * 2 - 1][3], sizeof(dep));
-#if !defined(TELA_ROCM)
           asm volatile("" : "+r"(br) : "r"(dep));
-#endif
         }
+#endif
         const int bc = (lane >> 3) & 1;
         std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
         ldmatrix_x4(b00, b10, b01, b11, buf.B + swizzle64_offset(br, bc));
@@ -518,13 +518,13 @@ __global__ void __launch_bounds__(256, 1)
         b_base = wn * 64 + ni2 * 16;
       int br = b_base + (lane & 7) + ((lane & 16) >> 1);
       // Zero-instruction dependency prevents ptxas from hoisting all 4 ni2 fb[4][4] sets simultaneously (0 spills).
+#if !defined(TELA_ROCM)
       if (ni2 > 0) {
         std::uint32_t dep;
         memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
-#if !defined(TELA_ROCM)
         asm volatile("" : "+r"(br) : "r"(dep));
-#endif
       }
+#endif
       const int bc0 = (lane >> 3) & 1;
       const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
 
