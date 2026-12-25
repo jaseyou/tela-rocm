@@ -44,10 +44,15 @@ if ($AutoInstallSdk -and [string]::IsNullOrWhiteSpace($RocmRoot)) {
     "rocm-sdk-libraries==10.2.0" `
     "rocm-sdk-device-gfx1201==10.2.0" `
     "rocm-sdk-device-gfx1100==10.2.0"
-  & $PyExe -m pip install --no-cache-dir `
-    --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ `
-    "rocm-sdk-device-gfx1200==10.2.0" 2>$null
-  $LASTEXITCODE = 0
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & $PyExe -m pip install --no-cache-dir `
+      --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ `
+      "rocm-sdk-device-gfx1200==10.2.0" 2>$null | Out-Null
+  } catch {}
+  $ErrorActionPreference = $prevEap
+  $global:LASTEXITCODE = 0
   & $PyExe -m pip install --no-cache-dir --no-deps `
     --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ `
     "rocm==10.2.0"
