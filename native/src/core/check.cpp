@@ -213,41 +213,13 @@ void query_vram_processes(int matched_phys, std::string_view matched_uuid, std::
   });
 }
 
-#if defined(TELA_ROCM)
-bool has_executable_in_path(std::string_view exe_name) noexcept {
-  try {
-    const std::string path_env = os::env_var("PATH");
-    if (path_env.empty()) return false;
-#  ifdef _WIN32
-    constexpr char k_sep = ';';
-#  else
-    constexpr char k_sep = ':';
-#  endif
-    std::size_t pos = 0;
-    while (pos <= path_env.size()) {
-      const std::size_t next = path_env.find(k_sep, pos);
-      const std::size_t end = (next == std::string::npos) ? path_env.size() : next;
-      if (end > pos) {
-        const std::filesystem::path dir = parse::path_from_utf8(std::string_view(path_env).substr(pos, end - pos));
-        if (os::is_executable(dir / exe_name)) return true;
-#  ifdef _WIN32
-        if (!exe_name.ends_with(".exe") && os::is_executable(dir / (std::string(exe_name) + ".exe"))) return true;
-#  endif
-      }
-      if (next == std::string::npos) break;
-      pos = next + 1;
-    }
-  } catch (...) {}
-  return false;
-}
-#endif
-
 GpuVramSnapshot query_vram(int device, bool include_processes = true) noexcept {
 #if defined(TELA_ROCM)
+  (void)include_processes;
+  GpuVramSnapshot snap;
+  snap.device = device;
   int dev_count = 0;
   if (device >= 0 && cudaGetDeviceCount(&dev_count) == cudaSuccess && device < dev_count) {
-    GpuVramSnapshot snap;
-    snap.device = device;
     int prev_dev = -1;
     const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
     if (!have_prev) (void)cudaGetLastError();
@@ -272,13 +244,8 @@ GpuVramSnapshot query_vram(int device, bool include_processes = true) noexcept {
     } else {
       (void)cudaGetLastError();
     }
-    return snap;
   }
-  if (!has_executable_in_path("nvidia-smi")) {
-    GpuVramSnapshot snap;
-    snap.device = device;
-    return snap;
-  }
+  return snap;
 #endif
   char bus_buf[64] = {};
   if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), device) != cudaSuccess) {
