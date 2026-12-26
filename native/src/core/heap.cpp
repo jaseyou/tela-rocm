@@ -368,8 +368,15 @@ void Heap::reserve(std::size_t bytes) {
   }
 #if defined(TELA_ROCM)
   const hipMemAllocationProp prop = device_prop(dev);
-  std::size_t gran = 0;
-  check_driver(hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum), "granularity", dev);
+  std::size_t min_gran = 0;
+  check_driver(hipMemGetAllocationGranularity(&min_gran, &prop, hipMemAllocationGranularityMinimum), "granularity", dev);
+  std::size_t rec_gran = min_gran;
+  (void)hipMemGetAllocationGranularity(&rec_gran, &prop, hipMemAllocationGranularityRecommended);
+  // ROCm 的 minimum granularity 常返回 4 KiB 系统页，远小于 CUDA 的 2 MiB，
+  // 若直接按 4 KiB 切块会导致映射大模型触发数百万次 KFD ioctl/mmap 并打爆 vm.max_map_count。
+  // 保底对齐到 2 MiB（且为 min_gran 的整数倍），与 CUDA VMM 粒度语义保持一致。
+  constexpr std::size_t k_rocm_min_vmm_gran = std::size_t{2} << 20;
+  const std::size_t gran = round_up(std::max({min_gran, rec_gran, k_rocm_min_vmm_gran}), min_gran);
   const std::size_t res = round_up(bytes, gran);
   void* address_ptr = nullptr;
   check_driver(hipMemAddressReserve(&address_ptr, res, gran, nullptr, 0), "address reserve", dev);

@@ -235,6 +235,34 @@ GpuVramSnapshot query_vram(int device, bool include_processes = true) noexcept {
       }
       std::size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+#if defined(__linux__) && defined(TELA_ROCM)
+        if (free_b == 0) {
+          char pci[64]{};
+          if (cudaDeviceGetPCIBusId(pci, static_cast<int>(sizeof(pci)), device) == cudaSuccess) {
+            std::string bus(pci);
+            for (char& c : bus) {
+              if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            auto read_u64 = [](const std::string& p) noexcept -> std::uint64_t {
+              FILE* f = std::fopen(p.c_str(), "r");
+              if (!f) return 0;
+              unsigned long long v = 0;
+              const int n = std::fscanf(f, "%llu", &v);
+              std::fclose(f);
+              return n == 1 ? static_cast<std::uint64_t>(v) : 0;
+            };
+            const std::string base = "/sys/bus/pci/devices/" + bus + "/";
+            const std::uint64_t drm_tot = read_u64(base + "mem_info_vram_total");
+            const std::uint64_t drm_used = read_u64(base + "mem_info_vram_used");
+            if (drm_tot > 0 && drm_used < drm_tot) {
+              const std::size_t drm_free = static_cast<std::size_t>(drm_tot - drm_used);
+              if (drm_free > (256ull << 20)) free_b = std::min(drm_free, total_b);
+            }
+          } else {
+            (void)cudaGetLastError();
+          }
+        }
+#endif
         snap.total_mib = static_cast<std::uint64_t>(total_b >> 20);
         snap.free_mib = static_cast<std::uint64_t>(free_b >> 20);
         snap.used_mib = total_b >= free_b ? static_cast<std::uint64_t>((total_b - free_b) >> 20) : 0;

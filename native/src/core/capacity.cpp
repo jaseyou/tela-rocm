@@ -194,6 +194,34 @@ std::optional<std::size_t> query_rocm_windows_dxgi_local_free(int device) noexce
   return best;
 }
 #endif
+#if defined(_WIN32) && defined(TELA_ROCM)
+  // Windows DXGI LOCAL query helper above
+#elif defined(__linux__) && defined(TELA_ROCM)
+std::optional<std::size_t> query_rocm_linux_drm_vram_free(int device) noexcept {
+  char pci[64]{};
+  if (cudaDeviceGetPCIBusId(pci, static_cast<int>(sizeof(pci)), device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  std::string bus(pci);
+  for (char& c : bus) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  auto read_u64 = [](const std::string& path) noexcept -> std::optional<std::uint64_t> {
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return {};
+    unsigned long long v = 0;
+    const int n = std::fscanf(f, "%llu", &v);
+    std::fclose(f);
+    return (n == 1) ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(v)) : std::nullopt;
+  };
+  const std::string base = "/sys/bus/pci/devices/" + bus + "/";
+  const auto total = read_u64(base + "mem_info_vram_total");
+  const auto used = read_u64(base + "mem_info_vram_used");
+  if (!total || !used || *total == 0 || *used > *total) return {};
+  return static_cast<std::size_t>(*total - *used);
+}
+#endif
 DeviceVramInfo query_vram_locked(int device) {
   int count = 0;
   CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -202,6 +230,15 @@ DeviceVramInfo query_vram_locked(int device) {
   std::size_t free_b = 0, total_b = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
   if (!total_b || free_b > total_b) throw std::runtime_error("invalid CUDA memory reading");
+#if defined(__linux__) && defined(TELA_ROCM)
+  // Linux ROCm KFD 长时间与 PyTorch/VMM 共存时 hipMemGetInfo 可能误报 free=0，
+  // 而内核 DRM sysfs (rocm-smi 数据源) 仍保持真实硬件显存计数。
+  if (free_b == 0) {
+    if (const auto drm_free = query_rocm_linux_drm_vram_free(device)) {
+      if (*drm_free > (256ull << 20)) free_b = std::min(*drm_free, total_b);
+    }
+  }
+#endif
   return {free_b, total_b};
 }
 Reading sample_device(int device, std::size_t owned_bytes, bool is_uma) {
