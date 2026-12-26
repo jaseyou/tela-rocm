@@ -41,8 +41,8 @@ __device__ __forceinline__ uint4 pack8_bf16(const float (&v)[8]) {
 }
 
 __device__ __forceinline__ void load_f8(const float* p, float (&v)[8]) {
-  const float4 a = __ldg(reinterpret_cast<const float4*>(p));
-  const float4 b = __ldg(reinterpret_cast<const float4*>(p + 4));
+  const float4 a = *reinterpret_cast<const float4*>(p);
+  const float4 b = *reinterpret_cast<const float4*>(p + 4);
   v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
 
@@ -126,8 +126,8 @@ lora_down_multi_kernel(DownArgs args) {
         if (gr < args.M && gc < args.K) {
           const std::size_t base = std::size_t(gr) * (std::size_t(args.K) * 2) + gc;
           float gv[8], uv[8];
-          linear::unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(args.x + base, pf), gv);
-          linear::unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(args.x + base + args.K, pf), uv);
+          linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(args.x + base, pf), gv);
+          linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(args.x + base + args.K, pf), uv);
 #pragma unroll
           for (int j = 0; j < 8; ++j) gv[j] = __fdividef(gv[j], 1.f + __expf(-gv[j])) * uv[j];
           vo = pack8_bf16(gv);
@@ -144,7 +144,7 @@ lora_down_multi_kernel(DownArgs args) {
         if (gr < args.M && gc < args.K) {
           const std::size_t base = std::size_t(gr) * args.K + gc;
           float gv[8];
-          linear::unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(args.x + base, pf), gv);
+          linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(args.x + base, pf), gv);
 #pragma unroll
           for (int j = 0; j < 8; ++j) gv[j] = linear::gelu_tanh_f32(gv[j]);
           vo = pack8_bf16(gv);
@@ -827,9 +827,11 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
         uargs.y = y_r;
         if (gate) uargs.gate = step_gate;
         int gc = 0;
+        const __nv_bfloat16* base_b[k_max_batched_factors]{};
         for (int j = i; j < count; ++j) {
           if (batch[j]->row_offset != uargs.row_offset || batch[j]->out_rows != uargs.N) continue;
           done[j] = true;
+          base_b[gc] = batch[j]->lora.b;
           uargs.b[gc] = batch[j]->lora.b;
           uargs.rank[gc] = batch[j]->lora.rank;
           uargs.r_off[gc] = dargs.r_off[j];
@@ -846,7 +848,7 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
           };
           if (slices.empty()) launch();
           for (const BranchSlice& slice : slices) {
-            uargs.b[0] = batch[0]->lora.b + std::size_t(slice.first) * uargs.rank[0];
+            for (int k = 0; k < gc; ++k) uargs.b[k] = base_b[k] + std::size_t(slice.first) * uargs.rank[k];
             uargs.y = slice.y + std::size_t(r0) * l.ldy;
             launch();
           }
@@ -957,26 +959,134 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
 }
 
 bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept {
-  if (factors.size() != 1 || cols <= 0 || cols % 8 || out_cols <= 0) return false;
-  const Factors& f = factors.front();
-  return f.kind == AdapterKind::lora && !f.dora_scale && f.row_offset == 0 && f.out_rows == out_cols &&
-         f.strength != 0.f && is_active(f) && f.lora.rank % 8 == 0 && f.lora.a && f.lora.b &&
-         kernels::is_aligned16(f.lora.a) && kernels::is_aligned16(f.lora.b);
+  if (factors.empty() || cols <= 0 || cols % 8 || out_cols <= 0) return false;
+  int active = 0;
+  for (const Factors& f : factors) {
+    if (!is_active(f)) continue;
+    if (f.kind != AdapterKind::lora || f.dora_scale != nullptr || f.row_offset != 0 || f.out_rows != out_cols ||
+        f.strength == 0.f || f.lora.rank % 8 != 0 || !f.lora.a || !f.lora.b ||
+        !kernels::is_aligned16(f.lora.a) || !kernels::is_aligned16(f.lora.b))
+      return false;
+    if (++active > k_max_batched_factors) return false;
+  }
+  return active > 0;
 }
 
-void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
+std::size_t down_packed_bytes(std::span<const Factors> factors, int rows) {
+  if (factors.empty() || rows <= 0) return 0;
+  int total_rank = 0;
+  for (const Factors& f : factors)
+    if (is_active(f) && f.kind == AdapterKind::lora) total_rank += f.lora.rank;
+  return total_rank > 0 ? round_up(std::size_t(rows) * std::size_t(total_rank) * sizeof(__nv_bfloat16), detail::k_align) : 0;
+}
+
+void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                        __nv_bfloat16* mid, cudaStream_t stream) {
+  if (rows <= 0) return;
+  int out_rows = 0;
+  for (const Factors& f : factors) {
+    if (is_active(f)) { out_rows = f.out_rows; break; }
+  }
+  if (!x || !mid || !kernels::is_aligned16(x) || !kernels::is_aligned16(mid) ||
+      !can_share_down(factors, cols, out_rows))
+    throw std::invalid_argument("lora branch_down_packed: invalid shared projection");
+  const Factors* batch[k_max_batched_factors]{};
+  int count = 0, r_tot = 0;
+  for (const Factors& f : factors) {
+    if (!is_active(f)) continue;
+    batch[count++] = &f;
+    r_tot += f.lora.rank;
+  }
+  DownArgs dargs{};
+  dargs.x = x;
+  dargs.count = count;
+  dargs.M = rows;
+  dargs.K = cols;
+  dargs.R_tot = r_tot;
+  dargs.packed_mid = true;
+  int r_off = 0;
+  for (int i = 0; i < count; ++i) {
+    dargs.a[i] = batch[i]->lora.a;
+    dargs.dst[i] = mid;
+    dargs.scale[i] = (count > 1) ? batch[i]->scale : 1.f;
+    dargs.rank[i] = batch[i]->lora.rank;
+    dargs.r_off[i] = r_off;
+    r_off += batch[i]->lora.rank;
+  }
+  for (int i = count; i < k_max_batched_factors; ++i) dargs.r_off[i] = r_tot;
+  launch_down_tc(dargs, linear::Input::plain, stream);
+}
+
+void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid, int row_begin, int rows, int width,
+                      std::span<const BranchSlice> slices, cudaStream_t stream) {
+  if (rows <= 0 || slices.empty()) return;
+  if (!mid || !kernels::is_aligned16(mid) || row_begin < 0 || width <= 0 || width % 8)
+    throw std::invalid_argument("lora branch_up_slices: invalid projection arguments");
+  const Factors* batch[k_max_batched_factors]{};
+  int count = 0, r_tot = 0, out_rows = 0;
+  for (const Factors& f : factors) {
+    if (!is_active(f)) continue;
+    if (f.kind != AdapterKind::lora || f.dora_scale != nullptr || f.row_offset != 0 || f.lora.rank % 8 != 0 ||
+        !f.lora.b || !kernels::is_aligned16(f.lora.b) || (out_rows > 0 && f.out_rows != out_rows) ||
+        count >= k_max_batched_factors)
+      throw std::invalid_argument("lora branch_up_slices: invalid factor list");
+    out_rows = f.out_rows;
+    batch[count++] = &f;
+    r_tot += f.lora.rank;
+  }
+  if (count == 0) return;
+  for (const BranchSlice& slice : slices)
+    if (!slice.y || !kernels::is_aligned16(slice.y) || slice.first < 0 || slice.first > out_rows - width)
+      throw std::invalid_argument("lora branch_up_slices: invalid output slice");
+  UpArgs uargs{};
+  uargs.mid = mid + std::size_t(row_begin) * std::size_t(r_tot);
+  uargs.M = rows;
+  uargs.N = width;
+  uargs.R_tot = r_tot;
+  uargs.row_offset = 0;
+  uargs.ldy = width;
+  uargs.scale = (count > 1) ? 1.f : batch[0]->scale;
+  uargs.count = count;
+  int r_off = 0;
+  for (int k = 0; k < count; ++k) {
+    uargs.rank[k] = batch[k]->lora.rank;
+    uargs.r_off[k] = r_off;
+    r_off += batch[k]->lora.rank;
+  }
+  const bool pdl_on = device_supports_pdl();
+  const dim3 ugrid(div_up(width, 128), div_up(rows, 128), 1);
+  const dim3 ublk(256, 1, 1);
+  for (const BranchSlice& slice : slices) {
+    for (int k = 0; k < count; ++k) uargs.b[k] = batch[k]->lora.b + std::size_t(slice.first) * uargs.rank[k];
+    uargs.y = slice.y;
+    CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false>, ugrid, ublk, 0, stream, pdl_on, uargs));
+  }
+}
+
+void branch_slices(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols, int width,
                    std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream) {
   if (rows <= 0 || slices.empty()) return;
+  int out_rows = 0;
+  for (const Factors& f : factors) {
+    if (is_active(f)) { out_rows = f.out_rows; break; }
+  }
   if (!x || !scratch || !kernels::is_aligned16(x) || !kernels::is_aligned16(scratch) ||
-      width <= 0 || width % 8 || !can_share_down({&factor, 1}, cols, factor.out_rows))
+      width <= 0 || width % 8 || !can_share_down(factors, cols, out_rows))
     throw std::invalid_argument("lora branch_slices: invalid shared projection");
   for (const BranchSlice& slice : slices)
-    if (!slice.y || !kernels::is_aligned16(slice.y) || slice.first < 0 || slice.first > factor.out_rows - width)
+    if (!slice.y || !kernels::is_aligned16(slice.y) || slice.first < 0 || slice.first > out_rows - width)
       throw std::invalid_argument("lora branch_slices: invalid output slice");
-  Factors plane = factor;
-  plane.out_rows = width;
-  const BranchLayout l = plan({&plane, 1}, rows, cols, linear::Input::plain, false, width);
-  run_branch_fast({&plane, 1}, linear::Input::plain, x, rows, cols, nullptr, nullptr, l,
+  Factors planes[k_max_batched_factors]{};
+  int count = 0;
+  for (const Factors& f : factors) {
+    if (!is_active(f)) continue;
+    planes[count] = f;
+    planes[count].out_rows = width;
+    ++count;
+  }
+  const std::span<const Factors> plane_span(planes, std::size_t(count));
+  const BranchLayout l = plan(plane_span, rows, cols, linear::Input::plain, false, width);
+  run_branch_fast(plane_span, linear::Input::plain, x, rows, cols, nullptr, nullptr, l,
                   static_cast<__nv_bfloat16*>(scratch), stream, slices);
 }
 

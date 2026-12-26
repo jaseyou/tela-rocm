@@ -16,16 +16,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#ifndef TELA_GRID_CONSTANT
-#if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7)) && \
-    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
-#define TELA_GRID_CONSTANT const __grid_constant__
-#else
-#define TELA_GRID_CONSTANT const
-#endif
-#endif
-
 namespace tela::linear::int4::detail {
 
 using kernels::device_supports_pdl;
@@ -55,8 +45,6 @@ struct Bump {
   }
 };
 
-inline constexpr int kMaxSwiGLUBranches = 4;
-
 template <class QElem>
 struct SwiGLUQuantArgs {
   const QElem* q_x;
@@ -71,7 +59,7 @@ struct SwiGLUQuantArgs {
   __half* fc2_s_x;
   float* fc2_lora_t_f32;
   __nv_bfloat16* act_out;
-  SwiGLUBranch branches[kMaxSwiGLUBranches];
+  SwiGLUBranch branches[k_max_swiglu_branches];
   int branch_count;
   int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
   bool n_serpentine;
@@ -100,7 +88,7 @@ inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc
   TELA_CHECK(fc1.rows == 2 * fc2.cols && fc2.cols % grp == 0 && fc1.cols % grp == 0 && fc2.lora_down != nullptr &&
                fc1.bias == nullptr,
            std::string(tag) + ": invalid dimensions, lora_down, or bias");
-  TELA_CHECK(branch_count >= 0 && branch_count <= kMaxSwiGLUBranches,
+  TELA_CHECK(branch_count >= 0 && branch_count <= k_max_swiglu_branches,
            std::string(tag) + ": branch_count out of range");
   TELA_CHECK(!ok_128 || (branch_count == 0 && act_out == nullptr),
            std::string(tag) + ": branch/act_out requires g=256");
@@ -321,27 +309,11 @@ __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict_
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  const int src_size = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
-#else
   tela::kernels::cp_async16(smem_ptr, gmem_ptr, pred ? 16 : 0);
-#endif
 }
 
-__device__ __forceinline__ void cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.commit_group;\n");
-#endif
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-#endif
-}
+using tela::kernels::cp_async_commit;
+using tela::kernels::cp_async_wait;
 
 __device__ __forceinline__ void ldmatrix_x2(std::uint32_t& r0, std::uint32_t& r1, const void* smem_ptr) {
 #if defined(TELA_ROCM)
@@ -942,8 +914,7 @@ __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t 
   *reinterpret_cast<uint4*>(dst) = u;
 }
 
-__device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
-  const int grp_n = small_l2 ? 4 : 8;
+__device__ __forceinline__ void map_cta_group(int cta_tile_id, int m_tiles, int n_tiles, int grp_n, int& tm, int& tn) {
   const int group_ctas = grp_n * m_tiles;
   const int gid = cta_tile_id / group_ctas;
   const int first_n = gid * grp_n;
@@ -952,6 +923,10 @@ __device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tile
   tn = first_n + (in % gn);
   tm = in / gn;
   if (gid & 1) tm = m_tiles - 1 - tm;
+}
+
+__device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
+  map_cta_group(cta_tile_id, m_tiles, n_tiles, small_l2 ? 4 : 8, tm, tn);
 }
 
 template <bool IsDualSwiGLU>
@@ -1523,7 +1498,20 @@ __device__ __forceinline__ void issue_bf16_stage_r32(std::uint8_t* stage_base, c
   cp_async_commit();
 }
 
-template <bool IsDualSwiGLU, int TileM = 128, int AccM = 4>
+template <bool ConsumerSync256 = true>
+__device__ __forceinline__ void sync_consumers_256() {
+  if constexpr (ConsumerSync256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+#else
+    __trap();
+#endif
+  } else {
+    __syncthreads();
+  }
+}
+
+template <bool IsDualSwiGLU, int TileM = 128, int AccM = 4, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_bfloat16* lora_t,
                                             const __nv_bfloat16* lora_up, int M, int N, int bm, int bn,
                                             float (&acc)[AccM][8][4]) {
@@ -1532,12 +1520,12 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
   const int wm = warp >> 2, wn = warp & 3;
   issue_bf16_stage_r32<IsDualSwiGLU, TileM>(smem_raw, lora_t, lora_up, M, N, 32, 0, bm, bn, tid);
   cp_async_wait<0>();
-  __syncthreads();
+  sync_consumers_256<ConsumerSync256>();
   mma_bf16_stage_r32<IsDualSwiGLU, TileM, AccM>(smem_raw, wm, wn, lane, acc);
-  __syncthreads();
+  sync_consumers_256<ConsumerSync256>();
 }
 
-template <bool IsDualSwiGLU, bool DoubleBuf = true, int TileM = 128, int AccM = 4>
+template <bool IsDualSwiGLU, bool DoubleBuf = true, int TileM = 128, int AccM = 4, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
                                                         const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
                                                         float (&acc)[AccM][8][4]) {
@@ -1565,9 +1553,9 @@ __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, 
       } else {
         cp_async_wait<0>();
       }
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       mma_bf16_stage_r32<IsDualSwiGLU, TileM, AccM>(smem_raw + st * kStageBytes, wm, wn, lane, acc);
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       st ^= 1;
     }
   } else {
@@ -1575,9 +1563,9 @@ __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, 
     for (int rk = 0; rk < R; rk += 32) {
       issue_bf16_stage_r32<IsDualSwiGLU, TileM>(smem_raw, mid, up, M, N, R, rk, bm, bn, tid);
       cp_async_wait<0>();
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       mma_bf16_stage_r32<IsDualSwiGLU, TileM, AccM>(smem_raw, wm, wn, lane, acc);
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
     }
   }
 }
@@ -1643,9 +1631,9 @@ __device__ __forceinline__ void add_svd_and_branches_smem(std::uint8_t* smem_raw
 }
 
 // Inline with register-selected branch pointers; __noinline__ would spill 512 B acc[4][8][4] to local stack.
-template <bool IsDualSwiGLU, bool DoubleBuf = true, int TileM = 128, int AccM = 4>
+template <bool IsDualSwiGLU, bool DoubleBuf = true, int TileM = 128, int AccM = 4, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_branches_bf16(std::uint8_t* smem_raw,
-                                                  const SwiGLUBranch (&branches)[kMaxSwiGLUBranches],
+                                                  const SwiGLUBranch (&branches)[k_max_swiglu_branches],
                                                   int branch_count, int M, int N, int bm, int bn,
                                                   float (&acc)[AccM][8][4]) {
 #pragma unroll 1
@@ -1662,11 +1650,11 @@ __device__ __forceinline__ void add_branches_bf16(std::uint8_t* smem_raw,
                    : (bi == 1) ? branches[1].rank
                    : (bi == 2) ? branches[2].rank
                                : branches[3].rank;
-    add_lowrank_bf16_inline<IsDualSwiGLU, DoubleBuf, TileM, AccM>(smem_raw, mid, up, M, N, rank, bm, bn, acc);
+    add_lowrank_bf16_inline<IsDualSwiGLU, DoubleBuf, TileM, AccM, ConsumerSync256>(smem_raw, mid, up, M, N, rank, bm, bn, acc);
   }
 }
 
-template <bool IsDual, bool IsGate, bool HasBias, bool HalfEpi = false, int TileM = 128, int AccM = 4>
+template <bool IsDual, bool IsGate, bool HasBias, bool HalfEpi = false, int TileM = 128, int AccM = 4, bool ConsumerSync256 = false>
 __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const float (&acc)[AccM][8][4],
                                                    const __nv_bfloat16* bias, __nv_bfloat16* y, const Gate& gate,
                                                    int M, int N, int bm, int bn, int tid, int wm, int wn, int gid,
@@ -1677,7 +1665,7 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
     constexpr int kLD = 136;
     constexpr int kIters = (TileM * 16) / kThreads;
     store_swiglu_smem<kLD, false, TileM, AccM>(acc, sC, wm, wn, gid, t4);
-    __syncthreads();
+    sync_consumers_256<ConsumerSync256>();
 #pragma unroll
     for (int it = 0; it < kIters; ++it) {
       const int idx = tid + it * kThreads, r = idx >> 4, c = (idx & 15) * 8;
@@ -1713,13 +1701,13 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         if (wm == half) store_plain_smem<kLD, HasBias, TileM, AccM>(acc, bias, sC, 0, warp_n, wn, gid, t4, N);
-        __syncthreads();
+        sync_consumers_256<ConsumerSync256>();
         write_rows(half * (TileM / 2), (TileM * 16) / kThreads);
-        if (half == 0) __syncthreads();
+        if (half == 0) sync_consumers_256<ConsumerSync256>();
       }
     } else {
       store_plain_smem<kLD, HasBias, TileM, AccM>(acc, bias, sC, wm * (TileM / 2), warp_n, wn, gid, t4, N);
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       write_rows(0, (TileM * 32) / kThreads);
     }
   }

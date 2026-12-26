@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 
 #include "models/qwen_image21/config.h"
 #include "models/qwen_image21/lora_policy.h"

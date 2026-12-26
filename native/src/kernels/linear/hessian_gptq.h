@@ -46,6 +46,7 @@ struct Int4LayerOut {
   double baseline_rtn_rel_err = 0.0;
   double final_rel_err = 0.0;
   std::vector<double> iter_rel_errs;
+  bool used_fp64_fallback = false;
 };
 
 struct Nvfp4Config {
@@ -73,6 +74,7 @@ struct Nvfp4LayerOut {
   double final_rel_err = 0.0;
   double baseline_sqnr_db = 0.0;
   double final_sqnr_db = 0.0;
+  bool used_fp64_fallback = false;
 };
 
 struct AlphaSearchResult {
@@ -96,11 +98,10 @@ class Engine {
   CholeskyResult cholesky_upper_ul_f64(const double* h_dev, double* u_dev, int k, double base_damping,
                                        cudaStream_t stream);
   void trtri_upper_f64(double* u_inout, int k, cudaStream_t stream);
-  void invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out, int k, double base_damping,
-                      CholeskyResult& info, cudaStream_t stream);
+  void ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, double* c, int ldc, int m, int n, int k,
+                      double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
 
   double residual_cholesky_lower_f64(const double* h_damped_dev, const double* l_dev, int k, cudaStream_t stream);
-  double residual_inverse_f64(const double* h_damped_dev, const double* hinv_dev, int k, cudaStream_t stream);
 
   Int4LayerOut calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
                                     int k, const Int4Config& cfg, cudaStream_t stream);
@@ -115,12 +116,12 @@ class Engine {
 
  private:
   void ozaki_syrk_sub_lower_f64(int m, int bs, double* a22_base, int ld_a, cudaStream_t stream);
-  void ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, double* c, int ldc, int m, int n, int k,
-                      double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
   bool factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, float* uinv_out_f32, int k, cudaStream_t stream);
-  void prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n, int k,
+  bool prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n, int k,
                              int grp, double damping, float smooth_alpha, float smooth_min, float smooth_max,
                              bool use_smooth, bool hadamard, bool group_actorder, cudaStream_t stream);
+  void factor_from_h_f64(const double* h_dev, int k, int grp, double damping, bool hadamard, bool group_actorder,
+                         cudaStream_t stream);
   bool run_nvfp4_gptq_pass(int n, int k, int rank, float s2, cudaStream_t stream);
   double compute_ref_norm_rp(int n, int k, float* w_amax_out, cudaStream_t stream);
   std::vector<__nv_bfloat16> download_smooth_scale(int k, cudaStream_t stream);

@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 
 #include "core/arena.h"
 #include "core/check.h"
@@ -353,15 +353,32 @@ void test_flux2_vae_variants() {
 
     flux2_vae::AutoEncoder ae;
     ae.load_encoder(sf, st.get());
+    const std::size_t enc_weights = ae.vram_bytes();
+    require(enc_weights > 0 && ae.scratch_bytes() == 0, "vae encoder loads with 0 scratch");
     std::vector<std::uint8_t> rgb(32u * 32u * 3u, 128);
     const std::vector<float> lat_h = ae.encode(rgb.data(), 32, 32, 0, st.get());
     require(lat_h.size() == 32u * 4u * 4u, "vae encode shape");
+    require(ae.scratch_bytes() == 0 && ae.vram_bytes() == enc_weights, "vae encode releases scratch on exit");
     for (float v : lat_h) require(std::isfinite(v), "vae encode finite");
     ae.release_encoder();
 
     ae.load_decoder(sf, st.get());
+    const std::size_t dec_weights = ae.vram_bytes();
+    require(dec_weights > 0 && ae.scratch_bytes() == 0, "vae decoder loads with 0 scratch");
     const std::vector<std::uint8_t> out_rgb = ae.decode(lat_h.data(), 4, 4, 0, st.get());
     require(out_rgb.size() == 32u * 32u * 3u, "vae decode shape");
+    require(ae.scratch_bytes() == 0 && ae.vram_bytes() == dec_weights && ae.has_decoder(),
+            "vae decode releases scratch while keeping decoder weights");
+
+    Arena lat_dev;
+    lat_dev.resize(lat_h.size() * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(lat_dev.at(0), lat_h.data(), lat_h.size() * sizeof(float), cudaMemcpyHostToDevice,
+                               st.get()));
+    const std::vector<std::uint8_t> out_dev_rgb =
+        ae.decode_device(reinterpret_cast<const float*>(lat_dev.at(0)), 4, 4, 0, st.get());
+    require(out_dev_rgb == out_rgb, "vae decode_device matches host decode");
+    require(ae.scratch_bytes() == 0 && ae.vram_bytes() == dec_weights,
+            "vae decode_device releases scratch on exit");
     ae.release_vram();
     require(ae.vram_bytes() == 0, "vae release_vram 0 bytes");
   }

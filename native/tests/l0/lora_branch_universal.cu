@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/cuda_raii.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "lora/lora.h"
-#include "lora_oracle.h"
+#include "common/lora_oracle.h"
 #include "models/h3/ref_lora.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -355,6 +355,62 @@ void test_lokr_mixed_and_branch_down(const fs::path& dir, cudaStream_t stream, i
   }
 
   {
+    constexpr int rows = 48, cols = 64, width = 64, slices = 3, out_dim = slices * width;
+    const auto x_bf = lora_oracle::to_bf16(lora_oracle::rand_f32(rng, rows * cols, 0.35f));
+    DeviceBuf<bf16> dx(x_bf);
+    std::vector<DeviceBuf<bf16>> as, bs;
+    std::vector<std::vector<bf16>> ha, hb;
+    std::vector<lora::Factors> all_factors;
+    const int ranks[5] = {8, 16, 24, 32, 8};
+    const float scales[5] = {0.5f, -0.35f, 0.4f, 0.25f, 0.2f};
+    for (int i = 0; i < 5; ++i) {
+      ha.push_back(lora_oracle::to_bf16(lora_oracle::rand_f32(rng, ranks[i] * cols, 0.1f)));
+      hb.push_back(lora_oracle::to_bf16(lora_oracle::rand_f32(rng, out_dim * ranks[i], 0.1f)));
+      as.emplace_back(ha.back());
+      bs.emplace_back(hb.back());
+      all_factors.push_back(lora::Factors::make_lora(as.back().ptr, bs.back().ptr, ranks[i], out_dim, scales[i],
+                                                     scales[i], 1.f, 0));
+    }
+    require(!lora::can_share_down(all_factors, cols, out_dim), "5 active LoRAs must exceed k_max_batched_factors");
+    for (int n_active : {1, 2, 3, 4}) {
+      const auto fspan = std::span<const lora::Factors>(all_factors.data(), std::size_t(n_active));
+      require(lora::can_share_down(fspan, cols, out_dim), "1..4 active LoRAs must support can_share_down");
+      const auto y0_bf = lora_oracle::to_bf16(lora_oracle::rand_f32(rng, rows * width, 0.2f));
+      std::array<DeviceBuf<bf16>, slices> dy_s{DeviceBuf<bf16>(y0_bf), DeviceBuf<bf16>(y0_bf), DeviceBuf<bf16>(y0_bf)};
+      std::array<DeviceBuf<bf16>, slices> dy_p{DeviceBuf<bf16>(y0_bf), DeviceBuf<bf16>(y0_bf), DeviceBuf<bf16>(y0_bf)};
+      std::array<lora::BranchSlice, slices> sl_s{{{0, dy_s[0].ptr}, {width, dy_s[1].ptr}, {2 * width, dy_s[2].ptr}}};
+      std::array<lora::BranchSlice, slices> sl_p{{{0, dy_p[0].ptr}, {width, dy_p[1].ptr}, {2 * width, dy_p[2].ptr}}};
+
+      DeviceBuf<std::uint8_t> ws(std::max<std::size_t>(
+          lora::branch_scratch_bytes(fspan, rows, cols, linear::Input::plain, false, out_dim), 256));
+      lora::branch_slices(fspan, dx.ptr, rows, cols, width, sl_s, ws.ptr, stream);
+
+      DeviceBuf<std::uint8_t> mid_buf(std::max<std::size_t>(lora::down_packed_bytes(fspan, rows), 256));
+      auto* mid_ptr = reinterpret_cast<bf16*>(mid_buf.ptr);
+      lora::branch_down_packed(fspan, dx.ptr, rows, cols, mid_ptr, stream);
+      lora::branch_up_slices(fspan, mid_ptr, 0, rows, width, sl_p, stream);
+
+      const auto x_d = lora_oracle::bf16_to_f64(x_bf);
+      for (int p = 0; p < slices; ++p) {
+        const auto got_s = test_gpu::download_vec<bf16>(dy_s[p].ptr, y0_bf.size(), stream);
+        const auto got_p = test_gpu::download_vec<bf16>(dy_p[p].ptr, y0_bf.size(), stream);
+        require(std::memcmp(got_s.data(), got_p.data(), got_s.size() * sizeof(bf16)) == 0,
+                "branch_down_packed+branch_up_slices must be bit-exact with branch_slices");
+        auto want = lora_oracle::bf16_to_f64(y0_bf);
+        for (int i = 0; i < n_active; ++i) {
+          const auto b_slice = std::span<const bf16>(hb[i].data() + std::size_t(p * width) * ranks[i],
+                                                     std::size_t(width) * ranks[i]);
+          const auto d = lora_oracle::matmul(lora_oracle::bf16_to_f64(b_slice), width, ranks[i],
+                                             lora_oracle::bf16_to_f64(ha[i]), cols);
+          lora_oracle::add_branch_f64(want, rows, width, x_d, cols, d, width, 0, double(scales[i]));
+        }
+        check_branch_parity(got_s, want, "branch_slices_n" + std::to_string(n_active) + "_p" + std::to_string(p));
+      }
+    }
+    ++cases;
+  }
+
+  {
     std::vector<lora::Factors> out;
     const lora::Factors f_lora = lora::Factors::make_lora(
         reinterpret_cast<const bf16*>(0x1000), reinterpret_cast<const bf16*>(0x2000), 8, 512, 1.f, 1.f, 1.f, 0);
@@ -457,7 +513,7 @@ int main() {
     test_lora_rank_sweeps(scratch.dir, stream.get(), cases);
     test_stacks_slices_and_strip_cap(scratch.dir, stream.get(), cases);
     test_ref_lora(scratch.dir, stream.get(), cases);
-    require(cases == 25, "expected 25 GPU branch cases, ran " + std::to_string(cases));
+    require(cases == 26, "expected 26 GPU branch cases, ran " + std::to_string(cases));
     vram.check_clean("lora_branch_universal");
   });
 }

@@ -42,43 +42,16 @@ void reset_branch_head_state(StepHead& head) noexcept {
   }
 }
 
-bool is_mapped_in_heap(const Heap& heap, const void* ptr, std::size_t bytes, std::size_t& out_off) noexcept {
-  const std::uintptr_t base = heap.base_address();
-  const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-  if (base == 0 || addr < base || (addr - base) + bytes > heap.used()) return false;
-  out_off = static_cast<std::size_t>(addr - base);
-  return true;
-}
-
 void read_base_to_host(const Heap& heap, const void* base_ptr, std::size_t bytes, void* host_dst,
                        PinnedUploader& uploader, cudaStream_t stream) {
-  if (bytes == 0) return;
-  if (!base_ptr) {
-    std::memset(host_dst, 0, bytes);
-    return;
-  }
-  std::size_t heap_off = 0;
-  const bool in_heap = is_mapped_in_heap(heap, base_ptr, bytes, heap_off);
-  if (!in_heap || (!heap.is_parked() && heap_off + bytes <= heap.mapped())) {
-    uploader.download(host_dst, base_ptr, bytes, stream);
-    return;
-  }
-  const std::vector<Copy> copies = heap.host_copies(heap_off, bytes);
-  std::vector<HostCopy> batch;
-  batch.reserve(copies.size());
-  auto* dst = static_cast<std::byte*>(host_dst);
-  for (const Copy& c : copies) {
-    const std::size_t file_off = c.file ? static_cast<std::size_t>(c.host - c.file->data()) : 0;
-    batch.push_back({dst + c.offset, ByteSource{c.host, c.bytes, c.file, file_off}});
-  }
-  uploader.read_host_batch(batch);
+  detail::read_heap_to_host(heap, base_ptr, bytes, host_dst, &uploader, stream);
 }
 
 void read_base_to_device(const Heap& heap, const void* base_ptr, std::size_t bytes, void* dev_dst,
                          std::vector<std::byte>& host_stage, PinnedUploader& uploader, cudaStream_t stream) {
   if (bytes == 0) return;
   std::size_t heap_off = 0;
-  const bool in_heap = is_mapped_in_heap(heap, base_ptr, bytes, heap_off);
+  const bool in_heap = detail::heap_contains(heap, base_ptr, bytes, heap_off);
   if (!in_heap || (!heap.is_parked() && heap_off + bytes <= heap.mapped())) {
     CUDA_CHECK(cudaMemcpyAsync(dev_dst, base_ptr, bytes, cudaMemcpyDeviceToDevice, stream));
     return;

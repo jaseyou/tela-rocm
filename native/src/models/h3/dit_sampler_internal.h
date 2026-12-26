@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/dit_sampler.h"
 
 #include <cuda_runtime.h>
@@ -58,6 +60,10 @@ struct DitScratchBytes {
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
                                     const H3Mode& mode = {});
+
+bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_mode,
+                                const vram::Pick& host_pick, const H3Mode* host_mode,
+                                bool has_blocks, os::HostTier host_tier) noexcept;
 
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);

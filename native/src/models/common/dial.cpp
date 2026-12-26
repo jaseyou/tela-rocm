@@ -88,10 +88,8 @@ std::filesystem::path resolve_path(const std::filesystem::path& spec, std::span<
   if (spec.empty()) return spec;
   const std::string raw = parse::utf8_from_path(spec);
   if (fetch::is_url(raw)) return fetch::resolve_url(raw, "dials", roots, "dial", emit_log);
-  if (!parse::is_bare_filename(spec)) {
-    if (emit_log) log("model", "dial=" + raw + " [path]");
-    return spec;
-  }
+  if (!parse::is_bare_filename(spec))
+    return parse::resolve_model(spec, "dials", roots, "dial", true, emit_log);
   std::string tried;
   fs::path with_ext = spec;
   with_ext += ".safetensors";

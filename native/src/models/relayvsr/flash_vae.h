@@ -104,6 +104,15 @@ class RelayFlashVae {
     return weights_arena_.capacity() + state_arena_.capacity() + scratch_.capacity();
   }
 
+  using ReadFrameFn = bool (*)(void* ctx, std::uint8_t* dst_rgb);
+  using WriteFrameFn = void (*)(void* ctx, const std::uint8_t* src_rgb);
+
+  void decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_frame, void* read_ctx, int frames, int h_in,
+              int w_in, const std::vector<int>& keyframes, float detail, plan::CudaGraph graph_mode,
+              WriteFrameFn write_frame, void* write_ctx, cudaStream_t stream,
+              void (*on_frame)(void* ctx, int frame, int total) = nullptr, void* on_frame_ctx = nullptr,
+              float* out_f32_chw_host = nullptr);
+
   void decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t* lr_rgb_u8_host, int frames, int h_in, int w_in,
               const std::vector<int>& keyframes, float detail, plan::CudaGraph graph_mode, std::uint8_t* out_rgb_u8_host,
               cudaStream_t stream, void (*on_frame)(void* ctx, int frame, int total) = nullptr,

@@ -108,6 +108,30 @@ __device__ __forceinline__ float rcp_approx(float x) {
   return y;
 }
 
+__device__ __forceinline__ std::uint16_t encode_ue4m3x2_nonneg(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const float clo = lo > 0.f ? lo : 0.f;
+  const float chi = hi > 0.f ? hi : 0.f;
+  std::uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(chi), "f"(clo));
+  return static_cast<std::uint16_t>(out & 0x7F7Fu);
+#else
+  return static_cast<std::uint16_t>(encode_ue4m3(lo)) | (static_cast<std::uint16_t>(encode_ue4m3(hi)) << 8);
+#endif
+}
+
+__device__ __forceinline__ float2 decode_ue4m3x2(std::uint16_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const std::uint16_t masked = static_cast<std::uint16_t>(packed & 0x7F7Fu);
+  std::uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(masked));
+  return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+  return make_float2(decode_ue4m3(static_cast<std::uint8_t>(packed & 0xFFu)),
+                     decode_ue4m3(static_cast<std::uint8_t>(packed >> 8)));
+#endif
+}
+
 __device__ __forceinline__ void decode_e2m1x4(std::uint16_t w, float (&out)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   std::uint32_t h0, h1;
@@ -136,14 +160,16 @@ __device__ __forceinline__ std::uint16_t quantize_row_128(const float (&x)[4], f
   bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
   bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
   const float inv_s2 = s2 > 0.f ? rcp_approx(s2) : 0.f;
-  const std::uint8_t sf6 = encode_ue4m3(bmax * (inv_s2 * (1.f / 6.0f)));
-  const std::uint8_t sf4 = encode_ue4m3(bmax * (inv_s2 * (1.f / 4.0f)));
-  const float eff6 = decode_ue4m3(sf6) * s2;
+  const std::uint16_t sf64 = encode_ue4m3x2_nonneg(bmax * (inv_s2 * (1.f / 6.0f)), bmax * (inv_s2 * (1.f / 4.0f)));
+  const std::uint8_t sf6 = static_cast<std::uint8_t>(sf64 & 0xFFu);
+  const std::uint8_t sf4 = static_cast<std::uint8_t>(sf64 >> 8);
+  const float2 dec64 = decode_ue4m3x2(sf64);
+  const float eff6 = dec64.x * s2;
   const float inv6 = eff6 > 0.f ? rcp_approx(eff6) : 0.f;
   std::uint16_t q_best = pack_e2m1x4(x[0] * inv6, x[1] * inv6, x[2] * inv6, x[3] * inv6);
   std::uint8_t sf_best = sf6;
   if (sf4 != sf6) {
-    const float eff4 = decode_ue4m3(sf4) * s2;
+    const float eff4 = dec64.y * s2;
     const float inv4 = eff4 > 0.f ? rcp_approx(eff4) : 0.f;
     const std::uint16_t q4 = pack_e2m1x4(x[0] * inv4, x[1] * inv4, x[2] * inv4, x[3] * inv4);
     float d6[4], d4[4];
@@ -206,21 +232,21 @@ __device__ __forceinline__ std::uint32_t pack_sfa_p(std::uint8_t sf0_lo, std::ui
 }
 
 __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
-                                                  std::uint32_t v_base, std::uint32_t v_off0,
-                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
-                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
-                                                  float (&o)[16][4]) {
+                                                  std::uint32_t v_base, std::uint32_t v_off0, const uint4* vsf4,
+                                                  std::uint8_t sf0_lo, std::uint8_t sf0_hi, std::uint8_t sf1_lo,
+                                                  std::uint8_t sf1_hi, int lane, float (&o)[16][4]) {
   const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
-
   const int sfb_l = sf_b_row(lane);
 #pragma unroll
-  for (int ni2 = 0; ni2 < 8; ++ni2) {
-    const int cur = ni2 & 1;
-    if (ni2 + 1 < 8) ptx::ldsm4(vb[cur ^ 1], v_base + v_off0 + std::uint32_t((ni2 + 1) * 16 * k_vt_row_bytes));
-    const std::uint32_t sfb0 = vsf[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1 = vsf[ni2 * 16 + 8 + sfb_l];
-    mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb0);
-    mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb1);
+  for (int pp = 0; pp < 4; ++pp) {
+    const uint4 sfb = vsf4[pp * 8 + sfb_l];
+    const int ni0 = 2 * pp, ni1 = ni0 + 1;
+    ptx::ldsm4(vb[1], v_base + v_off0 + std::uint32_t(ni1 * 16 * k_vt_row_bytes));
+    mma_nvfp4(o[2 * ni0], a, vb[0][0], vb[0][1], sfa_p, sfb.x);
+    mma_nvfp4(o[2 * ni0 + 1], a, vb[0][2], vb[0][3], sfa_p, sfb.y);
+    if (pp + 1 < 4) ptx::ldsm4(vb[0], v_base + v_off0 + std::uint32_t((ni1 + 1) * 16 * k_vt_row_bytes));
+    mma_nvfp4(o[2 * ni1], a, vb[1][0], vb[1][1], sfa_p, sfb.z);
+    mma_nvfp4(o[2 * ni1 + 1], a, vb[1][2], vb[1][3], sfa_p, sfb.w);
   }
 }
 

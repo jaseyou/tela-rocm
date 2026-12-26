@@ -185,8 +185,8 @@ bool is_signed_digits(std::string_view sv) {
 }
 
 bool is_extend_modifier(std::string_view sfx) {
-  return sfx == "soft" || sfx == "audio" || sfx == "no-audio" || sfx == "no_audio" || is_digits(sfx) ||
-         (sfx.starts_with("at=") && is_signed_digits(sfx.substr(3)));
+  return sfx == "soft" || sfx == "audio" || sfx == "no-audio" || sfx == "no_audio" || sfx == "head" ||
+         sfx == "tail" || is_digits(sfx) || (sfx.starts_with("at=") && is_signed_digits(sfx.substr(3)));
 }
 
 }
@@ -263,7 +263,9 @@ std::string MediaResolver::materialize_upload(std::string_view param, std::strin
                                               std::string_view content_type, std::string_view fallback_ext) const {
   if (bytes.empty()) throw BadRequest("'" + std::string(param) + "' upload is empty", std::string(param));
   if (work_dir.empty() || !temps) throw std::runtime_error("media upload work_dir is not configured");
-  const std::string ext = pick_upload_ext(filename, content_type, fallback_ext, normalize_key(param) == "canvas");
+  const engine::OptionDef* def = find_known_option(normalize_key(param));
+  const bool allow_latent = def && def->allow_latent_upload;
+  const std::string ext = pick_upload_ext(filename, content_type, fallback_ext, allow_latent);
   const std::uint64_t n = seq ? (seq->fetch_add(1, std::memory_order_relaxed) + 1) : random_seed();
   const fs::path dst = work_dir / ("in_" + std::to_string(n) + "_" + std::to_string(random_seed()) + ext);
   write_bytes_atomic(dst, bytes);
@@ -521,6 +523,17 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
     if (has_eq && key == "preload-codecs") return !(value == "off" || value == "0" || value == "false");
   }
   return true;
+}
+
+bool serves_strict_fastpath(const std::vector<std::string>& engine_options) {
+  for (auto opt = engine_options.rbegin(); opt != engine_options.rend(); ++opt) {
+    const auto [key, value, has_eq] = parse::split_pair(*opt, true);
+    if (has_eq && key == "strict-fastpath") {
+      const std::string low = ascii_lower(value);
+      return !(low == "off" || low == "0" || low == "false" || low == "no");
+    }
+  }
+  return parse::default_strict_fastpath();
 }
 
 std::filesystem::path dub_source_video(const std::vector<std::string>& options) {
@@ -787,7 +800,16 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 
   if (key == "prompt") { spec.prompt = res.resolve_prompt(param, value); return; }
   if (key == "prompt-neg") { spec.prompt_neg = res.resolve_prompt(param, value); return; }
-  if (key == "model") { if (policy == SpecPolicy::http_upload) validate_model_id(value); spec.model = std::string(value); return; }
+  if (key == "model") {
+    if (policy == SpecPolicy::http_upload) {
+      if (error_param == "options")
+        throw BadRequest("'model' must be passed as a top-level field, not inside 'options'", "options", 400,
+                         "invalid_value");
+      validate_model_id(value);
+    }
+    spec.model = std::string(value);
+    return;
+  }
   if (key == "size") {
     if (policy == SpecPolicy::http_upload && ascii_lower(value) == "auto") { spec.size.clear(); spec.width = spec.height = 0; return; }
     apply_size_spec(std::string(value), spec.width, spec.height, spec.options, "size");
@@ -829,13 +851,29 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (key == "crf") {
     int v = 0;
     if (!read_integer(value, v) || v < 0 || v > 51) throw BadRequest("'crf' must be in 0..51", param);
-    spec.video_encode.crf = v, spec.has_crf = true;
+    spec.video_encode.crf = v, spec.video_flags.has_crf = true;
     return;
   }
   if (key == "pix-fmt") {
     spec.video_encode.pix_fmt = ascii_lower(value);
-    try { engine::validate_video_encode(spec.video_encode); }
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt}); }
     catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-codec") {
+    spec.video_encode.codec = ascii_lower(value);
+    spec.video_flags.has_codec = true;
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = spec.video_encode.codec}); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-preset") {
+    spec.video_encode.preset = ascii_lower(value);
+    spec.video_flags.has_preset = true;
+    try {
+      engine::validate_video_encode(
+          {.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = "auto", .preset = spec.video_encode.preset});
+    } catch (const std::exception& e) { throw BadRequest(e.what(), param); }
     return;
   }
   if (key == "out") {
@@ -861,7 +899,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
         !(res.allow_local_paths && !value.starts_with("data:"))) {
-      const auto& field = key == "canvas" && value.starts_with("data:") ? key : param;
+      const auto& field = def->allow_latent_upload && value.starts_with("data:") ? key : param;
       try {
         const auto [media_base, media_suffix] = split_media_option_modifiers(value, key);
         spec.options.push_back(key + "=" + res.resolve_media(field, media_base) + std::string(media_suffix));
@@ -942,6 +980,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        norm == "video-codec" || norm == "video-preset" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -950,6 +989,10 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
     throw BadRequest("missing required string field 'prompt'", "prompt");
+  if (spec.video_flags.has_codec || (spec.video_flags.has_preset && policy == SpecPolicy::local_fs)) {
+    try { engine::validate_video_encode(spec.video_encode); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
+  }
 }
 
 nlohmann::json spec_to_json(const RenderSpec& spec) {
@@ -982,9 +1025,12 @@ nlohmann::json spec_to_json(const RenderSpec& spec) {
     }
     if (!opts.empty()) j["options"] = std::move(opts);
   }
-  if (spec.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
+  if (spec.video_flags.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
   if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
     j["pix_fmt"] = spec.video_encode.pix_fmt;
+  if (!spec.video_encode.codec.empty() && spec.video_encode.codec != engine::k_default_video_codec)
+    j["video_codec"] = spec.video_encode.codec;
+  if (!spec.video_encode.preset.empty()) j["video_preset"] = spec.video_encode.preset;
   return j;
 }
 
@@ -1168,8 +1214,10 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
   if (!resolved_ckpt.empty() && !has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family)
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
-  for (const std::string& o : job_opts)
-    if (parse::split_pair(o, true).key != "checkpoint") eff.push_back(o);
+  for (const std::string& o : job_opts) {
+    const std::string k = parse::split_pair(o, true).key;
+    if (k != "checkpoint" && k != "reset") eff.push_back(o);
+  }
   if (!resolved_ckpt.empty() && has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
 }

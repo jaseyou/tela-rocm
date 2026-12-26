@@ -16,6 +16,7 @@
 namespace tela::engine {
 
 struct Encoders {
+  std::function<std::optional<Prompt>(const tela_inputs&, const Geometry&)> try_prompt_cache;
   std::function<void(const tela_inputs&, const Geometry&, bool need_prompt, bool need_sheet, bool need_guide,
                      bool need_sound, bool need_keyframes)>
       prepare;

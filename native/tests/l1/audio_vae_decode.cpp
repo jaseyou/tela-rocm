@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -33,7 +33,7 @@ void verify_alias_free_snake_parity(cudaStream_t stream) {
   const test_gpu::DeviceBuf<float> d_dnf(std::vector<float>(kDownFilter, kDownFilter + 12));
 
   double worst_rel = 0.0, worst_abs = 0.0;
-  for (const auto [rows, cols] : kCases) {
+  for (const auto& [rows, cols] : kCases) {
     const int pad = audio_vae::k_halo;
     const std::size_t n_act = (std::size_t(audio_vae::k_streams) * rows + 3 * std::size_t(pad)) * cols;
     std::vector<float> h_x(n_act, 0.f), h_alpha(cols), h_inv_beta(cols);

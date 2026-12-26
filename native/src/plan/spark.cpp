@@ -14,6 +14,8 @@ namespace {
 
 bool is_sparse(const plan::Segment& s) { return s.is_sparse; }
 
+}
+
 std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only) {
   if (active_only) {
     const int tail = reusable_begin(layout);
@@ -33,8 +35,6 @@ std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only) 
     }
   }
   return attn::hilbert_samples({1, 1, sparse_rows(layout)});
-}
-
 }
 
 int sparse_rows(const plan::Layout& layout) {

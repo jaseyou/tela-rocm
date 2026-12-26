@@ -41,6 +41,8 @@ template <>
 struct SparkFp4Traits<Fp4PvMode::fp8> {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr int vs_bytes = 0;
+  static constexpr int stages = 2;
+  static constexpr int stage_bytes = k_k_bytes + v_bytes + 512 + vs_bytes + 128;
   static constexpr bool has_v_sf = false;
   static constexpr float slack = 0.75f;
   static constexpr float shift = 7.0f;
@@ -54,6 +56,8 @@ template <>
 struct SparkFp4Traits<Fp4PvMode::fp4> {
   static constexpr int v_bytes = k_v4_bytes;
   static constexpr int vs_bytes = head_dim * 4;
+  static constexpr int stages = 3;
+  static constexpr int stage_bytes = k_k_bytes + v_bytes + 512 + vs_bytes + 128;
   static constexpr bool has_v_sf = true;
   static constexpr float slack = 0.75f;
   static constexpr float shift = 10.0f;
@@ -62,6 +66,19 @@ struct SparkFp4Traits<Fp4PvMode::fp4> {
   __device__ __forceinline__ static int unmap_slot(int slot) { return fp4::slot_fp4(slot); }
   __device__ __forceinline__ static std::uint32_t v_dst(int tid) { return fp4::swizzle32(tid >> 1, tid & 1); }
 };
+
+__device__ __forceinline__ void store_ks_packed(std::uint32_t* ks_tile, int slot, std::uint32_t sf0,
+                                                std::uint32_t sf1) {
+  const int ks_base = ((slot >> 4) * 8 + (slot & 7)) * 4;
+  const int half8 = (slot >> 3) & 1;
+  ks_tile[ks_base + half8] = sf0;
+  ks_tile[ks_base + 2 + half8] = sf1;
+}
+
+__device__ __forceinline__ void store_vsf_packed(std::uint32_t* vsf_tile, const std::uint32_t* sf_s, int tid) {
+  const int c0 = (tid >> 3) * 32 + (tid & 7);
+  reinterpret_cast<uint4*>(vsf_tile)[tid] = make_uint4(sf_s[c0], sf_s[c0 + 8], sf_s[c0 + 16], sf_s[c0 + 24]);
+}
 
 template <bool IsQkv, Fp4PvMode PvMode>
 __global__ void __launch_bounds__(k_gather_threads, 4)
@@ -310,10 +327,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
     std::uint32_t sf0 = 0u, sf1 = 0u;
     const std::uint16_t q4 = (s < len) ? fp4::quantize_row_128(r_k[it], k_s2, sf0, sf1) : 0u;
     fp4::store_row_64(k_tile + slot * fp4::k_row_bytes, q4, lane);
-    if (lane == 0) {
-      ks_tile[slot] = (s < len) ? sf0 : 0u;
-      ks_tile[tile + slot] = (s < len) ? sf1 : 0u;
-    }
+    if (lane == 0) store_ks_packed(ks_tile, slot, (s < len) ? sf0 : 0u, (s < len) ? sf1 : 0u);
   }
   __syncthreads();
 
@@ -396,8 +410,9 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
         vf[j] = val;
         bmax = fmaxf(bmax, fabsf(val));
       }
-      const std::uint8_t sf = fp4::encode_ue4m3(bmax * inv_vs2);
-      const float eff = fp4::decode_ue4m3(sf) * vs_ch;
+      const std::uint16_t sf16 = fp4::encode_ue4m3x2_nonneg(bmax * inv_vs2, 0.f);
+      const std::uint8_t sf = static_cast<std::uint8_t>(sf16 & 0xFFu);
+      const float eff = fp4::decode_ue4m3x2(sf16).x * vs_ch;
       const float inv = eff > 0.f ? fp4::rcp_approx(eff) : 0.f;
       vq[2 * b_loc] = fp4::pack_e2m1x8(vf[0] * inv, vf[1] * inv, vf[2] * inv, vf[3] * inv, vf[4] * inv, vf[5] * inv,
                                        vf[6] * inv, vf[7] * inv);
@@ -411,12 +426,15 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
     }
     __syncthreads();
     if (!half_t) {
-      vsf_tile[ch] = sf_half | (reinterpret_cast<std::uint32_t*>(reduce + head_dim)[ch] << 16);
+      reinterpret_cast<std::uint32_t*>(reduce + head_dim)[ch] =
+          sf_half | (reinterpret_cast<std::uint32_t*>(reduce + head_dim)[ch] << 16);
       const float sv_tot = (sv + reduce[ch]) / sden;
       // Aliasing invariant: b.k_scale doubles as summary V storage (requires >= heads * tiles * 512 B).
       reinterpret_cast<float*>(b.k_scale)[(std::size_t(h) * tiles + kb) * head_dim + ch] =
           __bfloat162float(__float2bfloat16(sv_tot)) - vm_ch;
     }
+    __syncthreads();
+    if (tid < 32) store_vsf_packed(vsf_tile, reinterpret_cast<const std::uint32_t*>(reduce + head_dim), tid);
 #pragma unroll
     for (int g = 0; g < 4; ++g) smem.vt4[ch * k_vt4_stride + half_t * 4 + g] = vq[g];
     __syncthreads();
@@ -437,6 +455,7 @@ __global__ void __launch_bounds__(k_gather_threads)
     std::uint32_t vt4[head_dim * k_vt4_stride];
   } smem;
   __shared__ float warp_max[k_gather_warps];
+  __shared__ std::uint32_t sf_s[PvMode == Fp4PvMode::fp4 ? head_dim : 1];
 
   const int g = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -476,10 +495,7 @@ __global__ void __launch_bounds__(k_gather_threads)
     std::uint32_t sf0 = 0u, sf1 = 0u;
     const std::uint16_t q4 = (i < len) ? fp4::quantize_row_128(x, k_s2, sf0, sf1) : 0u;
     fp4::store_row_64(sk_tile + slot * fp4::k_row_bytes, q4, lane);
-    if (lane == 0) {
-      sks_tile[slot] = (i < len) ? sf0 : 0u;
-      sks_tile[tile + slot] = (i < len) ? sf1 : 0u;
-    }
+    if (lane == 0) store_ks_packed(sks_tile, slot, (i < len) ? sf0 : 0u, (i < len) ? sf1 : 0u);
   }
 
   if constexpr (PvMode == Fp4PvMode::fp4) {
@@ -511,8 +527,9 @@ __global__ void __launch_bounds__(k_gather_threads)
           vf[j] = val;
           bmax = fmaxf(bmax, fabsf(val));
         }
-        const std::uint8_t sf = fp4::encode_ue4m3(bmax * inv_vs2);
-        const float eff = fp4::decode_ue4m3(sf) * vs_d;
+        const std::uint16_t sf16 = fp4::encode_ue4m3x2_nonneg(bmax * inv_vs2, 0.f);
+        const std::uint8_t sf = static_cast<std::uint8_t>(sf16 & 0xFFu);
+        const float eff = fp4::decode_ue4m3x2(sf16).x * vs_d;
         const float inv = eff > 0.f ? (1.f / eff) : 0.f;
         vq[2 * blk] = fp4::pack_e2m1x8(vf[0] * inv, vf[1] * inv, vf[2] * inv, vf[3] * inv, vf[4] * inv, vf[5] * inv,
                                        vf[6] * inv, vf[7] * inv);
@@ -520,9 +537,10 @@ __global__ void __launch_bounds__(k_gather_threads)
                                            vf[13] * inv, vf[14] * inv, vf[15] * inv);
         sf_pack |= std::uint32_t(sf) << (blk * 8);
       }
-      svsf_tile[tid] = sf_pack;
+      sf_s[tid] = sf_pack;
     }
     __syncthreads();
+    if (tid < 32) store_vsf_packed(svsf_tile, sf_s, tid);
     if (tid < head_dim) {
 #pragma unroll
       for (int q = 0; q < 8; ++q) smem.vt4[tid * k_vt4_stride + q] = vq[q];
@@ -586,9 +604,9 @@ __device__ __forceinline__ void load_q_fp4_frags(const ExactFp4Params& pm, int h
   qsc[1] = pm.q_scale[std::size_t(h) * pm.rows + r1] * k_scale_log2;
 }
 
-__device__ __forceinline__ void tile_qk_fp4_scores(std::uint32_t sk_base, const std::uint32_t* ks0,
-                                                   const std::uint32_t* ks1, const std::uint32_t (&qa)[2][4],
-                                                   const std::uint32_t (&sfa)[2], int lane, float (&p)[8][4]) {
+__device__ __forceinline__ void tile_qk_fp4_scores(std::uint32_t sk_base, const uint4* ks4,
+                                                   const std::uint32_t (&qa)[2][4], const std::uint32_t (&sfa)[2],
+                                                   int lane, float (&p)[8][4]) {
   const int sfb_l = fp4::sf_b_row(lane);
   const std::uint32_t k_off0 = ptx::swizzle64((lane & 7) + ((lane & 16) >> 1), (lane >> 3) & 1);
   std::uint32_t kb0[4], kb1[4];
@@ -599,17 +617,17 @@ __device__ __forceinline__ void tile_qk_fp4_scores(std::uint32_t sk_base, const 
     const int n0 = 2 * ni2, n1 = n0 + 1;
     p[n0][0] = p[n0][1] = p[n0][2] = p[n0][3] = 0.f;
     p[n1][0] = p[n1][1] = p[n1][2] = p[n1][3] = 0.f;
-    const std::uint32_t sfb0_0 = ks0[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1_0 = ks0[ni2 * 16 + 8 + sfb_l];
-    const std::uint32_t sfb0_1 = ks1[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1_1 = ks1[ni2 * 16 + 8 + sfb_l];
-    fp4::mma_nvfp4(p[n0], qa[0], kb0[0], kb0[1], sfa[0], sfb0_0);
-    fp4::mma_nvfp4(p[n1], qa[0], kb0[2], kb0[3], sfa[0], sfb1_0);
-    fp4::mma_nvfp4(p[n0], qa[1], kb1[0], kb1[1], sfa[1], sfb0_1);
-    fp4::mma_nvfp4(p[n1], qa[1], kb1[2], kb1[3], sfa[1], sfb1_1);
+    const uint4 sfb = ks4[ni2 * 8 + sfb_l];
+    fp4::mma_nvfp4(p[n0], qa[0], kb0[0], kb0[1], sfa[0], sfb.x);
+    fp4::mma_nvfp4(p[n1], qa[0], kb0[2], kb0[3], sfa[0], sfb.y);
     if (ni2 + 1 < 4) {
       const std::uint32_t nxt = k_off0 + std::uint32_t((ni2 + 1) * 16 * fp4::k_row_bytes);
       ptx::ldsm4(kb0, sk_base + nxt);
+    }
+    fp4::mma_nvfp4(p[n0], qa[1], kb1[0], kb1[1], sfa[1], sfb.z);
+    fp4::mma_nvfp4(p[n1], qa[1], kb1[2], kb1[3], sfa[1], sfb.w);
+    if (ni2 + 1 < 4) {
+      const std::uint32_t nxt = k_off0 + std::uint32_t((ni2 + 1) * 16 * fp4::k_row_bytes);
       ptx::ldsm4(kb1, sk_base + (nxt ^ 32u));
     }
   }
@@ -617,9 +635,8 @@ __device__ __forceinline__ void tile_qk_fp4_scores(std::uint32_t sk_base, const 
 
 template <bool IsGuarded>
 __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4], const float (&q_eff)[2],
-                                                         bool (&has)[2], std::uint32_t sv_base,
-                                                         const std::uint32_t* vsf, int lane, float pv_tau,
-                                                         float (&m_r)[2], float (&l_r)[2],
+                                                         bool (&has)[2], std::uint32_t sv_base, const uint4* vsf4,
+                                                         int lane, float pv_tau, float (&m_r)[2], float (&l_r)[2],
                                                          float (&o_acc)[k_out_tiles][4]) {
   using T = SparkFp4Traits<Fp4PvMode::fp4>;
   float b0_lo = fmaxf(fmaxf(fmaxf(p[0][0], p[0][1]), fmaxf(p[1][0], p[1][1])),
@@ -670,15 +687,23 @@ __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4],
 
   const float ref0 = (IsGuarded && !has[0]) ? -3.0e38f : (T::shift - m_r[0]);
   const float ref1 = (IsGuarded && !has[1]) ? -3.0e38f : (T::shift - m_r[1]);
-  const std::uint8_t sf0_lo = fp4::encode_ue4m3(ptx::ex2(fmaf(b0_lo, q_eff[0], ref0)) * (1.f / fp4::k_e2m1_max));
-  const std::uint8_t sf0_hi = fp4::encode_ue4m3(ptx::ex2(fmaf(b0_hi, q_eff[0], ref0)) * (1.f / fp4::k_e2m1_max));
-  const std::uint8_t sf1_lo = fp4::encode_ue4m3(ptx::ex2(fmaf(b1_lo, q_eff[1], ref1)) * (1.f / fp4::k_e2m1_max));
-  const std::uint8_t sf1_hi = fp4::encode_ue4m3(ptx::ex2(fmaf(b1_hi, q_eff[1], ref1)) * (1.f / fp4::k_e2m1_max));
+  const std::uint16_t sf0_p = fp4::encode_ue4m3x2_nonneg(
+      ptx::ex2(fmaf(b0_lo, q_eff[0], ref0)) * (1.f / fp4::k_e2m1_max),
+      ptx::ex2(fmaf(b0_hi, q_eff[0], ref0)) * (1.f / fp4::k_e2m1_max));
+  const std::uint16_t sf1_p = fp4::encode_ue4m3x2_nonneg(
+      ptx::ex2(fmaf(b1_lo, q_eff[1], ref1)) * (1.f / fp4::k_e2m1_max),
+      ptx::ex2(fmaf(b1_hi, q_eff[1], ref1)) * (1.f / fp4::k_e2m1_max));
+  const std::uint8_t sf0_lo = static_cast<std::uint8_t>(sf0_p & 0xFFu);
+  const std::uint8_t sf0_hi = static_cast<std::uint8_t>(sf0_p >> 8);
+  const std::uint8_t sf1_lo = static_cast<std::uint8_t>(sf1_p & 0xFFu);
+  const std::uint8_t sf1_hi = static_cast<std::uint8_t>(sf1_p >> 8);
 
-  const float inv0_lo = sf0_lo ? fp4::rcp_approx(fp4::decode_ue4m3(sf0_lo)) : 0.f;
-  const float inv0_hi = sf0_hi ? fp4::rcp_approx(fp4::decode_ue4m3(sf0_hi)) : 0.f;
-  const float inv1_lo = sf1_lo ? fp4::rcp_approx(fp4::decode_ue4m3(sf1_lo)) : 0.f;
-  const float inv1_hi = sf1_hi ? fp4::rcp_approx(fp4::decode_ue4m3(sf1_hi)) : 0.f;
+  const float2 dec0 = fp4::decode_ue4m3x2(sf0_p);
+  const float2 dec1 = fp4::decode_ue4m3x2(sf1_p);
+  const float inv0_lo = sf0_lo ? fp4::rcp_approx(dec0.x) : 0.f;
+  const float inv0_hi = sf0_hi ? fp4::rcp_approx(dec0.y) : 0.f;
+  const float inv1_lo = sf1_lo ? fp4::rcp_approx(dec1.x) : 0.f;
+  const float inv1_hi = sf1_hi ? fp4::rcp_approx(dec1.y) : 0.f;
 
   auto exp_pack8 = [&](int n0, int e_off, float qe, float ref, float inv, float& sum_acc) -> std::uint32_t {
     const float e0 = ptx::ex2(fmaf(p[n0 + 0][e_off + 0], qe, ref));
@@ -701,8 +726,7 @@ __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4],
   pa[3] = exp_pack8(4, 2, q_eff[1], ref1, inv1_hi, sum1);
   l_r[0] += sum0;
   l_r[1] += sum1;
-
-  fp4::accumulate_pv_fp4(pa, vb, sv_base, v_off0, vsf, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o_acc);
+  fp4::accumulate_pv_fp4(pa, vb, sv_base, v_off0, vsf4, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o_acc);
 }
 
 template <bool IsGuarded>
@@ -865,7 +889,7 @@ template <Fp4PvMode PvMode, int DWarps, int MinBlocks>
 __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel(const ExactFp4Params pm) {
   using T = SparkFp4Traits<PvMode>;
   constexpr int d_threads = DWarps * 32;
-  constexpr int stage_bytes = k_k_bytes + T::v_bytes + 512 + T::vs_bytes;
+  constexpr int stage_bytes = T::stage_bytes;
   tela::kernels::pdl_wait();
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, t4 = lane & 3;
   const int h = int(blockIdx.y);
@@ -914,33 +938,37 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
       if (tid >= 32 && tid < 64)
         ptx::cp_async16(sbase + k_k_bytes + T::v_bytes + 512 + 16 * (tid - 32), v_src + k_vsf_off + 16 * (tid - 32));
     }
+    if (tid == 64) ptx::cp_async16(sbase + k_k_bytes + T::v_bytes + 512 + T::vs_bytes, k_src + k_ks2_off);
   };
 
+  constexpr int stages = T::stages;
   auto kb_of = [&](int step) { return pm.tiles - 1 - step; };
-  if (pm.tiles > 0) stage_tile(kb_of(0), 0);
-  commit_copies();
+#pragma unroll
+  for (int s = 0; s < stages - 1; ++s) {
+    if (s < pm.tiles) stage_tile(kb_of(s), s);
+    commit_copies();
+  }
   const int tail_rem = pm.rows - (pm.tiles - 1) * tile;
 
   if constexpr (PvMode == Fp4PvMode::fp4) {
     float o_acc[k_out_tiles][4];
 #pragma unroll
     for (int nt = 0; nt < k_out_tiles; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.f;
+    int slot = 0, next_slot = stages - 1;
 #pragma unroll 1
     for (int step = 0; step < pm.tiles; ++step) {
-      const int cur = step & 1, kb = kb_of(step);
-      wait_copies<0>();
+      const int kb = kb_of(step);
+      wait_copies<stages - 2>();
       __syncthreads();
-      if (step + 1 < pm.tiles) stage_tile(kb_of(step + 1), cur ^ 1);
+      if (step + stages - 1 < pm.tiles) stage_tile(kb_of(step + stages - 1), next_slot);
       commit_copies();
-      const std::uint32_t sbase = base + cur * stage_bytes;
-      const unsigned char* sc_ptr = smem + cur * stage_bytes + k_k_bytes + T::v_bytes;
-      const auto* ks0 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
-      const auto* ks1 = ks0 + tile;
-      const auto* vsf = reinterpret_cast<const std::uint32_t*>(sc_ptr + 512);
+      const std::uint32_t sbase = base + slot * stage_bytes;
+      const unsigned char* sc_ptr = smem + slot * stage_bytes + k_k_bytes + T::v_bytes;
+      const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
+      const auto* vsf4 = reinterpret_cast<const uint4*>(sc_ptr + 512);
+      const float k_s2 = *reinterpret_cast<const float*>(sc_ptr + 512 + T::vs_bytes);
       float p[8][4];
-      tile_qk_fp4_scores(sbase, ks0, ks1, qa, sfa, lane, p);
-      const float k_s2 = __ldg(reinterpret_cast<const float*>(
-          pm.k + (std::size_t(h) * pm.tiles + kb) * k_tile_slot_bytes + k_ks2_off));
+      tile_qk_fp4_scores(sbase, ks4, qa, sfa, lane, p);
       float q_eff[2] = {qsc[0] * k_s2, qsc[1] * k_s2};
       if (kb == pm.tiles - 1 && tail_rem < tile) {
 #pragma unroll
@@ -956,7 +984,9 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
         q_eff[1] = 1.f;
       }
       bool has[2] = {true, true};
-      tile_softmax_pv_fp4_mode<false>(p, q_eff, has, sbase + k_k_bytes, vsf, lane, pm.pv_tau, m_r, l_r, o_acc);
+      tile_softmax_pv_fp4_mode<false>(p, q_eff, has, sbase + k_k_bytes, vsf4, lane, pm.pv_tau, m_r, l_r, o_acc);
+      slot = (slot + 1 == stages) ? 0 : (slot + 1);
+      next_slot = (next_slot + 1 == stages) ? 0 : (next_slot + 1);
     }
     wait_copies<0>();
     tela::kernels::pdl_launch_dependents();
@@ -974,12 +1004,10 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
       commit_copies();
       const std::uint32_t sbase = base + cur * stage_bytes;
       const unsigned char* sc_ptr = smem + cur * stage_bytes + k_k_bytes + T::v_bytes;
-      const auto* ks0 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
-      const auto* ks1 = ks0 + tile;
+      const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
+      const float k_s2 = *reinterpret_cast<const float*>(sc_ptr + 512 + T::vs_bytes);
       float p[8][4];
-      tile_qk_fp4_scores(sbase, ks0, ks1, qa, sfa, lane, p);
-      const float k_s2 = __ldg(reinterpret_cast<const float*>(
-          pm.k + (std::size_t(h) * pm.tiles + kb) * k_tile_slot_bytes + k_ks2_off));
+      tile_qk_fp4_scores(sbase, ks4, qa, sfa, lane, p);
       float q_eff[2] = {qsc[0] * k_s2, qsc[1] * k_s2};
       if (kb == pm.tiles - 1 && tail_rem < tile) {
 #pragma unroll
@@ -1026,8 +1054,8 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     if (!__syncthreads_or(any_active)) return;
   }
 
-  constexpr int stages = 2;
-  constexpr int stage_bytes = k_k_bytes + T::v_bytes + 512 + T::vs_bytes;
+  constexpr int stages = T::stages;
+  constexpr int stage_bytes = T::stage_bytes;
   __shared__ __align__(128) unsigned char smem[stages * stage_bytes];
   const std::uint32_t base = ptx::to_smem(smem);
 
@@ -1065,6 +1093,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
       if (tid >= 32 && tid < 64)
         ptx::cp_async16(sbase + k_k_bytes + T::v_bytes + 512 + 16 * (tid - 32), v_src + k_vsf_off + 16 * (tid - 32));
     }
+    if (tid == 64) ptx::cp_async16(sbase + k_k_bytes + T::v_bytes + 512 + T::vs_bytes, k_src + k_ks2_off);
   };
 
   const std::size_t tile_of_head = std::size_t(h) * pm.tiles + q_block;
@@ -1073,33 +1102,48 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
   const std::size_t h_tiles = std::size_t(h) * pm.tiles;
   const int tail_rem = pm.rows - (pm.tiles - 1) * tile;
 
+  int t0 = 0, t1 = 0;
   if (n_blocks > 0) {
-    const std::size_t b0 = h_tiles + my_keys[0];
-    copy_tile(pm.k + b0 * k_tile_slot_bytes, pm.v_t + b0 * k_tile_slot_bytes, 0);
+    t0 = int(my_keys[0]);
+    const std::size_t b_idx = h_tiles + t0;
+    copy_tile(pm.k + b_idx * k_tile_slot_bytes, pm.v_t + b_idx * k_tile_slot_bytes, 0);
   }
   commit_copies();
+  if constexpr (stages == 3) {
+    if (n_blocks > 1) {
+      t1 = int(my_keys[1]);
+      const std::size_t b_idx = h_tiles + t1;
+      copy_tile(pm.k + b_idx * k_tile_slot_bytes, pm.v_t + b_idx * k_tile_slot_bytes, 1);
+    }
+    commit_copies();
+  }
+  int slot = 0, next_slot = stages - 1;
 #pragma unroll 1
   for (int kb = 0; kb < n_blocks; ++kb) {
-    const int cur = kb & 1;
-    const int key_tile = my_keys[kb];
-    wait_copies<0>();
+    const int nxt_k = (kb + stages - 1 < n_blocks) ? int(my_keys[kb + stages - 1]) : 0;
+    wait_copies<stages - 2>();
     __syncthreads();
-    if (kb + 1 < n_blocks) {
-      const std::size_t b_next = h_tiles + my_keys[kb + 1];
-      copy_tile(pm.k + b_next * k_tile_slot_bytes, pm.v_t + b_next * k_tile_slot_bytes, cur ^ 1);
+    if (kb + stages - 1 < n_blocks) {
+      const std::size_t b_idx = h_tiles + nxt_k;
+      copy_tile(pm.k + b_idx * k_tile_slot_bytes, pm.v_t + b_idx * k_tile_slot_bytes, next_slot);
     }
     commit_copies();
 
-    const std::uint32_t sbase = base + cur * stage_bytes;
-    const unsigned char* sc_ptr = smem + cur * stage_bytes + k_k_bytes + T::v_bytes;
-    const auto* ks0 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
-    const auto* ks1 = ks0 + tile;
-    const auto* vsf = reinterpret_cast<const std::uint32_t*>(sc_ptr + 512);
+    const int key_tile = t0;
+    if constexpr (stages == 3) {
+      t0 = t1;
+      t1 = nxt_k;
+    } else {
+      t0 = nxt_k;
+    }
+    const std::uint32_t sbase = base + slot * stage_bytes;
+    const unsigned char* sc_ptr = smem + slot * stage_bytes + k_k_bytes + T::v_bytes;
+    const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
+    const auto* vsf4 = reinterpret_cast<const uint4*>(sc_ptr + 512);
+    const float k_s2 = *reinterpret_cast<const float*>(sc_ptr + 512 + T::vs_bytes);
 
     float p[8][4];
-    tile_qk_fp4_scores(sbase, ks0, ks1, qa, sfa, lane, p);
-    const float k_s2 = __ldg(reinterpret_cast<const float*>(
-        pm.k + (h_tiles + key_tile) * k_tile_slot_bytes + k_ks2_off));
+    tile_qk_fp4_scores(sbase, ks4, qa, sfa, lane, p);
     float q_eff[2] = {qsc[0] * k_s2, qsc[1] * k_s2};
     if (key_tile == pm.tiles - 1 && tail_rem < tile) {
 #pragma unroll
@@ -1116,7 +1160,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     }
     bool has[2] = {true, true};
     if constexpr (PvMode == Fp4PvMode::fp4) {
-      tile_softmax_pv_fp4_mode<false>(p, q_eff, has, sbase + k_k_bytes, vsf, lane, pm.pv_tau, m_r, l_r, o_acc);
+      tile_softmax_pv_fp4_mode<false>(p, q_eff, has, sbase + k_k_bytes, vsf4, lane, pm.pv_tau, m_r, l_r, o_acc);
     } else {
       float bmax[2] = {k_neg, k_neg};
 #pragma unroll
@@ -1125,6 +1169,13 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
         bmax[1] = fmaxf(bmax[1], fmaxf(p[nt][2], p[nt][3]));
       }
       tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+    }
+    if constexpr (stages == 2) {
+      slot ^= 1;
+      next_slot ^= 1;
+    } else {
+      slot = (slot + 1 == stages) ? 0 : (slot + 1);
+      next_slot = (next_slot + 1 == stages) ? 0 : (next_slot + 1);
     }
   }
 
@@ -1143,9 +1194,9 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
   int cur = 0;
 #pragma unroll 1
   while (group < groups) {
+    const int n_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
     wait_copies<0>();
     __syncthreads();
-    const int n_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
     if (n_group < groups) {
       copy_tile(pm.summary_k + (h_groups + n_group) * k_tile_slot_bytes,
                 pm.summary_v + (h_groups + n_group) * k_tile_slot_bytes, cur ^ 1);
@@ -1158,14 +1209,12 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
         __shfl_sync(0xffffffffu, (lane == 0 && sum_base + 32 < pm.tiles) ? my_bits[word + 1] : 0u, 0);
     const std::uint32_t sbase = base + cur * stage_bytes;
     const unsigned char* sc_ptr = smem + cur * stage_bytes + k_k_bytes + T::v_bytes;
-    const auto* ks0 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
-    const auto* ks1 = ks0 + tile;
-    const auto* vsf = reinterpret_cast<const std::uint32_t*>(sc_ptr + 512);
+    const auto* ks4 = reinterpret_cast<const uint4*>(sc_ptr);
+    const auto* vsf4 = reinterpret_cast<const uint4*>(sc_ptr + 512);
 
     float p[8][4];
-    tile_qk_fp4_scores(sbase, ks0, ks1, qa, sfa, lane, p);
-    const float k_s2 = __ldg(reinterpret_cast<const float*>(
-        pm.summary_k + (h_groups + group) * k_tile_slot_bytes + k_ks2_off));
+    tile_qk_fp4_scores(sbase, ks4, qa, sfa, lane, p);
+    const float k_s2 = *reinterpret_cast<const float*>(sc_ptr + 512 + T::vs_bytes);
     const float qs0 = qsc[0] * k_s2, qs1 = qsc[1] * k_s2;
     const float2* sum_sc = pm.summary_scale + std::size_t(h) * pm.padded + sum_base;
     float bmax[2] = {k_neg, k_neg};
@@ -1189,7 +1238,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     }
     const float q_one[2] = {1.f, 1.f};
     if constexpr (PvMode == Fp4PvMode::fp4) {
-      tile_softmax_pv_fp4_mode<true>(p, q_one, has, sbase + k_k_bytes, vsf, lane, pm.pv_tau, m_r, l_r, o_acc);
+      tile_softmax_pv_fp4_mode<true>(p, q_one, has, sbase + k_k_bytes, vsf4, lane, pm.pv_tau, m_r, l_r, o_acc);
     } else {
       tile_softmax_pv_fp8_mode<true>(p, q_one, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
     }
@@ -1279,8 +1328,7 @@ __global__ void __launch_bounds__(k_gather_threads)
     const std::uint16_t q4 = (logical < len) ? fp4::quantize_row_128(x, k_s2, sf0, sf1) : 0u;
     fp4::store_row_64(dst_u8 + slot * fp4::k_row_bytes, q4, lane);
     if (lane == 0) {
-      ks_dst[slot] = (logical < len) ? sf0 : 0u;
-      ks_dst[tile + slot] = (logical < len) ? sf1 : 0u;
+      store_ks_packed(ks_dst, slot, (logical < len) ? sf0 : 0u, (logical < len) ? sf1 : 0u);
       if constexpr (IsSummary) sc_p[slot] = make_float2(0.f, slm_s[logical]);
     }
   }
@@ -1293,7 +1341,8 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
   if (dense_rows > 0) {
     const int sms = ptx::device_sm_count();
     constexpr int mb4 = 3;
-    constexpr int stage_bytes = k_k_bytes + T::v_bytes + 512 + T::vs_bytes;
+    constexpr int stages = T::stages;
+    constexpr int stage_bytes = T::stage_bytes;
     auto wave_eff = [&](int d_warps, int mb) {
       const int ctas = div_up(dense_rows, d_warps * 16) * dims.heads;
       const int cap = sms * mb;
@@ -1303,14 +1352,14 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
       const bool use_w4 = wave_eff(4, mb4) > wave_eff(12, 1) * 1.04;
       if (use_w4) {
         constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>>(dense_smem);
+        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>, true>(dense_smem);
         exact_dense_fp4_kernel<PvMode, 4, mb4>
             <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
       } else {
         constexpr int q_smem = 12 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 12, 1>>(dense_smem);
+        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 12, 1>, true>(dense_smem);
         exact_dense_fp4_kernel<PvMode, 12, 1>
             <<<dim3(div_up(dense_rows, 12 * 16), dims.heads), 12 * 32, dense_smem, stream>>>(pm);
       }
@@ -1318,14 +1367,14 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
       const bool use_w4 = wave_eff(4, mb4) > wave_eff(8, 2) * 1.08;
       if (use_w4) {
         constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>>(dense_smem);
+        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>, true>(dense_smem);
         exact_dense_fp4_kernel<PvMode, 4, mb4>
             <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
       } else {
         constexpr int q_smem = 8 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 8, 2>>(dense_smem);
+        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 8, 2>, true>(dense_smem);
         exact_dense_fp4_kernel<PvMode, 8, 2>
             <<<dim3(div_up(dense_rows, 8 * 16), dims.heads), 8 * 32, dense_smem, stream>>>(pm);
       }
@@ -1333,6 +1382,7 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
     CUDA_CHECK(cudaGetLastError());
   }
   if (dims.sink_first > 0) {
+    ptx::configure_smem<exact_sparse_fp4_kernel<PvMode, 3>, true>(0);
     exact_sparse_fp4_kernel<PvMode, 3><<<dim3(dims.sink_first, dims.heads), k_exact_threads, 0, stream>>>(pm);
     CUDA_CHECK(cudaGetLastError());
   }

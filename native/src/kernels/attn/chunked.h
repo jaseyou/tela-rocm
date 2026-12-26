@@ -69,11 +69,17 @@ void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv
 void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream,
                           int out_heads = 0);
 
+enum class SparkMode : std::uint8_t {
+  odd_direct,
+  even_lagged,
+  cold_reblock,
+  cold_cached_perm,
+};
+
 struct SparkCtx {
   Path path = Path::mma_fp8;
   bool is_fp8_v = false;
-  bool odd_cached = false;
-  bool has_lagged = false;
+  SparkMode mode = SparkMode::cold_reblock;
   int total_heads = 0;
   int head_offset = 0;
   spark::Dims dims{};
@@ -94,6 +100,7 @@ struct SparkCtx {
   __nv_bfloat16* q_samples_bf16 = nullptr;
   std::int8_t* k_eng = nullptr;
   std::int8_t* v_eng = nullptr;
+  __nv_bfloat16* v_bf16 = nullptr;
   const __nv_bfloat16* q_norm = nullptr;
   const __nv_bfloat16* k_norm = nullptr;
   const __nv_bfloat16* rope = nullptr;

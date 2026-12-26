@@ -11,13 +11,13 @@ constexpr int kRank32 = 32;
 constexpr std::size_t kMainSmem = sizeof(SmemMain) < 32768 ? 32768 : sizeof(SmemMain);
 constexpr std::size_t kSwiGLUBaseSmem = kMainSmem + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
-static_assert(sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
+static_assert(sizeof(SwiGLUBranch) * k_max_swiglu_branches <= 128 &&
               kSwiGLUSmem == k_swiglu_quant_smem_bytes && kSwiGLUSmem <= 65536);
 #else
 constexpr std::size_t kMainSmem = sizeof(SmemMain);
 constexpr std::size_t kSwiGLUBaseSmem = kMainSmem + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
-static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
+static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * k_max_swiglu_branches <= 128 &&
               kSwiGLUSmem == k_swiglu_quant_smem_bytes && kSwiGLUSmem <= 101376);
 #endif
 
@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
     if (threadIdx.x == 0) {
       auto* sb = reinterpret_cast<SwiGLUBranch*>(smem_raw + kSwiGLUBaseSmem);
 #pragma unroll
-      for (int bi = 0; bi < kMaxSwiGLUBranches; ++bi) sb[bi] = a.branches[bi];
+      for (int bi = 0; bi < k_max_swiglu_branches; ++bi) sb[bi] = a.branches[bi];
     }
     __syncthreads();
   }

@@ -31,7 +31,7 @@ tela render \
 - **Silent guide video?** Pass `--audio generate` (synthesize new audio) or `--audio none` (mute). `--audio forced` fails fast on silent guides outside `--remake`.
 - **External audio track?** Pass `--audio /abs/voice.wav` (or `--ref /abs/voice.wav` for a single voice reference).
 - **Prompt-only semantic ref (`:prompt`):** Append `:prompt` to any image or video `--ref` (e.g. `--ref mood.jpg:prompt` or `--ref clip.mp4:0.23mp:prompt`, order-independent with size/`:w<spec>`) to feed `<Picture K>`/`<Video K>` to Qwen3-VL while skipping its VAE encode and DiT reference rows (rejected on standalone audio, `tela refmod`, `--remake`, and pinned `--pins` slots).
-- **Optional CodecOPSD token pruning (faster long guides):** Add `--ref-tokens codec --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref` (requires `codec_gazer=ok` in `tela doctor`; stops upfront without its `:ref` LoRA, which runs as a runtime reference-row branch on INT8, INT4, and NVFP4 checkpoints). Default drops 70% of redundant video ref tokens (`codec:0.70`); disable VLM-side drop with `--ref-vlm-drop off`.
+- **Optional CodecOPSD token pruning (faster long guides):** Add `--ref-tokens codec --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref` (requires `codec_gazer=on` in `tela doctor`; stops upfront without its `:ref` LoRA, which runs as a runtime reference-row branch on INT8, INT4, and NVFP4 checkpoints). Default drops 70% of redundant video ref tokens (`codec:0.70`); disable VLM-side drop with `--ref-vlm-drop off`.
 
 ### 2. `Viggle Remake` Sheet Swap & Partial `--pins`
 
@@ -48,7 +48,7 @@ tela render --preset viggle-remake \
 tela render --preset viggle-remake \
   --checkpoint viggle-remake-swap-int4.safetensors \
   --ref /abs/source.mp4 --ref /abs/sheet.png --ref /abs/frame0.png --pins none,0 \
-  --frames 107 --seed 0 --prompt @/abs/remake_pin_prompt.txt -o /abs/remake_pin.mp4
+  --frames 107 --seed 42 --prompt @/abs/remake_pin_prompt.txt -o /abs/remake_pin.mp4
 ```
 
 - `--pins` takes one entry per **raw** `--ref` image in CLI order (does **not** count `--refmod` entries). Use `none`, `off`, `-`, or `x` to leave a raw image unpinned; omit `--pins` entirely rather than passing all `none`.
@@ -128,7 +128,7 @@ tela render \
   - Video `--ref` size MUST be `:Xmp` (never `:WxH`; `Ref2VA` defaults guide feed to `0.23mp`, keeping tight lip-sync while saving tokens).
   - Image `--ref` accepts `:WxH` or `:Xmp` — both set a pixel-area cap and scale **down only** while preserving the image's exact aspect ratio (never upscaling or cropping). Omitting `:size` on a raw image ref scales down to match output pixel area in `Ref2VA` (identical to `:0.92mp` when `--size` is `0.92mp`), or matches the output short edge in `viggle-remake`. Audio refs reject both `:size` and `:w<spec>`.
 - **Guide length, FPS, omitted `--frames` & audio trim:** All guide videos resample to 24 fps. Omitting `--frames` inherits `<Video 1>` clipped **down** to `17k + 5` (e.g., 5.0 s / 120 f → `107 f`), and `--audio forced` trims `<Audio 1>` cleanly to the rendered frame count (`4.46 s`). Explicit `--frames > 1` rounds **up** (`120` → `124`). If `<Video 1>` is shorter than `--frames`, `Viggle Remake` **fails fast**, whereas standard `Ref2VA` clips the guide ref down to `17k + 5` (so the final tail frames extend past the guide). Longer guides trim cleanly to `--frames` in both modes.
-- **`Viggle Remake` hard checks & silent guides:** Requires **exactly 1** guide video, **at least 1** `--ref` image or visual `--refmod`, explicit `--checkpoint`, and `--frames >= 5`. Rejects `--first-frame`/`--last-frame` (use `--pins`). Unlike `Ref2VA`, `--remake` cleanly produces silent target audio if the source clip has no audio track (use `Ref2VA` when generating new speech with `--audio generate`).
+- **`Viggle Remake` hard checks & silent guides:** Requires **exactly 1** guide video, **at least 1** `--ref` image or visual `--refmod`, explicit `--checkpoint`, and `--frames >= 5`. Combines with `--pins` and non-colliding `--first-frame`/`--last-frame`. Unlike `Ref2VA`, `--remake` cleanly produces silent target audio if the source clip has no audio track (use `Ref2VA` when generating new speech with `--audio generate`).
 - **Alternative samplers on `Ref2VA`:** Multistep solvers like `--sampler er_sde` work with both Pika 6-step LoRA (same Pika `--knots`) and 25-step base (`--steps 25 --shift 6/3`) in single-pass or `--window-blend pin` (never with `average`/`warmup`).
 - **Batch `--guides list.txt` rejects `--ref <video>` (or `--guide`).**
 - **Multi-video (`>= 2` `--ref <video>`) rejects `--ref-tokens pcrg` and `--ref-mask`.** Use `--ref-tokens full` or `--ref-tokens codec` (with its `:ref` LoRA).

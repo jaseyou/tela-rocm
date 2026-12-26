@@ -1,10 +1,10 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "nvfp4_oracle.h"
-#include "test_gpu_utils.h"
+#include "common/nvfp4_oracle.h"
+#include "common/gpu_support.h"
 
 #include <cmath>
 #include <cstdio>
@@ -171,10 +171,10 @@ void test_safetensors_e2e() {
   struct Proj { const char* name; int r, c; double scale; bool pre; };
   for (int l = 0; l < 2; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
-    for (const auto [suf, dim] : std::initializer_list<std::pair<const char*, int>>{
+    for (const auto& [suf, dim] : std::initializer_list<std::pair<const char*, int>>{
              {"input_layernorm.weight", 256}, {"post_attention_layernorm.weight", 256}, {"self_attn.q_norm.weight", 128}, {"self_attn.k_norm.weight", 128}})
       for (auto* v : {&nv_v, &bf_v}) push(*v, p + suf, Dtype::bf16, {dim}, ones.data(), sz(dim) * 2);
-    for (const Proj pr : std::initializer_list<Proj>{
+    for (const Proj& pr : std::initializer_list<Proj>{
              {"self_attn.q_proj", 512, 256, 0.30, false}, {"self_attn.k_proj", 256, 256, 0.11, false},
              {"self_attn.v_proj", 256, 256, 0.21, false}, {"self_attn.o_proj", 256, 512, 0.16, true},
              {"mlp.gate_proj", 512, 256, 0.28, false},    {"mlp.up_proj", 512, 256, 0.09, false},
@@ -230,7 +230,7 @@ void test_safetensors_e2e() {
     struct BudgetReset {
       ~BudgetReset() noexcept { os::clear_host_ram_budget_bytes(); }
     } reset_budget;
-    os::set_host_ram_budget_bytes(1);
+    os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
     std::vector<__nv_bfloat16> spill_out;
     {
       auto enc = te::open(p_nv, tok, {.precision = prec, .allow_pin = false, .load_vision = false, .spill_dir = spill_dir});

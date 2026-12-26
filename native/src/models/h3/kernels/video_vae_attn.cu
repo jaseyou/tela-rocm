@@ -28,10 +28,8 @@ __device__ __forceinline__ int attn_orig_k(int slot) {
 }
 
 struct DecAttnBufs {
-  std::int8_t* q_i8;
   std::int8_t* k_i8;
   std::uint8_t* vt_q;
-  float* q_scale;
   float* k_scale;
   float* v_scale;
   int num_tiles, s_pad;
@@ -48,10 +46,8 @@ DecAttnBufs carve_dec_attn(void* mem, int B, int S) {
     return ptr;
   };
   DecAttnBufs b{};
-  b.q_i8 = static_cast<std::int8_t*>(take(bh * s_pad * k_dec_head_dim));
   b.k_i8 = static_cast<std::int8_t*>(take(bh * s_pad * k_dec_head_dim));
   b.vt_q = static_cast<std::uint8_t*>(take(bh * s_pad * k_dec_head_dim));
-  b.q_scale = static_cast<float*>(take(bh * s_pad * sizeof(float)));
   b.k_scale = static_cast<float*>(take(bh * num_tiles * sizeof(float)));
   b.v_scale = static_cast<float*>(take(bh * num_tiles * k_dec_head_dim * sizeof(float)));
   b.num_tiles = num_tiles;
@@ -67,13 +63,10 @@ __device__ __forceinline__ std::uint16_t pack_s8x2(float a, float b) {
 
 template <bool IsFp8>
 __global__ void __launch_bounds__(256)
-prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __restrict__ rope, int S,
-                             DecAttnBufs bufs) {
+prepare_kv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __restrict__ rope, int S,
+                            DecAttnBufs bufs) {
   __shared__ __align__(16) __nv_bfloat16 sm_k[64][68];
-  __shared__ __align__(16) union {
-    __nv_bfloat16 bf16[64][68];
-    std::uint8_t u8[64][68];
-  } sm_v;
+  __shared__ __align__(16) std::conditional_t<IsFp8, std::uint8_t, __nv_bfloat16> sm_v[64][68];
   __shared__ __align__(16) std::uint8_t sm_out[64][64];
   __shared__ float warp_max[8];
 
@@ -81,7 +74,6 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   const int b = bh / k_dec_heads, h = bh % k_dec_heads;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int tile_row0 = tile_id * k_attn_tile;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   const int partner = lane < 12 ? (lane + 12) : (lane < 24 ? (lane - 12) : lane);
   const float rope_sgn = lane < 12 ? -1.f : 1.f;
   const int rope_pair0 = (lane < 12 ? lane : (lane - 12)) * 2;
@@ -96,7 +88,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
       const __nv_bfloat16* row_base = qkv + std::size_t(row) * k_dec_qkv_dim + std::size_t(h) * (3 * k_dec_head_dim);
       float2 cs0 = make_float2(1.f, 0.f), cs1 = make_float2(1.f, 0.f);
       if (lane < 24) {
-        const float4 cs = *reinterpret_cast<const float4*>(rope + std::size_t(r_seg) * k_dec_rope_pairs + rope_pair0);
+        const float4 cs = __ldg(reinterpret_cast<const float4*>(rope + std::size_t(r_seg) * k_dec_rope_pairs + rope_pair0));
         cs0 = make_float2(cs.x, cs.y);
         cs1 = make_float2(cs.z, cs.w);
       }
@@ -104,10 +96,10 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
       const __nv_bfloat162 v2 = reinterpret_cast<const __nv_bfloat162*>(row_base + 2 * k_dec_head_dim)[lane];
       if constexpr (IsFp8) {
         const float2 vf = __bfloat1622float2(v2);
-        *reinterpret_cast<std::uint16_t*>(&sm_v.u8[r_loc][2 * lane]) =
+        *reinterpret_cast<std::uint16_t*>(&sm_v[r_loc][2 * lane]) =
             ptx::pack_e4m3x2(vf.x * k_fp8_v_inv_scale, vf.y * k_fp8_v_inv_scale);
       } else {
-        *reinterpret_cast<__nv_bfloat162*>(&sm_v.bf16[r_loc][2 * lane]) = v2;
+        *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) = v2;
       }
 
       const float2 kf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(row_base + k_dec_head_dim)[lane]);
@@ -124,31 +116,10 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
       }
       *reinterpret_cast<__nv_bfloat162*>(&sm_k[r_loc][2 * lane]) = __floats2bfloat162_rn(k0, k1);
       w_kmax = fmaxf(w_kmax, fmaxf(fabsf(k0), fabsf(k1)));
-
-      const float2 qf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(row_base)[lane]);
-      float qss = qf.x * qf.x + qf.y * qf.y;
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) qss += __shfl_xor_sync(k_all_lanes, qss, off);
-      const float qinv = rsqrtf(qss * (1.f / 64.f) + k_dec_eps);
-      float q0 = qf.x * qinv, q1 = qf.y * qinv;
-      const float qp0 = __shfl_sync(k_all_lanes, q0, partner);
-      const float qp1 = __shfl_sync(k_all_lanes, q1, partner);
-      if (lane < 24) {
-        q0 = fmaf(q0, cs0.x, rope_sgn * qp0 * cs0.y);
-        q1 = fmaf(q1, cs1.x, rope_sgn * qp1 * cs1.y);
-      }
-      float peak = fmaxf(fabsf(q0), fabsf(q1));
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
-      const float top = fmaxf(peak, 1e-30f), inv_q = 127.f / top;
-      *reinterpret_cast<std::uint16_t*>(&sm_out[r_loc][2 * lane]) = pack_s8x2(q0 * inv_q, q1 * inv_q);
-      if (lane == 0) bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] = top * (1.f / 127.f);
     } else {
-      *reinterpret_cast<std::uint16_t*>(&sm_out[r_loc][2 * lane]) = 0;
-      if (lane == 0) bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] = 0.f;
       *reinterpret_cast<__nv_bfloat162*>(&sm_k[r_loc][2 * lane]) = __floats2bfloat162_rn(0.f, 0.f);
-      if constexpr (IsFp8) *reinterpret_cast<std::uint16_t*>(&sm_v.u8[r_loc][2 * lane]) = 0;
-      else *reinterpret_cast<__nv_bfloat162*>(&sm_v.bf16[r_loc][2 * lane]) = __floats2bfloat162_rn(0.f, 0.f);
+      if constexpr (IsFp8) *reinterpret_cast<std::uint16_t*>(&sm_v[r_loc][2 * lane]) = 0;
+      else *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) = __floats2bfloat162_rn(0.f, 0.f);
     }
   }
 #pragma unroll
@@ -156,17 +127,11 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   if (lane == 0) warp_max[warp] = w_kmax;
   __syncthreads();
 
-  {
-    auto* q_tile = reinterpret_cast<uint4*>(bufs.q_i8 + (std::size_t(bh) * bufs.s_pad + tile_row0) * k_dec_head_dim);
-    l2::st16<l2::Evict::first>(q_tile + tid, reinterpret_cast<const uint4*>(sm_out)[tid], pol);
-  }
-
   float tile_kmax = warp_max[0];
 #pragma unroll
   for (int w = 1; w < 8; ++w) tile_kmax = fmaxf(tile_kmax, warp_max[w]);
   const float k_top = fmaxf(tile_kmax, 1e-30f), inv_k = 127.f / k_top;
   if (tid == 0) bufs.k_scale[std::size_t(bh) * bufs.num_tiles + tile_id] = k_top * (1.f / 127.f);
-  __syncthreads();
 
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -177,7 +142,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   __syncthreads();
   {
     auto* k_tile = reinterpret_cast<uint4*>(bufs.k_i8 + (std::size_t(bh) * bufs.s_pad + tile_row0) * k_dec_head_dim);
-    l2::st16<l2::Evict::first>(k_tile + tid, reinterpret_cast<const uint4*>(sm_out)[tid], pol);
+    k_tile[tid] = reinterpret_cast<const uint4*>(sm_out)[tid];
   }
   __syncthreads();
 
@@ -187,10 +152,10 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   for (int i = 0; i < 8; ++i) {
     const int d = warp * 8 + i;
     if constexpr (IsFp8) {
-      const std::uint16_t p = std::uint16_t(sm_v.u8[k0][d]) | (std::uint16_t(sm_v.u8[k1][d]) << 8);
+      const std::uint16_t p = std::uint16_t(sm_v[k0][d]) | (std::uint16_t(sm_v[k1][d]) << 8);
       *reinterpret_cast<std::uint16_t*>(&sm_out[d][2 * lane]) = p;
     } else {
-      const float v0 = __bfloat162float(sm_v.bf16[k0][d]), v1 = __bfloat162float(sm_v.bf16[k1][d]);
+      const float v0 = __bfloat162float(sm_v[k0][d]), v1 = __bfloat162float(sm_v[k1][d]);
       float peak = fmaxf(fabsf(v0), fabsf(v1));
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
@@ -202,7 +167,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   __syncthreads();
   {
     auto* vt_tile = reinterpret_cast<uint4*>(bufs.vt_q + vt_tile_base * k_attn_tile);
-    l2::st16<l2::Evict::first>(vt_tile + tid, reinterpret_cast<const uint4*>(sm_out)[tid], pol);
+    vt_tile[tid] = reinterpret_cast<const uint4*>(sm_out)[tid];
   }
   tela::kernels::pdl_launch_dependents();
 }
@@ -212,15 +177,14 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
 // arch spill-free and measured 0.5% slower on sm_89 (0.387 ms vs 0.385 ms, S=4096).
 template <bool IsFp8, bool OutputBf16>
 __global__ void __launch_bounds__(IsFp8 ? 128 : 256, IsFp8 ? 3 : 2)
-attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
-                        int s_out_stride, __nv_bfloat16* __restrict__ bf16_out) {
+attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __restrict__ rope, DecAttnBufs bufs, int S,
+                        std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out, int s_out_stride,
+                        __nv_bfloat16* __restrict__ bf16_out) {
   constexpr int kWarps = IsFp8 ? 4 : 8, kThreads = kWarps * 32, kBr = kWarps * 16;
-  constexpr int kStages = 3;
+  constexpr int kStages = IsFp8 ? 2 : 3;
   constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
-  __shared__ float vs_smem[IsFp8 ? 1 : kStages][IsFp8 ? 1 : k_dec_head_dim];
-
-  tela::kernels::pdl_wait();
+  __shared__ float vs_smem[IsFp8 ? 1 : kStages * k_dec_head_dim];
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   if constexpr (!IsFp8) {
@@ -229,26 +193,87 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   }
 #endif
 
-  const int q_block = blockIdx.x, bh = blockIdx.y;
+  const int q_block = blockIdx.x, bh = int(gridDim.y) - 1 - int(blockIdx.y);
   const int b = bh / k_dec_heads, h = bh % k_dec_heads;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int q_row0 = q_block * kBr + warp * 16;
   if (q_block * kBr >= S) return;
 
   const std::uint32_t smem_base = ptx::to_smem(kv_smem);
-  const std::int8_t* q_head = bufs.q_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
-  constexpr int kQChunks = kBr * (k_dec_head_dim / 16);
+  {
+    constexpr int kQRawOff = 8192;
+    static_assert(kBr * k_dec_head_dim <= kQRawOff);
+    static_assert(kQRawOff + kBr * k_dec_head_dim * sizeof(__nv_bfloat16) <= sizeof(kv_smem));
+    static_assert(IsFp8 ? (kBr * k_dec_head_dim + kBr * sizeof(float) <= kQRawOff) : (kBr <= kStages * k_dec_head_dim));
+    const __nv_bfloat16* q_head_base =
+        qkv + std::size_t(b) * S * k_dec_qkv_dim + std::size_t(h) * (3 * k_dec_head_dim);
+    constexpr int kQRawChunks = kBr * 8;
 #pragma unroll
-  for (int idx = tid; idx < kQChunks; idx += kThreads) {
-    const int r = idx >> 2, c = idx & 3;
-    const int g_r = q_block * kBr + r;
-    const std::uint32_t dst_off = smem_base + ptx::swizzle64(r, c);
-    if (g_r < bufs.s_pad) ptx::cp_async16(dst_off, q_head + std::size_t(g_r) * k_dec_head_dim + c * 16);
-    else *reinterpret_cast<uint4*>(kv_smem + ptx::swizzle64(r, c)) = make_uint4(0, 0, 0, 0);
+    for (int idx = tid; idx < kQRawChunks; idx += kThreads) {
+      const int r = idx >> 3, c = idx & 7;
+      const int g_r = q_block * kBr + r;
+      const bool valid = g_r < S;
+      const __nv_bfloat16* src = valid ? (q_head_base + std::size_t(g_r) * k_dec_qkv_dim + c * 8) : q_head_base;
+      ptx::cp_async16_z(smem_base + kQRawOff + std::uint32_t(r * 128 + c * 16), src, valid ? 16 : 0);
+    }
+    ptx::cp_commit();
+    ptx::cp_wait<0>();
+    __syncthreads();
+
+    const int partner = lane < 12 ? (lane + 12) : (lane < 24 ? (lane - 12) : lane);
+    const float rope_sgn = lane < 12 ? -1.f : 1.f;
+    const int rope_pair0 = (lane < 12 ? lane : (lane - 12)) * 2;
+    const auto* q_raw = reinterpret_cast<const __nv_bfloat162*>(kv_smem + kQRawOff);
+    float* q_sc_smem = IsFp8 ? reinterpret_cast<float*>(kv_smem + 4096) : vs_smem;
+#pragma unroll 1
+    for (int i = 0; i < 16; i += 2) {
+      const int r0 = warp * 16 + i, r1 = r0 + 1;
+      const int s0 = q_row0 + i, s1 = s0 + 1;
+      const bool v0 = s0 < S, v1 = s1 < S;
+      float4 cs0 = make_float4(1.f, 0.f, 1.f, 0.f), cs1 = make_float4(1.f, 0.f, 1.f, 0.f);
+      if (lane < 24) {
+        if (v0) cs0 = *reinterpret_cast<const float4*>(rope + std::size_t(s0) * k_dec_rope_pairs + rope_pair0);
+        if (v1) cs1 = *reinterpret_cast<const float4*>(rope + std::size_t(s1) * k_dec_rope_pairs + rope_pair0);
+      }
+      const float2 f0 = v0 ? __bfloat1622float2(q_raw[r0 * 32 + lane]) : make_float2(0.f, 0.f);
+      const float2 f1 = v1 ? __bfloat1622float2(q_raw[r1 * 32 + lane]) : make_float2(0.f, 0.f);
+      float ss0 = f0.x * f0.x + f0.y * f0.y;
+      float ss1 = f1.x * f1.x + f1.y * f1.y;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        ss0 += __shfl_xor_sync(k_all_lanes, ss0, off);
+        ss1 += __shfl_xor_sync(k_all_lanes, ss1, off);
+      }
+      const float inv0 = rsqrtf(ss0 * (1.f / 64.f) + k_dec_eps);
+      const float inv1 = rsqrtf(ss1 * (1.f / 64.f) + k_dec_eps);
+      float q00 = f0.x * inv0, q01 = f0.y * inv0;
+      float q10 = f1.x * inv1, q11 = f1.y * inv1;
+      const float p00 = __shfl_sync(k_all_lanes, q00, partner), p01 = __shfl_sync(k_all_lanes, q01, partner);
+      const float p10 = __shfl_sync(k_all_lanes, q10, partner), p11 = __shfl_sync(k_all_lanes, q11, partner);
+      if (lane < 24) {
+        q00 = fmaf(q00, cs0.x, rope_sgn * p00 * cs0.y);
+        q01 = fmaf(q01, cs0.z, rope_sgn * p01 * cs0.w);
+        q10 = fmaf(q10, cs1.x, rope_sgn * p10 * cs1.y);
+        q11 = fmaf(q11, cs1.z, rope_sgn * p11 * cs1.w);
+      }
+      float pk0 = fmaxf(fabsf(q00), fabsf(q01)), pk1 = fmaxf(fabsf(q10), fabsf(q11));
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        pk0 = fmaxf(pk0, __shfl_xor_sync(k_all_lanes, pk0, off));
+        pk1 = fmaxf(pk1, __shfl_xor_sync(k_all_lanes, pk1, off));
+      }
+      const float top0 = fmaxf(pk0, 1e-30f), top1 = fmaxf(pk1, 1e-30f);
+      const std::uint32_t sw0 = ptx::swizzle64(r0, lane >> 3) + std::uint32_t((lane & 7) * 2);
+      const std::uint32_t sw1 = ptx::swizzle64(r1, lane >> 3) + std::uint32_t((lane & 7) * 2);
+      *reinterpret_cast<std::uint16_t*>(kv_smem + sw0) = v0 ? pack_s8x2(q00 * (127.f / top0), q01 * (127.f / top0)) : 0;
+      *reinterpret_cast<std::uint16_t*>(kv_smem + sw1) = v1 ? pack_s8x2(q10 * (127.f / top1), q11 * (127.f / top1)) : 0;
+      if (lane == 0) {
+        q_sc_smem[r0] = v0 ? (top0 * (1.f / 127.f) * k_dec_attn_scale_log2) : 0.f;
+        q_sc_smem[r1] = v1 ? (top1 * (1.f / 127.f) * k_dec_attn_scale_log2) : 0.f;
+      }
+    }
+    __syncwarp();
   }
-  ptx::cp_commit();
-  ptx::cp_wait<0>();
-  __syncthreads();
 
   std::uint32_t qa[2][4];
 #pragma unroll
@@ -256,12 +281,12 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
     const int r = warp * 16 + (lane & 15), c = kc * 2 + (lane >> 4);
     ptx::ldsm4(qa[kc], smem_base + ptx::swizzle64(r, c));
   }
-  __syncthreads();
-
-  const float* qsc_head = bufs.q_scale + std::size_t(bh) * bufs.s_pad;
+  const float* q_sc_smem = IsFp8 ? reinterpret_cast<const float*>(kv_smem + 4096) : vs_smem;
   const int r0_seg = q_row0 + (lane >> 2), r1_seg = r0_seg + 8;
-  const float q_sc0 = (r0_seg < S ? qsc_head[r0_seg] : 0.f) * k_dec_attn_scale_log2;
-  const float q_sc1 = (r1_seg < S ? qsc_head[r1_seg] : 0.f) * k_dec_attn_scale_log2;
+  const float q_sc0 = q_sc_smem[warp * 16 + (lane >> 2)];
+  const float q_sc1 = q_sc_smem[warp * 16 + (lane >> 2) + 8];
+  __syncthreads();
+  tela::kernels::pdl_wait();
 
   const std::int8_t* k_head = bufs.k_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
   const std::uint8_t* vt_head = bufs.vt_q + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
@@ -283,7 +308,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
       ptx::cp_async16(k_base + cp_off1, kp + (tid + 128) * 16);
       ptx::cp_async16(v_base + cp_off1, vp + (tid + 128) * 16);
     } else {
-      if (tid < k_dec_head_dim) vs_smem[stage][tid] = vsc_head[std::size_t(tile_idx) * k_dec_head_dim + tid];
+      if (tid < k_dec_head_dim) vs_smem[stage * k_dec_head_dim + tid] = vsc_head[std::size_t(tile_idx) * k_dec_head_dim + tid];
     }
     ptx::cp_commit();
   };
@@ -302,16 +327,18 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const int col_pair = (lane & 3) * 2;
   const int tail_valid = S - (n_tiles - 1) * k_attn_tile;
 
-  int stage = 0, next_stage = kStages - 1;
+  [[maybe_unused]] int stage = 0, next_stage = kStages - 1;
   for (int step = 0; step < n_tiles; ++step) {
+    const int cur_stage = (kStages == 2) ? (step & 1) : stage;
+    const int nxt_stage = (kStages == 2) ? (cur_stage ^ 1) : next_stage;
     ptx::cp_wait<kStages - 2>();
     __syncthreads();
-    if (step + kStages - 1 < n_tiles) load_stage(step + kStages - 1, next_stage);
+    if (step + kStages - 1 < n_tiles) load_stage(step + kStages - 1, nxt_stage);
     else ptx::cp_commit();
-    next_stage = (next_stage + 1 == kStages) ? 0 : (next_stage + 1);
+    if constexpr (kStages != 2) next_stage = (next_stage + 1 == kStages) ? 0 : (next_stage + 1);
 
     const int t = n_tiles - 1 - step;
-    const std::uint32_t k_smem = smem_base + stage * 2 * kTileBytes;
+    const std::uint32_t k_smem = smem_base + cur_stage * 2 * kTileBytes;
     const std::uint32_t v_smem = k_smem + kTileBytes;
     const float k_sc = ksc_head[t];
     const float sc0 = q_sc0 * k_sc, sc1 = q_sc1 * k_sc;
@@ -461,7 +488,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         int io[4] = {0, 0, 0, 0};
         ptx::mma_u8s8(io, a[0], vb[0], vb[1]);
         ptx::mma_u8s8(io, a[1], vb[2], vb[3]);
-        const float2 vs = *reinterpret_cast<const float2*>(&vs_smem[stage][nt * 8 + col_pair]);
+        const float2 vs = *reinterpret_cast<const float2*>(&vs_smem[cur_stage * k_dec_head_dim + nt * 8 + col_pair]);
         const float bx = -k_i2f_bias * vs.x, by = -k_i2f_bias * vs.y;
         o_f[nt][0] += fmaf(s32_to_f32_biased(io[0]), vs.x, bx);
         o_f[nt][1] += fmaf(s32_to_f32_biased(io[1]), vs.y, by);
@@ -469,7 +496,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         o_f[nt][3] += fmaf(s32_to_f32_biased(io[3]), vs.y, by);
       }
     }
-    stage = (stage + 1 == kStages) ? 0 : (stage + 1);
+    if constexpr (kStages != 2) stage = (stage + 1 == kStages) ? 0 : (stage + 1);
   }
   ptx::cp_wait<0>();
 
@@ -536,7 +563,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   }
 }
 
-#if defined(TELA_ROCM)
+#if 0 && defined(TELA_ROCM)
 // gfx12 采用 72B 行步距（18 bank，ds_load_b64 16 通道零 bank 冲突）；gfx11 采用 80B 行步距（16B 对齐）
 #if defined(__gfx1201__) || defined(__gfx1200__)
 constexpr int kRocmDecSmemStride = 72;
@@ -913,20 +940,12 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
   constexpr int kAttendBr = IsFp8 ? 64 : 128;
   constexpr int kAttendThreads = IsFp8 ? 128 : 256;
   const dim3 agrid(unsigned(div_up(S, kAttendBr)), unsigned(B * k_dec_heads));
-  prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
+  const bool use_pdl = tela::kernels::device_supports_pdl();
+  ptx::configure_smem<attend_dec_quant_kernel<IsFp8, OutputBf16>, true>(0);
+  prepare_kv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
-#if defined(TELA_ROCM)
-  if constexpr (!IsFp8 && OutputBf16) {
-    if (vae_is_gfx12_device()) {
-      attend_dec_quant_bf16_rocm_gfx12<<<agrid, 256, 0, stream>>>(bufs, S, bf16_out);
-      CUDA_CHECK(cudaGetLastError());
-      return;
-    }
-  }
-#endif
-  attend_dec_quant_kernel<IsFp8, OutputBf16><<<agrid, kAttendThreads, 0, stream>>>(
-      bufs, S, q_out, s_out, s_out_stride, bf16_out);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(tela::kernels::pdl_launch(attend_dec_quant_kernel<IsFp8, OutputBf16>, agrid, dim3(kAttendThreads), 0, stream,
+                                       use_pdl, qkv, rope, bufs, S, q_out, s_out, s_out_stride, bf16_out));
 }
 
 }
@@ -934,8 +953,7 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
 std::size_t dec_attn_workspace_bytes(int B, int S) {
   const int num_tiles = div_up(S, k_attn_tile), s_pad = num_tiles * k_attn_tile;
   const std::size_t bh = std::size_t(B) * k_dec_heads;
-  return round_up(bh * s_pad * k_dec_head_dim, std::size_t(128)) * 3 +
-         round_up(bh * s_pad * sizeof(float), std::size_t(128)) +
+  return round_up(bh * s_pad * k_dec_head_dim, std::size_t(128)) * 2 +
          round_up(bh * num_tiles * sizeof(float), std::size_t(128)) +
          round_up(bh * num_tiles * k_dec_head_dim * sizeof(float), std::size_t(128));
 }

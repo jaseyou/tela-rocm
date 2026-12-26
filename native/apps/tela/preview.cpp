@@ -3,6 +3,7 @@
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #endif
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -181,15 +182,30 @@ PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_r
   return {rows, cols};
 }
 
-void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out) {
+std::pair<int, int> fit_preview_pixels(int src_w, int src_h, int max_edge) {
+  if (src_w <= 0 || src_h <= 0 || max_edge <= 0) return {0, 0};
+  const int long_edge = std::max(src_w, src_h);
+  if (long_edge <= max_edge) return {src_w, src_h};
+  const double ratio = double(max_edge) / double(long_edge);
+  return {std::max(1, int(std::lround(double(src_w) * ratio))),
+          std::max(1, int(std::lround(double(src_h) * ratio)))};
+}
+
+bool project_latent_rgb(const float* z0, int channels, int video_h, int video_w, std::uint8_t* rgb_out) {
+  if (!z0 || !rgb_out || video_h <= 0 || video_w <= 0 || channels != k_latent_rgb_channels) return false;
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
   for (std::size_t idx = 0; idx < hw; ++idx) {
     for (int rgb = 0; rgb < 3; ++rgb) {
       float v = k_latent_to_rgb_bias[rgb];
-      for (int c = 0; c < 24; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
+      for (int c = 0; c < k_latent_rgb_channels; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
       rgb_out[idx * 3 + rgb] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
     }
   }
+  return true;
+}
+
+void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out) {
+  (void)project_latent_rgb(z0, k_latent_rgb_channels, video_h, video_w, rgb_out);
 }
 
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h) {
@@ -282,12 +298,7 @@ bool supports_kitty_graphics() {
 }
 
 std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale) {
-  const int max_edge = int(std::lround(256 * scale));
-  if (decoded_w <= 0 || decoded_h <= 0 || max_edge <= 0) return {0, 0};
-  const int long_edge = std::max(decoded_w, decoded_h);
-  if (long_edge <= max_edge) return {decoded_w, decoded_h};
-  const double ratio = double(max_edge) / double(long_edge);
-  return {std::max(1, int(std::lround(decoded_w * ratio))), std::max(1, int(std::lround(decoded_h * ratio)))};
+  return fit_preview_pixels(decoded_w, decoded_h, int(std::lround(256 * scale)));
 }
 
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows, std::uint32_t image_id) {
@@ -672,11 +683,10 @@ void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames) {
 }
 
 void PreviewHud::refresh_vram() {
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+  if (const auto info = cuda::try_device_vram_info()) {
     std::lock_guard<std::mutex> lock(mu_);
-    snap_.vram_used_bytes = total_b >= free_b ? total_b - free_b : 0;
-    snap_.vram_total_bytes = total_b;
+    snap_.vram_used_bytes = info->total_bytes >= info->free_bytes ? info->total_bytes - info->free_bytes : 0;
+    snap_.vram_total_bytes = info->total_bytes;
   }
 }
 

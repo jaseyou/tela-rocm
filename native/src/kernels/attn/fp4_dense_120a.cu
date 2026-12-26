@@ -462,21 +462,7 @@ __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const
   a[3] = exp_pack8(4, 2, q_eff[1], ref1, inv1_hi, sum1);
   l[0] += sum0;
   l[1] += sum1;
-
-  const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
-
-  const int sfb_l = sf_b_row(lane);
-#pragma unroll
-  for (int p = 0; p < 4; ++p) {
-    const uint4 sfb = vsf4[p * 8 + sfb_l];
-    const int ni0 = 2 * p, ni1 = ni0 + 1;
-    ldsm4(vb[1], v + v_off0 + std::uint32_t(ni1 * 16 * k_vt_row_bytes));
-    mma_nvfp4(o[2 * ni0], a, vb[0][0], vb[0][1], sfa_p, sfb.x);
-    mma_nvfp4(o[2 * ni0 + 1], a, vb[0][2], vb[0][3], sfa_p, sfb.y);
-    if (p + 1 < 4) ldsm4(vb[0], v + v_off0 + std::uint32_t((ni1 + 1) * 16 * k_vt_row_bytes));
-    mma_nvfp4(o[2 * ni1], a, vb[1][0], vb[1][1], sfa_p, sfb.z);
-    mma_nvfp4(o[2 * ni1 + 1], a, vb[1][2], vb[1][3], sfa_p, sfb.w);
-  }
+  accumulate_pv_fp4(a, vb, v, v_off0, vsf4, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o);
 }
 
 __device__ __forceinline__ void softmax_and_pv_fp8_o16(const float (&t)[8][4], const float (&q_eff)[2],
@@ -743,7 +729,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
-        const float k_s2 = __ldg(ks2_h + tile_idx);
+        const float k_s2 = ks2_h[tile_idx];
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll
@@ -789,7 +775,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
-        const float k_s2 = __ldg(ks2_h + tile_idx);
+        const float k_s2 = ks2_h[tile_idx];
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll

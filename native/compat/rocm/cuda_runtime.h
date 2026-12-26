@@ -98,6 +98,8 @@ inline hipError_t tela_cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t gra
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphExecUpdate hipGraphExecUpdate
 #define cudaGraphGetNodes hipGraphGetNodes
+#define cudaDeviceGraphMemTrim hipDeviceGraphMemTrim
+#define cudaErrorUnknown hipErrorUnknown
 
 // Memory management
 #define cudaMalloc hipMalloc
@@ -114,6 +116,7 @@ inline hipError_t tela_cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t gra
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostUnregister hipHostUnregister
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpyPeerAsync hipMemcpyPeerAsync

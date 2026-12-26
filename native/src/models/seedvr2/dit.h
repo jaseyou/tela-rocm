@@ -172,6 +172,7 @@ class SeedVr2Dit {
 
  private:
   void ensure_restored(cudaStream_t stream);
+  void ensure_scratch(std::size_t bytes);
   void prepare_windows(int t_lat, int h_lat, int w_lat, int txt_len, cudaStream_t stream);
   void stage_all_resident_mods(cudaStream_t stream);
   void run_body(const float* x_cthw_dev, const float* cond_cthw_dev, float* v_out_cthw_dev, const __nv_bfloat16* txt_src,
@@ -210,6 +211,7 @@ class SeedVr2Dit {
   WindowGpu win_even_{};
   WindowGpu win_odd_{};
   Arena scratch_;
+  model::PinnedStepStage step_stage_;
 
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
   bool host_pin_degraded_ = false;

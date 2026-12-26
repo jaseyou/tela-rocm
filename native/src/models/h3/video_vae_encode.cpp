@@ -2,6 +2,7 @@
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
 
+#include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -268,6 +269,12 @@ struct Encoder::Impl {
   mutable PinnedUploader uploader{"vae_enc_uploader", k_upload_slot_bytes};
   mutable std::unique_ptr<Pinned> pinned_out;
   mutable std::size_t pinned_out_bytes = 0;
+  mutable Arena dev_weights;
+  mutable bool dev_weights_valid = false;
+  mutable bool dev_weights_single = false;
+  mutable int dev_weights_device = -1;
+  mutable std::vector<DevConv> cached_convs;
+  mutable std::vector<DevNorm> cached_norms;
   std::size_t max_raw_conv_bytes = 0, norms_bytes = 0;
 
   __half* ensure_pinned_out(std::size_t bytes) const {
@@ -300,9 +307,8 @@ struct Encoder::Impl {
     return total;
   }
 
-  std::size_t measure_plan(const EncodePlan& p) const {
+  std::size_t measure_scratch(const EncodePlan& p) const {
     nn::Ctx c = nn::Ctx::measure();
-    c.alloc_ws(prepared_weights_bytes(p.single));
     {
       auto stage = c.scope();
       c.alloc_ws(max_raw_conv_bytes);
@@ -312,6 +318,10 @@ struct Encoder::Impl {
       carve_act(c, p, format_of(convs[block_conv1[0][0]]));
     }
     return c.total_bytes();
+  }
+
+  std::size_t measure_plan(const EncodePlan& p) const {
+    return prepared_weights_bytes(p.single) + measure_scratch(p);
   }
 
   EncodePlan select_plan(int count, int height, int width, std::size_t limit_bytes) const {
@@ -358,6 +368,37 @@ struct Encoder::Impl {
       dev_convs[i] = {w, fmt};
       off_bytes += round_up(conv::weight_bytes(fmt, s.k, t_out, s.r, s.s, c_pad), std::size_t(256));
     }
+  }
+
+  void ensure_prepared_weights(bool single_frame, nn::Ctx& c, cudaStream_t stream) const {
+    int cur_dev = 0;
+    CUDA_CHECK(cudaGetDevice(&cur_dev));
+    const std::size_t need_bytes = prepared_weights_bytes(single_frame);
+    if (dev_weights_valid && dev_weights_single == single_frame && dev_weights_device == cur_dev &&
+        dev_weights.capacity() >= need_bytes) {
+      return;
+    }
+    dev_weights_valid = false;
+    if (dev_weights_device != cur_dev) dev_weights.release();
+    if (dev_weights.capacity() < need_bytes) dev_weights.resize(need_bytes);
+    dev_weights_device = cur_dev;
+    auto stage = c.scope();
+    auto staging = c.alloc_ws(max_raw_conv_bytes);
+    prepare_device_weights(single_frame, dev_weights.at(0), static_cast<std::byte*>(staging.data),
+                           cached_convs, cached_norms, stream);
+    dev_weights_valid = true;
+    dev_weights_single = single_frame;
+  }
+
+  void release_gpu() const noexcept {
+    dev_weights.release();
+    dev_weights_valid = false;
+    dev_weights_device = -1;
+    cached_convs.clear();
+    cached_norms.clear();
+    pinned_out.reset();
+    pinned_out_bytes = 0;
+    uploader.release_gpu();
   }
 
   conv::Shape forward_batch(const std::vector<DevConv>& dc, const std::vector<DevNorm>& dn, const __half* x_in,
@@ -412,21 +453,21 @@ struct Encoder::Impl {
   std::vector<float> encode_impl(const void* src, int count, int height, int width, void* scratch,
                                  std::size_t scratch_bytes, cudaStream_t stream,
                                  std::vector<EncodeTap>* taps) const {
+    const std::size_t w_bytes = prepared_weights_bytes(count == 1);
     const std::size_t limit_bytes =
-        vram_budget_bytes > 0 ? std::min(vram_budget_bytes, scratch_bytes) : scratch_bytes;
+        vram_budget_bytes > 0 ? std::min(vram_budget_bytes, scratch_bytes + w_bytes) : (scratch_bytes + w_bytes);
     const EncodePlan p = select_plan(count, height, width, limit_bytes);
+    bool encode_ok = false;
+    ScopeGuard release_on_fail{[&] {
+      if (!encode_ok) release_gpu();
+    }};
     gpu::StreamSyncGuard stream_guard{stream};
+    PinnedUploader::DrainGuard drain_guard(uploader);
     nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
 
-    auto weights_ws = c.alloc_ws(prepared_weights_bytes(p.single));
-    std::vector<DevConv> dev_convs;
-    std::vector<DevNorm> dev_norms;
-    {
-      auto stage = c.scope();
-      auto staging = c.alloc_ws(max_raw_conv_bytes);
-      prepare_device_weights(p.single, static_cast<std::byte*>(weights_ws.data),
-                             static_cast<std::byte*>(staging.data), dev_convs, dev_norms, stream);
-    }
+    ensure_prepared_weights(p.single, c, stream);
+    const std::vector<DevConv>& dev_convs = cached_convs;
+    const std::vector<DevNorm>& dev_norms = cached_norms;
 
     auto act_scope = c.scope();
     const EncodeAct act = carve_act(c, p, format_of(convs[block_conv1[0][0]]));
@@ -488,6 +529,7 @@ struct Encoder::Impl {
     }
     uploader.drain();
     stream_guard.dismiss();
+    encode_ok = true;
     return latent;
   }
 };
@@ -568,14 +610,19 @@ std::unique_ptr<Encoder> Encoder::load(const std::filesystem::path& checkpoint, 
 Encoder::~Encoder() = default;
 
 void Encoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+void Encoder::release_gpu() const noexcept { impl_->release_gpu(); }
 
 int Encoder::latent_frames(int frames) {
   if (frames <= 0) throw std::invalid_argument("vae encoder: frame count must be positive");
   return frames == 1 ? 1 : (div_up(frames, k_clip_length) * 5 - k_token_drop);
 }
 
+std::size_t Encoder::weights_bytes(int frames) const {
+  return impl_->prepared_weights_bytes(frames == 1);
+}
+
 std::size_t Encoder::scratch_bytes(int frames, int height, int width) const {
-  return impl_->measure_plan(impl_->select_plan(frames, height, width, impl_->vram_budget_bytes));
+  return impl_->measure_scratch(impl_->select_plan(frames, height, width, impl_->vram_budget_bytes));
 }
 
 std::vector<float> Encoder::encode(const std::uint8_t* frames, int count, int height, int width, void* scratch,

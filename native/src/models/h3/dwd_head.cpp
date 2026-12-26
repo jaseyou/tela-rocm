@@ -149,7 +149,7 @@ DwdGeometry build_geometry(int t_dim, int h_dim, int w_dim) {
 }
 
 bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
-  if (!st.has(prefix + ".comfy_quant")) return false;
+  if (!quant::has_comfy_quant(st, prefix)) return false;
   const TensorView& w = st.at(prefix + ".weight");
   if (w.dtype != Dtype::i8) return false;
   const int cols = (w.shape.size() >= 2) ? static_cast<int>(w.shape[1]) : 0;

@@ -96,7 +96,7 @@ bool is_fused_nvfp4_qnorm(linear::Format format, linear::Path path, const linear
 }
 
 bool can_emit_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
-  return is_fused_int4_qnorm(format, path, w) || format == linear::Format::nvfp4;
+  return format == linear::Format::int8 || is_fused_int4_qnorm(format, path, w) || format == linear::Format::nvfp4;
 }
 
 bool needs_qnorm_tmp(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
@@ -361,15 +361,17 @@ CodedTensor Linear::quantize(Ctx& c, Tensor<const __nv_bfloat16> x, linear::Inpu
   return wrap_coded(*this, linear::quantize(format, path, input, x.data, x.rows, cols, ws.data, c.stream, &w), x, input);
 }
 
-CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
-                                  int tap_slot) const {
+CodedTensor Linear::quantize_norm_into(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
+                                       Workspace ws, int tap_slot) const {
   if (r0 < 0 || n < 0 || r0 > h.rows || n > h.rows - r0 || h.cols != in_features())
     throw std::invalid_argument("Linear::quantize_norm: shape or range mismatch");
+  const std::size_t need_ws = detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w);
+  if (n > 0 && !c.is_measuring() && (ws.bytes < need_ws || (need_ws > 0 && ws.data == nullptr)))
+    throw std::invalid_argument("Linear::quantize_norm_into: workspace too small or null");
   const bool fuse_qnorm = norm.can_fuse_quant() && linear::is_quantized(format) &&
                           (!has_branch() || detail::can_emit_qnorm(format, path, w)) && !c.tap.active();
   const bool need_norm_tmp = !fuse_qnorm || has_branch() || detail::needs_qnorm_tmp(format, path, w);
   auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_features()) : Tensor<__nv_bfloat16>{};
-  auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w));
   if (n == 0 || c.is_measuring())
     return measure_coded(*this, n, in_features(),
                          need_norm_tmp ? Tensor<const __nv_bfloat16>(norm_tmp) : Tensor<const __nv_bfloat16>{},
@@ -377,6 +379,18 @@ CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloa
   const auto in = detail::prep_linear_in(*this, c, detail::NormMode::ada, nullptr, &norm, {}, h, 0, r0, n,
                                          fuse_qnorm, norm_tmp, ws, tap_slot);
   return wrap_coded(*this, in.coded, in.plain, linear::Input::plain);
+}
+
+CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
+                                  int tap_slot) const {
+  auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w));
+  if (!has_branch() && linear::is_quantized(format)) {
+    auto ns = c.scope();
+    CodedTensor out = quantize_norm_into(c, norm, h, r0, n, ws, tap_slot);
+    out.plain = {};
+    return out;
+  }
+  return quantize_norm_into(c, norm, h, r0, n, ws, tap_slot);
 }
 
 void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const {

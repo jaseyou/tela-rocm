@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -87,11 +88,33 @@ struct Snapshot {
   std::string note_reason(std::string_view tag) const;
 };
 
+struct LastPerf {
+  Snapshot snapshot;
+  std::string cuda_graph;
+  std::string pdl;
+  std::string summary;
+  std::string warnings;
+};
+
+bool strict_fastpath() noexcept;
+void set_strict_fastpath(bool on) noexcept;
+
+struct StrictFastpathScope {
+  bool active = false;
+  std::optional<bool> prev;
+  explicit StrictFastpathScope(bool on, bool apply = true) noexcept;
+  ~StrictFastpathScope() noexcept;
+  StrictFastpathScope(const StrictFastpathScope&) = delete;
+  StrictFastpathScope& operator=(const StrictFastpathScope&) = delete;
+};
+
 struct State {
   PdlCounters pdl{};
 
   void reset() noexcept;
   Snapshot snapshot() const;
+  std::optional<LastPerf> last_emitted() const;
+  void clear_last_emitted() noexcept;
   void record_fusion(const char* name, bool active, OffReason off = k_off_none);
   void set_fusions(const FusionList& snap);
   void merge_fusions(const FusionList& snap);
@@ -114,6 +137,7 @@ struct State {
 
   mutable std::mutex mu_;
   Snapshot data_{};
+  std::optional<LastPerf> last_emitted_;
 };
 
 State& state();

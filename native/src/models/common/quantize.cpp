@@ -297,24 +297,119 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
   return removed;
 }
 
-int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
+namespace {
+
+struct QuantLayerJson {
+  nlohmann::json json;
+  std::string source;
+};
+
+const nlohmann::json* read_quant_metadata_layers(const Safetensors& st) {
+  constexpr std::size_t k_max_quant_metadata_bytes = std::size_t(16) << 20;
+  const auto it = st.metadata().find("_quantization_metadata");
+  if (it == st.metadata().end()) return nullptr;
+  if (it->second.size() > k_max_quant_metadata_bytes)
+    throw std::runtime_error(st.path().string() + ": _quantization_metadata exceeds 16 MiB limit");
+
+  struct QuantMetaCache {
+    bool valid = false;
+    std::string raw;
+    nlohmann::json layers;
+  };
+  thread_local QuantMetaCache cache;
+  if (!cache.valid || cache.raw != it->second) {
+    nlohmann::json root = nlohmann::json::parse(it->second, nullptr, false);
+    if (root.is_discarded() || !root.is_object() || !root.contains("layers") || !root["layers"].is_object())
+      throw std::runtime_error(st.path().string() +
+                               ": malformed _quantization_metadata (expected JSON object with object 'layers')");
+    cache.layers = std::move(root["layers"]);
+    cache.raw = it->second;
+    cache.valid = true;
+  }
+  return &cache.layers;
+}
+
+constexpr std::string_view k_model_diff_prefix = "model.diffusion_model.";
+constexpr std::string_view k_diff_prefix = "diffusion_model.";
+constexpr std::array<std::string_view, 3> k_safetensors_prefixes = {"", k_model_diff_prefix, k_diff_prefix};
+
+std::string_view strip_diffusion_root(std::string_view prefix) noexcept {
+  if (prefix.starts_with(k_model_diff_prefix)) return prefix.substr(k_model_diff_prefix.size());
+  if (prefix.starts_with(k_diff_prefix)) return prefix.substr(k_diff_prefix.size());
+  return prefix;
+}
+
+std::optional<QuantLayerJson> find_quant_metadata_layer(const Safetensors& st, std::string_view prefix) {
+  const nlohmann::json* layers = read_quant_metadata_layers(st);
+  if (!layers) return std::nullopt;
+  const std::string_view bare = strip_diffusion_root(prefix);
+  const std::array<std::string, 4> candidates{
+      std::string(prefix),
+      std::string(bare),
+      std::string(k_model_diff_prefix) + std::string(bare),
+      std::string(k_diff_prefix) + std::string(bare),
+  };
+  for (const std::string& cand : candidates) {
+    const auto lit = layers->find(cand);
+    if (lit == layers->end()) continue;
+    if (!lit->is_object())
+      throw std::runtime_error(st.path().string() + ": _quantization_metadata.layers['" + cand +
+                               "'] must be a JSON object");
+    return QuantLayerJson{*lit, "_quantization_metadata.layers['" + cand + "']"};
+  }
+  return std::nullopt;
+}
+
+std::optional<QuantLayerJson> read_comfy_quant_json(const Safetensors& st, std::string_view prefix) {
   constexpr std::size_t k_max_comfy_quant_bytes = 4096;
+  const std::string key = std::string(prefix) + ".comfy_quant";
+  if (st.has(key)) {
+    const TensorView& cq = st.at(key);
+    if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
+      throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
+    std::string raw(cq.bytes, '\0');
+    const ByteSource src = st.slice(cq);
+    if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
+    else std::memcpy(raw.data(), src.ptr(), src.bytes);
+
+    nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
+    if (j.is_discarded() || !j.is_object())
+      throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
+    return QuantLayerJson{std::move(j), key};
+  }
+  return find_quant_metadata_layer(st, prefix);
+}
+
+}
+
+bool has_comfy_quant(const Safetensors& st, std::string_view prefix) {
+  if (st.has(std::string(prefix) + ".comfy_quant")) return true;
+  return find_quant_metadata_layer(st, prefix).has_value();
+}
+
+std::optional<ComfyQuantSpec> read_comfy_quant_spec(const Safetensors& st, std::string_view prefix) {
+  const auto layer = read_comfy_quant_json(st, prefix);
+  if (!layer) return std::nullopt;
+  ComfyQuantSpec out;
+  out.source = layer->source;
+  if (layer->json.contains("format") && layer->json["format"].is_string())
+    out.format = layer->json["format"].get<std::string>();
+  if (layer->json.contains("convrot")) {
+    if (!layer->json["convrot"].is_boolean())
+      throw std::runtime_error(st.path().string() + ": " + layer->source + " requires boolean 'convrot'");
+    out.convrot = layer->json["convrot"].get<bool>();
+  }
+  return out;
+}
+
+int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
   if (cols <= 0)
     throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 (got " + std::to_string(cols) +
                              ")");
-  const std::string key = std::string(prefix) + ".comfy_quant";
-  if (!st.has(key)) throw std::runtime_error(st.path().string() + ": missing " + key);
-  const TensorView& cq = st.at(key);
-  if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
-    throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
-  std::string raw(cq.bytes, '\0');
-  const ByteSource src = st.slice(cq);
-  if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
-  else std::memcpy(raw.data(), src.ptr(), src.bytes);
-
-  const nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
-  if (j.is_discarded() || !j.is_object())
-    throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
+  const auto layer = read_comfy_quant_json(st, prefix);
+  if (!layer) throw std::runtime_error(st.path().string() + ": missing " + std::string(prefix) + ".comfy_quant");
+  const nlohmann::json& j = layer->json;
+  const std::string& key = layer->source;
   if (!j.contains("format") || !j["format"].is_string())
     throw std::runtime_error(st.path().string() + ": " + key + " missing string 'format'");
   const std::string fmt = j["format"].get<std::string>();
@@ -398,39 +493,88 @@ void convrot_256_inplace(float* x, int cols) {
   convrot_inplace(x, cols, 256);
 }
 
-void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst) {
-  if (rows <= 0 || !dst) throw std::invalid_argument("read_int8_row_scales: invalid rows or null dst");
+const TensorView& check_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows) {
+  if (rows <= 0) throw std::invalid_argument("check_int8_row_scales: rows must be positive");
   const std::string key = std::string(prefix) + ".weight_scale";
-  if (!st.has(key)) throw std::runtime_error(st.path().string() + ": missing " + key);
+  if (!st.has(key)) throw std::runtime_error(parse::utf8_from_path(st.path()) + ": missing " + key);
   const TensorView& sc = st.at(key);
-  if (sc.dtype != Dtype::f32)
-    throw std::runtime_error(st.path().string() + ": " + key + " must be F32 (got " + dtype_name(sc.dtype) + ")");
+  std::size_t elem_bytes = 0;
+  if (sc.dtype == Dtype::f32) elem_bytes = sizeof(float);
+  else if (sc.dtype == Dtype::f16) elem_bytes = sizeof(__half);
+  else if (sc.dtype == Dtype::bf16) elem_bytes = sizeof(__nv_bfloat16);
+  else
+    throw std::runtime_error(parse::utf8_from_path(st.path()) + ": " + key + " must be F32, F16, or BF16 (got " +
+                             dtype_name(sc.dtype) + ")");
 
   const bool is_scalar = sc.shape.empty() || (sc.shape.size() == 1 && sc.shape[0] == 1) ||
                          (sc.shape.size() == 2 && sc.shape[0] == 1 && sc.shape[1] == 1);
   const bool is_rowwise = (sc.shape.size() == 1 && sc.shape[0] == rows) ||
                           (sc.shape.size() == 2 && sc.shape[0] == rows && sc.shape[1] == 1);
   if (!is_scalar && !is_rowwise)
-    throw std::runtime_error(st.path().string() + ": " + key + " has unsupported shape " + format_shape(sc.shape) +
-                             " for rows=" + std::to_string(rows));
+    throw std::runtime_error(parse::utf8_from_path(st.path()) + ": " + key + " has unsupported shape " +
+                             format_shape(sc.shape) + " for rows=" + std::to_string(rows));
 
+  const std::size_t expected_bytes = (is_rowwise ? std::size_t(rows) : std::size_t(1)) * elem_bytes;
+  if (sc.bytes != expected_bytes)
+    throw std::runtime_error(parse::utf8_from_path(st.path()) + ": " + key + " has " + std::to_string(sc.bytes) +
+                             " bytes, expected " + std::to_string(expected_bytes));
+  return sc;
+}
+
+void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst) {
+  if (rows <= 0 || !dst) throw std::invalid_argument("read_int8_row_scales: invalid rows or null dst");
+  const TensorView& sc = check_int8_row_scales(st, prefix, rows);
+  const std::string key = std::string(prefix) + ".weight_scale";
+  const bool is_rowwise = (sc.shape.size() == 1 && sc.shape[0] == rows) ||
+                          (sc.shape.size() == 2 && sc.shape[0] == rows && sc.shape[1] == 1);
+  const std::size_t count = is_rowwise ? std::size_t(rows) : std::size_t(1);
+
+  std::vector<std::byte> raw(sc.bytes);
   const ByteSource src = st.slice(sc);
-  if (is_scalar) {
-    float val = 0.0f;
-    if (src.file) src.file->read_cached(src.offset_bytes, &val, sizeof(float));
-    else std::memcpy(&val, src.ptr(), sizeof(float));
+  if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), sc.bytes);
+  else std::memcpy(raw.data(), src.ptr(), sc.bytes);
+
+  auto decode_at = [&](std::size_t idx) -> float {
+    if (sc.dtype == Dtype::f32) {
+      float v = 0.0f;
+      std::memcpy(&v, raw.data() + idx * sizeof(float), sizeof(float));
+      return v;
+    }
+    if (sc.dtype == Dtype::f16) {
+      __half h{};
+      std::memcpy(&h, raw.data() + idx * sizeof(__half), sizeof(__half));
+      return __half2float(h);
+    }
+    __nv_bfloat16 b{};
+    std::memcpy(&b, raw.data() + idx * sizeof(__nv_bfloat16), sizeof(__nv_bfloat16));
+    return __bfloat162float(b);
+  };
+
+  if (!is_rowwise) {
+    const float val = decode_at(0);
     if (!std::isfinite(val) || val <= 0.0f)
-      throw std::runtime_error(st.path().string() + ": " + key + " must be finite and positive");
+      throw std::runtime_error(parse::utf8_from_path(st.path()) + ": " + key + " must be finite and positive");
     std::fill_n(dst, rows, val);
     return;
   }
-  if (src.file) src.file->read_cached(src.offset_bytes, dst, std::size_t(rows) * sizeof(float));
-  else std::memcpy(dst, src.ptr(), std::size_t(rows) * sizeof(float));
-  for (int i = 0; i < rows; ++i) {
-    if (!std::isfinite(dst[i]) || dst[i] <= 0.0f)
-      throw std::runtime_error(st.path().string() + ": " + key + " contains non-finite or non-positive scale at row " +
-                               std::to_string(i));
+  for (std::size_t i = 0; i < count; ++i) {
+    const float val = decode_at(i);
+    if (!std::isfinite(val) || val <= 0.0f)
+      throw std::runtime_error(parse::utf8_from_path(st.path()) + ": " + key +
+                               " contains non-finite or non-positive scale at row " + std::to_string(i));
+    dst[i] = val;
   }
+}
+
+std::span<const std::byte> read_int8_row_scale_bytes(const Safetensors& st, std::string_view prefix, int rows,
+                                                     std::vector<float>& expanded) {
+  const TensorView& sc = check_int8_row_scales(st, prefix, rows);
+  if (sc.dtype == Dtype::f32 && sc.bytes == std::size_t(rows) * sizeof(float) && sc.data != nullptr) {
+    return {sc.data, sc.bytes};
+  }
+  expanded.resize(std::size_t(rows));
+  read_int8_row_scales(st, prefix, rows, expanded.data());
+  return std::as_bytes(std::span<const float>(expanded));
 }
 
 OnTheFlyInt8Stage::OnTheFlyInt8Stage(const char* note_tag) : uploader_(note_tag) {}
@@ -580,6 +724,35 @@ void populate_matrix_unmapped(const std::shared_ptr<const Safetensors>& st_owner
   }
 }
 
+std::optional<std::string> detect_safetensors_prefix(const Safetensors& st,
+                                                     std::span<const std::string_view> required_keys,
+                                                     std::span<const std::string_view> any_of_keys) {
+  if (required_keys.empty() && any_of_keys.empty()) return std::nullopt;
+  for (const std::string_view pfx : k_safetensors_prefixes) {
+    const std::string p(pfx);
+    bool ok = true;
+    for (const std::string_view key : required_keys) {
+      if (!st.has(p + std::string(key))) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    if (!any_of_keys.empty()) {
+      bool any_ok = false;
+      for (const std::string_view key : any_of_keys) {
+        if (st.has(p + std::string(key))) {
+          any_ok = true;
+          break;
+        }
+      }
+      if (!any_ok) continue;
+    }
+    return p;
+  }
+  return std::nullopt;
+}
+
 const TensorView& require_tensor(const Safetensors& st, const std::string& name, std::string_view param) {
   if (!st.has(name)) {
     throw parse::ValidationError(st.path().string() + ": missing required tensor " + name, std::string(param));
@@ -631,29 +804,43 @@ std::filesystem::path find_matching_safetensors(std::span<const parse::ModelRoot
     for (const parse::ModelRoot& rt : roots) {
       if (rt.dir.empty()) continue;
       for (const std::string_view folder : folders) {
-        const fs::path cand = rt.dir / folder / name;
+        const fs::path dir = rt.dir / folder;
+        const fs::path cand = dir / name;
         if (fs::is_regular_file(cand, ec) && !ec) return cand;
+        if (parse::allows_nested_lookup(folder)) {
+          for (const fs::path& sub : parse::sorted_subdirs(dir)) {
+            const fs::path nested_cand = sub / name;
+            if (fs::is_regular_file(nested_cand, ec) && !ec) return nested_cand;
+          }
+        }
       }
     }
   }
-  std::vector<fs::path> hits;
+  std::vector<fs::path> flat_hits, nested_hits;
+  auto scan_dir = [&](const fs::path& dir, std::vector<fs::path>& dst) {
+    if (!fs::is_directory(dir, ec) || ec) return;
+    for (const auto& de : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+      if (!fs::is_regular_file(de.path(), ec) || ec) continue;
+      const std::string low = parse::ascii_lower(de.path().filename().string());
+      if (!low.ends_with(".safetensors")) continue;
+      if (!substr_a.empty() && low.find(substr_a) == std::string::npos) continue;
+      if (!substr_b.empty() && low.find(substr_b) == std::string::npos) continue;
+      if (!exclude_a.empty() && low.find(exclude_a) != std::string::npos) continue;
+      if (!exclude_b.empty() && low.find(exclude_b) != std::string::npos) continue;
+      dst.push_back(de.path());
+    }
+  };
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
     for (const std::string_view folder : folders) {
       const fs::path dir = rt.dir / folder;
-      if (!fs::is_directory(dir, ec) || ec) continue;
-      for (const auto& de : fs::directory_iterator(dir, ec)) {
-        if (!fs::is_regular_file(de.path(), ec) || ec) continue;
-        const std::string low = parse::ascii_lower(de.path().filename().string());
-        if (!low.ends_with(".safetensors")) continue;
-        if (!substr_a.empty() && low.find(substr_a) == std::string::npos) continue;
-        if (!substr_b.empty() && low.find(substr_b) == std::string::npos) continue;
-        if (!exclude_a.empty() && low.find(exclude_a) != std::string::npos) continue;
-        if (!exclude_b.empty() && low.find(exclude_b) != std::string::npos) continue;
-        hits.push_back(de.path());
+      scan_dir(dir, flat_hits);
+      if (parse::allows_nested_lookup(folder)) {
+        for (const fs::path& sub : parse::sorted_subdirs(dir)) scan_dir(sub, nested_hits);
       }
     }
   }
+  std::vector<fs::path>& hits = !flat_hits.empty() ? flat_hits : nested_hits;
   if (hits.empty()) return {};
   std::sort(hits.begin(), hits.end());
   return hits.front();

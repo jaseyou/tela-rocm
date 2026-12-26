@@ -114,6 +114,7 @@ class SeedVr2Vae {
                             bool* used_tiling = nullptr);
 
  private:
+  void ensure_scratch(std::size_t bytes);
   std::vector<float> encode_tile(const std::uint8_t* rgb_u8, int src_h, int src_w, int y0, int x0, int t_in, int tile_h,
                                  int tile_w, int t_pad, int slice_latents, cudaStream_t stream);
   void decode_tile_slices(const float* lat_cthw, int full_h_lat, int full_w_lat, int ly0, int lx0, int t_lat,

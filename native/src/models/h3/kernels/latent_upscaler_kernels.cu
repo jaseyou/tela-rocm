@@ -102,6 +102,82 @@ __global__ void temporal_dwconv_scalar_kernel(const __nv_bfloat16* __restrict__ 
   dst[idx] = from_f32<__nv_bfloat16>(acc);
 }
 
+__global__ void spatial_dwconv3x3_silu_vec8_kernel(const uint4* __restrict__ src, const float* __restrict__ weight,
+                                                   const float* __restrict__ bias, uint4* __restrict__ dst, int frames,
+                                                   int h, int w, int c_vec8) {
+  const std::size_t frame_vecs = std::size_t(h) * w * c_vec8;
+  const std::size_t total = std::size_t(frames) * frame_vecs;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int f = int(idx / frame_vecs);
+  std::size_t rem = idx - std::size_t(f) * frame_vecs;
+  const int c_v = int(rem % std::size_t(c_vec8));
+  rem /= std::size_t(c_vec8);
+  const int ox = int(rem % std::size_t(w));
+  const int oy = int(rem / std::size_t(w));
+  const int c0 = c_v << 3;
+
+  float acc[8];
+  if (bias != nullptr) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) acc[k] = __ldg(&bias[c0 + k]);
+  } else {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+  }
+
+  const uint4* fptr = src + std::size_t(f) * frame_vecs;
+  for (int kh = 0; kh < 3; ++kh) {
+    const int iy = oy + kh - 1;
+    if (iy < 0 || iy >= h) continue;
+    const uint4* row_ptr = fptr + std::size_t(iy) * w * c_vec8;
+    for (int kw = 0; kw < 3; ++kw) {
+      const int ix = ox + kw - 1;
+      if (ix < 0 || ix >= w) continue;
+      float v[8];
+      kernels::unpack_bf16x8(row_ptr[std::size_t(ix) * c_vec8 + c_v], v);
+      const int tap = kh * 3 + kw;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) acc[k] = fmaf(v[k], __ldg(&weight[(c0 + k) * 9 + tap]), acc[k]);
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 8; ++k) acc[k] = kernels::silu_f32(acc[k]);
+  dst[idx] = kernels::pack_bf16x8(acc);
+}
+
+__global__ void spatial_dwconv3x3_silu_scalar_kernel(const __nv_bfloat16* __restrict__ src,
+                                                     const float* __restrict__ weight, const float* __restrict__ bias,
+                                                     __nv_bfloat16* __restrict__ dst, int frames, int h, int w,
+                                                     int channels) {
+  const std::size_t frame_elems = std::size_t(h) * w * channels;
+  const std::size_t total = std::size_t(frames) * frame_elems;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int f = int(idx / frame_elems);
+  std::size_t rem = idx - std::size_t(f) * frame_elems;
+  const int c = int(rem % std::size_t(channels));
+  rem /= std::size_t(channels);
+  const int ox = int(rem % std::size_t(w));
+  const int oy = int(rem / std::size_t(w));
+
+  float acc = (bias != nullptr) ? __ldg(&bias[c]) : 0.0f;
+  const __nv_bfloat16* fptr = src + std::size_t(f) * frame_elems;
+  for (int kh = 0; kh < 3; ++kh) {
+    const int iy = oy + kh - 1;
+    if (iy < 0 || iy >= h) continue;
+    const __nv_bfloat16* row_ptr = fptr + std::size_t(iy) * w * channels;
+    for (int kw = 0; kw < 3; ++kw) {
+      const int ix = ox + kw - 1;
+      if (ix < 0 || ix >= w) continue;
+      acc = fmaf(to_f32(row_ptr[std::size_t(ix) * channels + c]), __ldg(&weight[c * 9 + kh * 3 + kw]), acc);
+    }
+  }
+  dst[idx] = from_f32<__nv_bfloat16>(kernels::silu_f32(acc));
+}
+
 __global__ void resize_bilinear_vec8_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, int frames,
                                             int h_in, int w_in, int h_out, int w_out, int c_vec8, float scale_y,
                                             float scale_x) {
@@ -262,6 +338,30 @@ void temporal_dwconv_ndhwc_bf16(const __nv_bfloat16* src, const float* weight, c
     const std::size_t total = std::size_t(frames_out) * hw * channels;
     temporal_dwconv_scalar_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
         src, weight, bias, dst, frames_in, frames_out, t_offset, hw, channels, kt);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void spatial_dwconv3x3_silu_ndhwc_bf16(const __nv_bfloat16* src, const float* weight, const float* bias,
+                                       __nv_bfloat16* dst, int frames, int h, int w, int channels,
+                                       cudaStream_t stream) {
+  TELA_CHECK(src != nullptr && weight != nullptr && dst != nullptr,
+             "latent_upscaler::spatial_dwconv3x3_silu_ndhwc_bf16: null pointer");
+  TELA_CHECK(frames > 0 && h > 0 && w > 0 && channels > 0,
+             "latent_upscaler::spatial_dwconv3x3_silu_ndhwc_bf16: invalid dimensions");
+  const std::size_t bytes = std::size_t(frames) * h * w * channels * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(src, bytes, dst, bytes),
+             "latent_upscaler::spatial_dwconv3x3_silu_ndhwc_bf16: dst overlaps src");
+
+  if ((channels & 7) == 0 && kernels::is_aligned16(src) && kernels::is_aligned16(dst)) {
+    const int c_vec8 = channels >> 3;
+    const std::size_t total = std::size_t(frames) * h * w * c_vec8;
+    spatial_dwconv3x3_silu_vec8_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src), weight, bias, reinterpret_cast<uint4*>(dst), frames, h, w, c_vec8);
+  } else {
+    const std::size_t total = std::size_t(frames) * h * w * channels;
+    spatial_dwconv3x3_silu_scalar_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
+        src, weight, bias, dst, frames, h, w, channels);
   }
   CUDA_CHECK(cudaGetLastError());
 }

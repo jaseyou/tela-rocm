@@ -9,7 +9,9 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/common/quantize.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
+#include "models/common/codec_retain.h"
 #include "models/qwen_image21/lora_policy.h"
 
 #include <algorithm>
@@ -427,7 +429,7 @@ void QwenImage21Dit::load(std::shared_ptr<const Safetensors> st_owner, const Arc
     max_blk_bytes = std::max(max_blk_bytes, blk.bytes);
   }
 
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes,
+  const std::size_t usable = vram::usable_bytes(device_, 0, vram_budget_bytes,
                                                             fixed_weight_bytes() + estimate_workspace_bytes(arch_));
   const vram::RingPlan rplan = vram::pick_ring_plan(usable, blk_bytes_list, max_blk_bytes, 24.0, 2.5);
   resident_blocks_ = std::clamp(rplan.resident_layers, 0, arch_.num_layers);
@@ -660,7 +662,7 @@ void QwenImage21Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream
     blk_bytes_list[static_cast<std::size_t>(i)] = blocks_[static_cast<std::size_t>(i)].bytes;
     max_blk = std::max(max_blk, blk_bytes_list[static_cast<std::size_t>(i)]);
   }
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, heap_.mapped() + ring_arena_.capacity(),
+  const std::size_t usable = vram::usable_bytes(device_, heap_.mapped() + ring_arena_.capacity(),
                                                             vram_budget_bytes,
                                                             fixed_weight_bytes() + estimate_workspace_bytes(arch_));
   const vram::RingPlan rplan = vram::pick_ring_plan(usable, blk_bytes_list, max_blk, 24.0, 2.5);

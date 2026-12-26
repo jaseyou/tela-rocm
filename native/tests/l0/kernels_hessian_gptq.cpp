@@ -1,9 +1,11 @@
-#include "check.h"
+#include "common/test_kernels.h"
+#include "common/test_support.h"
 
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
@@ -13,7 +15,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/hessian.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <nlohmann/json.hpp>
 
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -316,11 +319,18 @@ void test_cholesky_retry_and_real_block0(Engine& eng, const std::filesystem::pat
     gpu::sync_download(stream);
     const double chol_trtri_ms = elapsed_ms(t0);
 
-    CholeskyResult inv_info;
-    eng.invert_spd_f64(d_h, d_inv, d_l, k, 0.01, inv_info, stream);
+    eng.cholesky_lower_f64(d_h, d_l, k, 0.01, stream);
     CUDA_CHECK(cudaMemcpyAsync(d_h, h_damped.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
     const double rel_chol = eng.residual_cholesky_lower_f64(d_h, d_l, k, stream);
-    const double rel_inv = eng.residual_inverse_f64(d_h, d_inv, k, stream);
+
+    test_kernels::transpose_f64(d_l, d_inv, k, k, stream);
+    eng.trtri_upper_f64(d_inv, k, stream);
+    test_kernels::transpose_f64(d_inv, d_l, k, k, stream);
+    eng.ozaki_gemm_f64(d_inv, k, d_l, k, d_h, k, k, k, k, 1.0, 0.0, true, false, stream);
+    test_kernels::symmetrize_f64(d_h, k, stream);
+    CUDA_CHECK(cudaMemcpyAsync(d_l, h_damped.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    eng.ozaki_gemm_f64(d_l, k, d_h, k, d_inv, k, k, k, k, 1.0, 0.0, false, false, stream);
+    const double rel_inv = test_kernels::frob_diff_eye_rel_f64(d_inv, k, stream);
 
     std::printf("[cholesky] %-24s K=%5d UL+trtri=%6.1f ms  rel_chol=%.2e  rel_inv=%.2e  damp=%.3g\n",
                 name.c_str(), k, chol_trtri_ms, rel_chol, rel_inv, ul_res.damping_used);
@@ -1494,6 +1504,186 @@ void test_bimodal_av_outlier_oracle(cudaStream_t stream) {
               ares.best_alpha);
 }
 
+void test_hessian_fp64_fallback_real_spd_oracle(cudaStream_t stream) {
+  constexpr int n = 16;
+  constexpr int k_ill = 256;
+  constexpr int k_ovf = 512;
+  Engine eng(n, k_ovf, 8);
+
+  Arena buf;
+  const std::size_t w_bytes = round_up(std::size_t(n) * k_ovf * sizeof(float), std::size_t(256));
+  const std::size_t h_bytes = round_up(std::size_t(k_ovf) * k_ovf * sizeof(double), std::size_t(256));
+  const std::size_t x_bytes = round_up(std::size_t(k_ovf) * sizeof(__nv_bfloat16), std::size_t(256));
+  buf.resize(w_bytes + h_bytes + x_bytes);
+  auto* d_w = reinterpret_cast<float*>(buf.at(0));
+  auto* d_h = reinterpret_cast<double*>(buf.at(w_bytes));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(buf.at(w_bytes + h_bytes));
+
+  std::mt19937 rng(10101);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> w_ill(std::size_t(n) * k_ill);
+  for (float& v : w_ill) v = dist(rng) * 0.05f;
+  std::vector<__nv_bfloat16> x_ill(static_cast<std::size_t>(k_ill), __float2bfloat16_rn(1.0f));
+
+  std::array<std::vector<double>, 4> basis;
+  for (int m = 0; m < 4; ++m) {
+    basis[std::size_t(m)].resize(static_cast<std::size_t>(k_ill));
+    double norm_sq = 0.0;
+    for (int i = 0; i < k_ill; ++i) {
+      const double v = std::sin(double(m + 1) * 0.731 * double(i) + 0.19 * double(m) + 0.37);
+      basis[std::size_t(m)][std::size_t(i)] = v;
+      norm_sq += v * v;
+    }
+    const double inv_norm = 1.0 / std::sqrt(norm_sq);
+    for (double& v : basis[std::size_t(m)]) v *= inv_norm;
+  }
+  std::vector<double> h_ill(std::size_t(k_ill) * k_ill, 0.0);
+  for (int i = 0; i < k_ill; ++i) {
+    for (int j = 0; j < k_ill; ++j) {
+      double val = (i == j) ? 1e-3 : 0.0;
+      for (int m = 0; m < 4; ++m) val += 1e6 * basis[std::size_t(m)][std::size_t(i)] * basis[std::size_t(m)][std::size_t(j)];
+      h_ill[std::size_t(i) * k_ill + j] = val;
+    }
+  }
+
+  CUDA_CHECK(cudaMemcpyAsync(d_w, w_ill.data(), w_ill.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h_ill.data(), h_ill.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, x_ill.data(), x_ill.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+
+  const std::size_t notes_before = perf::state().snapshot().note_count("hessian_gptq_fp64_fallback");
+
+  Int4Config icfg_ill;
+  icfg_ill.rank = 0;
+  icfg_ill.group_size = 256;
+  icfg_ill.outer_iters = 1;
+  icfg_ill.damping = 1e-7;
+  icfg_ill.smooth_alpha = 0.5f;
+  icfg_ill.group_actorder = true;
+  icfg_ill.compute_baseline = true;
+  icfg_ill.clip_ratios = {1.0f};
+  const auto iout_ill = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k_ill, icfg_ill, stream);
+  check::require(iout_ill.used_fp64_fallback, "ill-conditioned INT4 SPD matrix must trigger automatic fp64 fallback");
+  check::require(std::isfinite(iout_ill.final_rel_err) && iout_ill.final_rel_err > 0.0 &&
+                     iout_ill.final_rel_err < iout_ill.baseline_rtn_rel_err,
+                 "fp64 fallback INT4 GPTQ must beat RTN: rel=" + std::to_string(iout_ill.final_rel_err) +
+                     " rtn=" + std::to_string(iout_ill.baseline_rtn_rel_err));
+  check::require(iout_ill.q_weight.size() == std::size_t(n) * (k_ill / 2), "fp64 fallback INT4 q_weight size mismatch");
+  check::require(perf::state().snapshot().note_count("hessian_gptq_fp64_fallback") == notes_before + 1,
+                 "fp64 fallback must record perf telemetry note for INT4");
+
+  Nvfp4Config ncfg_ill;
+  ncfg_ill.rank = 0;
+  ncfg_ill.outer_iters = 1;
+  ncfg_ill.damping = 1e-7;
+  ncfg_ill.use_smooth = true;
+  ncfg_ill.smooth_alpha = 0.5f;
+  ncfg_ill.hadamard16 = true;
+  ncfg_ill.group_actorder = true;
+  ncfg_ill.compute_baseline = true;
+  const auto nout_ill = eng.calibrate_nvfp4_layer(d_w, d_x, d_h, n, k_ill, ncfg_ill, stream);
+  check::require(nout_ill.used_fp64_fallback, "ill-conditioned NVFP4 SPD matrix must trigger automatic fp64 fallback");
+  check::require(std::isfinite(nout_ill.final_rel_err) && nout_ill.final_rel_err > 0.0 &&
+                     nout_ill.final_rel_err < nout_ill.baseline_rtn_rel_err,
+                 "fp64 fallback NVFP4 GPTQ must beat RTN: rel=" + std::to_string(nout_ill.final_rel_err) +
+                     " rtn=" + std::to_string(nout_ill.baseline_rtn_rel_err));
+  check::require(perf::state().snapshot().note_count("hessian_gptq_fp64_fallback") == notes_before + 2,
+                 "fp64 fallback must record perf telemetry note for NVFP4");
+
+  std::vector<float> w_ovf(std::size_t(n) * k_ovf);
+  for (float& v : w_ovf) v = dist(rng) * 0.05f;
+  std::vector<__nv_bfloat16> x_ovf(static_cast<std::size_t>(k_ovf), __float2bfloat16_rn(1.0f));
+  std::vector<double> h_unit(std::size_t(k_ovf) * k_ovf, 0.0);
+  for (int i = 0; i < 256; ++i) {
+    h_unit[std::size_t(i) * k_ovf + i] = 1.0;
+    h_unit[std::size_t(i + 256) * k_ovf + (i + 256)] = 16.0;
+    h_unit[std::size_t(i) * k_ovf + (i + 256)] = 1.5;
+    h_unit[std::size_t(i + 256) * k_ovf + i] = 1.5;
+    if (i + 1 < 256) {
+      h_unit[std::size_t(i) * k_ovf + (i + 1)] = 0.25;
+      h_unit[std::size_t(i + 1) * k_ovf + i] = 0.25;
+      h_unit[std::size_t(i + 256) * k_ovf + (i + 257)] = 4.0;
+      h_unit[std::size_t(i + 257) * k_ovf + (i + 256)] = 4.0;
+    }
+  }
+  std::vector<double> h_hi(h_unit.size());
+  for (std::size_t i = 0; i < h_unit.size(); ++i) h_hi[i] = h_unit[i] * 1e39;
+
+  CUDA_CHECK(cudaMemcpyAsync(d_w, w_ovf.data(), w_ovf.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, x_ovf.data(), x_ovf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+
+  Int4Config icfg_ovf;
+  icfg_ovf.rank = 0;
+  icfg_ovf.group_size = 256;
+  icfg_ovf.outer_iters = 1;
+  icfg_ovf.damping = 0.01;
+  icfg_ovf.smooth_alpha = 0.5f;
+  icfg_ovf.group_actorder = true;
+  icfg_ovf.compute_baseline = true;
+  icfg_ovf.clip_ratios = {0.85f, 0.92f, 1.00f};
+
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h_unit.data(), h_unit.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+  const auto unit_iout = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k_ovf, icfg_ovf, stream);
+
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h_hi.data(), h_hi.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+  const auto hi_iout = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k_ovf, icfg_ovf, stream);
+
+  check::require(!unit_iout.used_fp64_fallback, "well-conditioned unit-scale INT4 layer must stay on fp32 fast path");
+  check::require(hi_iout.used_fp64_fallback, "fp32-overflow INT4 layer must trigger automatic fp64 fallback");
+  check::require(std::isfinite(hi_iout.final_rel_err) && hi_iout.final_rel_err < hi_iout.baseline_rtn_rel_err,
+                 "fp64 overflow rebuild INT4 GPTQ must beat RTN");
+  check::require(std::fabs(hi_iout.final_rel_err - unit_iout.final_rel_err) < 1e-3,
+                 "fp64 overflow rebuild INT4 must preserve scale invariance: hi=" +
+                     std::to_string(hi_iout.final_rel_err) + " unit=" + std::to_string(unit_iout.final_rel_err));
+  check::require(std::fabs(hi_iout.baseline_rtn_rel_err - unit_iout.baseline_rtn_rel_err) < 1e-3,
+                 "fp64 overflow rebuild INT4 RTN baseline mismatch");
+  check::require(std::memcmp(hi_iout.smooth_scale.data(), unit_iout.smooth_scale.data(),
+                             hi_iout.smooth_scale.size() * sizeof(__nv_bfloat16)) == 0,
+                 "smooth_scale must be bit-identical between fp32 and fp64 fallback paths");
+  std::size_t q_mismatch = 0;
+  for (std::size_t i = 0; i < hi_iout.q_weight.size(); ++i)
+    if (hi_iout.q_weight[i] != unit_iout.q_weight[i]) ++q_mismatch;
+  check::require(double(q_mismatch) / double(hi_iout.q_weight.size()) < 0.01,
+                 "fp64 group_actorder recomputation must match unit-scale q_weight: mismatch=" +
+                     std::to_string(q_mismatch));
+
+  Nvfp4Config ncfg_ovf;
+  ncfg_ovf.rank = 0;
+  ncfg_ovf.outer_iters = 1;
+  ncfg_ovf.damping = 0.01;
+  ncfg_ovf.use_smooth = true;
+  ncfg_ovf.smooth_alpha = 0.5f;
+  ncfg_ovf.hadamard16 = true;
+  ncfg_ovf.group_actorder = true;
+  ncfg_ovf.compute_baseline = true;
+
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h_unit.data(), h_unit.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+  const auto unit_nout = eng.calibrate_nvfp4_layer(d_w, d_x, d_h, n, k_ovf, ncfg_ovf, stream);
+
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h_hi.data(), h_hi.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+  const auto hi_nout = eng.calibrate_nvfp4_layer(d_w, d_x, d_h, n, k_ovf, ncfg_ovf, stream);
+
+  check::require(!unit_nout.used_fp64_fallback, "well-conditioned unit-scale NVFP4 layer must stay on fp32 fast path");
+  check::require(hi_nout.used_fp64_fallback, "fp32-overflow NVFP4 layer must trigger automatic fp64 fallback");
+  check::require(std::isfinite(hi_nout.final_rel_err) && hi_nout.final_rel_err < hi_nout.baseline_rtn_rel_err,
+                 "fp64 overflow rebuild NVFP4 GPTQ must beat RTN");
+  check::require(std::fabs(hi_nout.final_rel_err - unit_nout.final_rel_err) < 1e-3,
+                 "fp64 overflow rebuild NVFP4 must preserve scale invariance: hi=" +
+                     std::to_string(hi_nout.final_rel_err) + " unit=" + std::to_string(unit_nout.final_rel_err));
+  check::require(std::fabs(hi_nout.baseline_rtn_rel_err - unit_nout.baseline_rtn_rel_err) < 1e-3,
+                 "fp64 overflow rebuild NVFP4 RTN baseline mismatch");
+
+  std::printf("PASS hessian_fp64_fallback_real_spd_oracle: ill(int4=%.4f<%.4f nvfp4=%.4f<%.4f) "
+              "ovf_scale(int4=%.4f~%.4f q_diff=%zu/%zu nvfp4=%.4f~%.4f)\n",
+              iout_ill.final_rel_err, iout_ill.baseline_rtn_rel_err, nout_ill.final_rel_err,
+              nout_ill.baseline_rtn_rel_err, hi_iout.final_rel_err, unit_iout.final_rel_err, q_mismatch,
+              hi_iout.q_weight.size(), hi_nout.final_rel_err, unit_nout.final_rel_err);
+}
+
 }
 
 int main() {
@@ -1508,6 +1698,7 @@ int main() {
     test_fp64_gptq_oracle(stream);
     test_synthetic_engine_and_guards(stream);
     test_bimodal_av_outlier_oracle(stream);
+    test_hessian_fp64_fallback_real_spd_oracle(stream);
 
     const std::filesystem::path hess_dir = os::env_var("H3_HESSIANS_DIR");
     const std::filesystem::path ckpt_path = [] {

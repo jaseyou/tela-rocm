@@ -21,7 +21,7 @@
 - **`--window-blend` modes:**
   - `auto` *(default)*: picks `pin` for unguided T2V/I2V and `average` for guided `--ref <video>` swaps.
   - `warmup[:steps[:carry]]`: runs `steps` sequential warmup steps carrying `carry` frames (`>= 5`, default `5`; `auto` = `n - max(1, n/3)`), then finishes with joint MultiDiffusion averaging (`-52%` lower join-frame jumps vs `average`, 0 extra DiT steps, supports multi-speaker standalone audio refs; 0-history samplers only).
-  - `pin[:carry]`: freezes carried overlap frames (`mask=0`; `carry`: `full`/`auto` or `>= 5` frames; omitting `:carry` freezes the full `--window-overlap` region) as clean history with a 75 ms linear audio crossfade. **Supports all 9 samplers including multistep solvers** and passes multi-speaker standalone audio refs in full to every window.
+  - `pin[:carry]`: freezes carried overlap frames (`mask=0`; `carry`: `full`/`auto` or `>= 5` frames; omitting `:carry` freezes the full `--window-overlap` region) as clean history with a 75 ms linear audio crossfade. **Supports all 10 samplers including multistep solvers** and passes multi-speaker standalone audio refs in full to every window.
   - `average`: joint MultiDiffusion pyramid averaging across overlaps (0-history samplers only).
 - **Window partitioning math (for `:w<spec>` and `||` beat counts):**
   - `--window-frames` snaps to `17j + 5` (`j >= 2`, minimum `39 f`, e.g. `90`, `107`, `124`, `141`).
@@ -72,7 +72,7 @@ Renders every shot on one warm engine instance and concatenates them into `-o`. 
 | `refmod` | no | String or array overriding CLI `--refmod` (`"none"`/`"off"` clears) |
 | `ref` | no | String or array of per-shot image/video/audio refs |
 | `first_frame`, `last_frame` | no | Image path, `"prev"` / `"chain"` (previous shot's last frame), or `"none"` / `"off"` |
-| `chain` (`continue`) | no | Boolean; defaults to `true` after shot 1 when the shot has no raw visual `ref` |
+| `chain` (`continue`) | no | Boolean; defaults to `true` after shot 1 whenever `first_frame` is unset |
 
 Example `/tmp/storyboard.json`:
 
@@ -134,6 +134,6 @@ tela render \
   - Rejects `--cfg > 1.0`, `--dwd-adapter`, active `--keyframe-until > 0`, and guide videos combined with `--ref-tokens codec`/`pcrg` or `--ref-mask`.
   - Auto-disables `--ref-cache` and `--step-cache`.
 - **Audio refs do not accept `:w<spec>`.** Only image and video `--ref` entries accept `:w...` (a video ref's embedded soundtrack automatically follows its video's `:w<spec>`).
-- **Chaining inside `--shots`:** Shot 2+ auto-sets `first_frame="prev"` when the shot has no raw visual `ref` (`chain` defaults to `true`). `--first-frame` is compatible with `--refmod` (it only conflicts with raw `--ref` images/videos) and does not shift `<Picture K>` numbering. Set `"chain": false` (or `"first_frame": "none"`) for a clean hard cut.
+- **Chaining inside `--shots`:** Shot 2+ auto-sets `first_frame="prev"` whenever `first_frame` is unset (`chain` defaults to `true`, up to `64` shots). `--first-frame` combines cleanly with `--ref`, `--refmod`, and non-colliding `--pins` and does not shift `<Picture K>` numbering. Set `"chain": false` (or `"first_frame": "none"`) for a clean hard cut.
 - **Audio cuts in `--shots`:** Shots render individually and concatenate with clean hard audio cuts (no crossfade). No top-level `--prompt` is needed with `--shots`.
 - **`--extend` guards:** Requires video generation (`--frames >= 5`), rejects `--dub` and overlapping mask-bridge spans, and rejects combining default locked mask-bridge mode with `--canvas` (pass `:soft` instead).

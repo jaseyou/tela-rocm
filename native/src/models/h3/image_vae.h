@@ -26,6 +26,7 @@ class ImageDecoder {
 
   int num_layers() const;
   int dim() const;
+  std::size_t host_bytes() const noexcept;
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;

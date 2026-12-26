@@ -4,18 +4,6 @@
   "entries": [
     {
       "arch": "sm_120",
-      "source": "src/kernels/attn/spark/exact.cu",
-      "name": "tela::attn::spark::exact_dense_int8_kernel<12, false>",
-      "mangled_stem": "_ZN4tela4attn5spark23exact_dense_int8_kernelILi12ELb0EEEvNS2_11ExactParamsE",
-      "stl": 5,
-      "ldl": 3,
-      "stack": 8,
-      "local": 0,
-      "regs": 168,
-      "max_regs": 168
-    },
-    {
-      "arch": "sm_120",
       "source": "src/kernels/flash/flash.cu",
       "name": "tela::flash::attend_kernel<64, 8, false, __half>",
       "mangled_stem": "_ZN4tela5flash13attend_kernelILi64ELi8ELb0E6__halfEEvNS0_4ArgsEi",
@@ -181,30 +169,6 @@
       "local": 0,
       "regs": 56,
       "max_regs": 56
-    },
-    {
-      "arch": "sm_86",
-      "source": "src/kernels/linear/int4_swiglu.cu",
-      "name": "tela::linear::int4::gemm_swiglu_quant128_kernel",
-      "mangled_stem": "_ZN4tela6linear4int427gemm_swiglu_quant128_kernelENS1_6detail15SwiGLUQuantArgsIhEE",
-      "stl": 2,
-      "ldl": 2,
-      "stack": 8,
-      "local": 0,
-      "regs": 255,
-      "max_regs": 255
-    },
-    {
-      "arch": "sm_89",
-      "source": "src/kernels/linear/int4_swiglu.cu",
-      "name": "tela::linear::int4::gemm_swiglu_quant128_kernel",
-      "mangled_stem": "_ZN4tela6linear4int427gemm_swiglu_quant128_kernelENS1_6detail15SwiGLUQuantArgsIhEE",
-      "stl": 2,
-      "ldl": 2,
-      "stack": 8,
-      "local": 0,
-      "regs": 255,
-      "max_regs": 255
     }
   ]
 }

@@ -103,6 +103,7 @@ PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& 
 struct RenderCompat {
   bool has_dwd_adapter = false;
   float cfg_scale = 0.f;
+  std::string_view prompt_neg = {};
   float keyframe_until = 0.f;
   RefTokensMode ref_tokens_mode = RefTokensMode::full;
   bool has_ref_mask = false;

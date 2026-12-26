@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
@@ -6,8 +6,8 @@
 #include "kernels/linear/nvfp4_internal.h"
 #include "kernels/norm/norm.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "nvfp4_oracle.h"
-#include "test_gpu_utils.h"
+#include "common/nvfp4_oracle.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 
@@ -663,6 +663,54 @@ void test_portable_nvfp4_quant_guards_and_gelu() {
   }
 }
 
+void test_slice_rows_tma_bounds() {
+  Rng rng{27400};
+  const int m = 133, n_full = 512, k = 512;
+  struct SliceCase {
+    int row_begin;
+    int count;
+  };
+  for (const linear::Path path : {linear::Path::base, linear::Path::w4a8})
+    for (const int hadamard : {0, 16}) {
+      const Nvfp4Weight w(rng, n_full, k, hadamard, 0.1f, false, true, 0);
+      const auto x_bf16 = test_gpu::rand_bf16(rng, sz(m, k));
+      const auto y_full_ref = gemm_ref(path, test_gpu::to_f32(x_bf16), w, m, n_full, k, hadamard == 16);
+      const DeviceBuf<__nv_bfloat16> x_dev(x_bf16);
+      DeviceBuf<std::uint8_t> cm(linear::coded_bytes(linear::Format::nvfp4, linear::Input::plain, m, k, path));
+      const linear::Coded coded =
+          linear::quantize(linear::Format::nvfp4, path, linear::Input::plain, x_dev.ptr, m, k, cm.ptr, 0, &w.dev);
+
+      for (const SliceCase& sc : {SliceCase{384, 128}, {128, 128}, {128, 384}}) {
+        const linear::Weight w_slice = linear::slice_rows(w.dev, linear::Format::nvfp4, sc.row_begin, sc.count);
+        DeviceBuf<__nv_bfloat16> y_dev(sz(m, sc.count));
+        linear::multiply(linear::Format::nvfp4, path, coded, w_slice, y_dev.ptr, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<double> y_ref(sz(m, sc.count));
+        for (int r = 0; r < m; ++r)
+          for (int c = 0; c < sc.count; ++c)
+            y_ref[sz(r, sc.count) + sz(c)] = y_full_ref[sz(r, n_full) + sz(sc.row_begin + c)];
+        const double rel = test_gpu::rel_l2(y_dev.download(), y_ref, true);
+        std::printf("  [%-7s h=%-2d slice %3d+%3d] m=%-3d k=%-3d rel_l2=%.3e\n", path_tag(path), hadamard,
+                    sc.row_begin, sc.count, m, k, rel);
+        require(rel < 5.0e-3, std::string(path_tag(path)) + " slice_rows(" + std::to_string(sc.row_begin) + "," +
+                                  std::to_string(sc.count) + ") mismatch: rel_l2=" + std::to_string(rel));
+      }
+
+      const linear::Weight w_swi = linear::slice_rows(w.dev, linear::Format::nvfp4, 256, 256);
+      DeviceBuf<__nv_bfloat16> y_swi(sz(m, 128));
+      linear::multiply_swiglu(linear::Format::nvfp4, path, coded, w_swi, y_swi.ptr, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      std::vector<__nv_bfloat16> full_tail_bf16(sz(m, 256));
+      for (int r = 0; r < m; ++r)
+        for (int c = 0; c < 256; ++c)
+          full_tail_bf16[sz(r, 256) + sz(c)] = __float2bfloat16_rn(static_cast<float>(y_full_ref[sz(r, n_full) + sz(256 + c)]));
+      const double rel_swi = test_gpu::rel_l2(y_swi.download(), test_gpu::swiglu_host(full_tail_bf16.data(), m, 128), true);
+      std::printf("  [%-7s h=%-2d slice SwiGLU ] m=%-3d k=%-3d rel_l2=%.3e\n", path_tag(path), hadamard, m, k, rel_swi);
+      require(rel_swi < 5.0e-3, std::string(path_tag(path)) + " slice_rows DualSwiGLU mismatch: rel_l2=" + std::to_string(rel_swi));
+    }
+}
+
 void run_bench() {
   constexpr int r32 = linear::nvfp4::k_default_rank;
   struct Shape {
@@ -730,6 +778,7 @@ int main(int argc, char** argv) {
     test_svd_rank32_gemm();
     test_hsvd_calibration_r32();
     test_comfy_awq_native_gemm();
+    test_slice_rows_tma_bounds();
     if (bench) run_bench();
   });
 }

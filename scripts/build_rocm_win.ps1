@@ -7,7 +7,7 @@
 param(
   [string]$RocmRoot = "",
   [string]$Archs = "gfx1201;gfx1200;gfx1100",
-  [string]$PackageVersion = "v0.5.23-rocm.1",
+  [string]$PackageVersion = "v0.6.1-rocm",
   [string]$BuildDir = "build-rocm-win",
   [string]$DistDir = "dist-rocm-win",
   [switch]$AutoInstallSdk,

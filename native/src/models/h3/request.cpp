@@ -85,6 +85,8 @@ void validate(const Request& r) {
       fail("layout_uncond_no_kf has more rows than layout_uncond");
   }
   if (r.sigmas.size() < 2) fail("sigmas has " + std::to_string(r.sigmas.size()) + " values, a render needs at least 2");
+  if (!(std::isfinite(r.prefix_noise_aug) && r.prefix_noise_aug >= 0.f && r.prefix_noise_aug <= 0.5f))
+    fail("prefix_noise_aug must be finite in [0, 0.5]");
   if (r.guidance.slg_block_mask >> model::block_count)
     fail("guidance.slg_block_mask sets a block past " + std::to_string(model::block_count - 1));
   const int steps = int(r.sigmas.size()) - 1;
@@ -244,6 +246,7 @@ model::Request read(const std::filesystem::path& file) {
   r.cond_audio = in.take<float>("cond_audio", Dtype::f32, {rows_of(r.layout, Kind::cond_audio, Kind::ref_audio), model::audio_in});
   r.visual_aug = in.scalar<float>("visual_aug", Dtype::f32);
   r.audio_aug = in.scalar<float>("audio_aug", Dtype::f32);
+  if (in.has("prefix_noise_aug")) r.prefix_noise_aug = in.scalar<float>("prefix_noise_aug", Dtype::f32);
 
   r.video_t = in.scalar<std::int32_t>("video_t", Dtype::i32);
   r.video_h = in.scalar<std::int32_t>("video_h", Dtype::i32);
@@ -348,6 +351,8 @@ void write(const model::Request& r, const std::filesystem::path& file) {
       {"shift_video", scalar_view(Dtype::f32, r.shift_video)},
       {"shift_audio", scalar_view(Dtype::f32, r.shift_audio)},
   });
+  if (r.prefix_noise_aug > 0.f)
+    tensors.emplace_back("prefix_noise_aug", scalar_view(Dtype::f32, r.prefix_noise_aug));
   if (r.layout_no_kf.rows > 0) {
     tensors.emplace_back("keyframe_until", scalar_view(Dtype::f32, r.keyframe_until));
     tensors.emplace_back("cond_video_no_kf_rows", scalar_view(Dtype::i32, r.cond_video_no_kf_rows));

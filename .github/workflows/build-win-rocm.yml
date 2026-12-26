@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       package_version:
-        description: "发行包版本号（留空则自动取标签名或 v0.5.23-rocm.1）"
+        description: "发行包版本号（留空则自动取标签名或 v0.6.1-rocm）"
         required: false
-        default: "v0.5.23-rocm.1"
+        default: "v0.6.1-rocm"
       archs:
         description: "目标 AMD GPU 架构列表（分号分隔）"
         required: false
@@ -39,7 +39,7 @@ jobs:
             if ("${{ github.ref_type }}" -eq "tag") {
               $ver = "${{ github.ref_name }}"
             } else {
-              $ver = "v0.5.23-rocm.1"
+              $ver = "v0.6.1-rocm"
             }
           }
           $archs = "${{ github.event.inputs.archs }}"

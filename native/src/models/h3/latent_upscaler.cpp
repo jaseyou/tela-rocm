@@ -1,6 +1,7 @@
 #include "models/h3/latent_upscaler.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
@@ -11,7 +12,7 @@
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/latent_upscaler_kernels.h"
 #include "models/h3/video_vae_config.h"
@@ -37,6 +38,7 @@ namespace tela::model {
 namespace {
 
 constexpr int k_default_slab = 16;
+constexpr int k_max_auto_slab = 24;
 constexpr int k_ring_slots = 2;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
 
@@ -120,6 +122,10 @@ struct StaticDeviceWeights {
   float* norm_out_b = nullptr;
   __nv_bfloat16* conv_out_w = nullptr;
   float* conv_out_b = nullptr;
+  float* sr_dw_w = nullptr;
+  float* sr_dw_b = nullptr;
+  __nv_bfloat16* sr_pw_w = nullptr;
+  __nv_bfloat16* sr_pw_b = nullptr;
   std::vector<ResBlockStatic> res_blocks;
   std::vector<TemporalConvStatic> temp_blocks;
   std::vector<__nv_bfloat16*> res_conv_w;
@@ -139,6 +145,12 @@ StaticDeviceWeights carve_weights(Bump& b, const LatentUpscalerConfig& cfg, bool
   w.norm_out_b = b.alloc<float>(c, 256);
   w.conv_out_w = b.alloc<__nv_bfloat16>(std::size_t(3) * cfg.in_channels * 9 * c, 256);
   w.conv_out_b = b.alloc<float>(cfg.in_channels, 256);
+  if (cfg.has_spatial_residual) {
+    w.sr_dw_w = b.alloc<float>(std::size_t(c) * 9, 256);
+    w.sr_dw_b = b.alloc<float>(c, 256);
+    w.sr_pw_w = b.alloc<__nv_bfloat16>(std::size_t(c) * c, 256);
+    w.sr_pw_b = b.alloc<__nv_bfloat16>(c, 256);
+  }
 
   const int n_res = cfg.total_res_blocks();
   w.res_blocks.resize(std::size_t(n_res));
@@ -267,16 +279,44 @@ struct StreamSchedule {
   std::vector<Dtype> dtypes;
 };
 
-void upload_static_and_prepare(const Safetensors& st, const LatentUpscalerConfig& cfg, float scale, bool resident,
-                               StaticDeviceWeights& w, StreamSchedule& sched, PinnedUploader& uploader,
-                               void* raw_stage_dev, cudaStream_t stream) {
+void load_latent_stats(const Safetensors& st, const std::filesystem::path& vae_checkpoint, int c_in,
+                       std::vector<float>& mean_out, std::vector<float>& std_out) {
+  auto try_from = [&](const Safetensors& src) -> bool {
+    if (!src.has("latents_mean") || !src.has("latents_std")) return false;
+    const TensorView& m = src.at("latents_mean");
+    const TensorView& s = src.at("latents_std");
+    if (!is_float_dtype(m.dtype) || !is_float_dtype(s.dtype) || m.shape.size() != 1 || s.shape.size() != 1 ||
+        m.shape[0] != c_in || s.shape[0] != c_in)
+      return false;
+    mean_out = read_as<float>(src, "latents_mean");
+    std_out = read_as<float>(src, "latents_std");
+    return true;
+  };
+  if (try_from(st)) return;
+  if (!vae_checkpoint.empty()) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(vae_checkpoint, ec) && !ec) {
+      const Safetensors vae_st(vae_checkpoint);
+      if (try_from(vae_st)) return;
+    }
+  }
+  mean_out.assign(vae::k_default_latents_mean.begin(), vae::k_default_latents_mean.begin() + c_in);
+  std_out.assign(vae::k_default_latents_std.begin(), vae::k_default_latents_std.begin() + c_in);
+}
+
+void upload_static_and_prepare(const Safetensors& st, const std::filesystem::path& vae_checkpoint,
+                               const LatentUpscalerConfig& cfg, float scale, bool resident, StaticDeviceWeights& w,
+                               StreamSchedule& sched, PinnedUploader& uploader, void* raw_stage_dev,
+                               cudaStream_t stream) {
   const int c = cfg.channels;
   const int c_in = cfg.in_channels;
   const int c_in_pad = int(round_up(std::size_t(c_in), 32));
   const std::vector<float> e_tilde = compute_scale_embedding(st, cfg, scale);
 
-  uploader.upload(w.latents_mean, vae::k_default_latents_mean.data(), std::size_t(c_in) * sizeof(float), stream);
-  uploader.upload(w.latents_std, vae::k_default_latents_std.data(), std::size_t(c_in) * sizeof(float), stream);
+  std::vector<float> lat_mean, lat_std;
+  load_latent_stats(st, vae_checkpoint, c_in, lat_mean, lat_std);
+  uploader.upload(w.latents_mean, lat_mean.data(), std::size_t(c_in) * sizeof(float), stream);
+  uploader.upload(w.latents_std, lat_std.data(), std::size_t(c_in) * sizeof(float), stream);
 
   upload_conv3d_raw_and_transpose(st, "conv_in.weight", c, c_in, c_in_pad, w.conv_in_w, raw_stage_dev, uploader,
                                   stream);
@@ -294,6 +334,12 @@ void upload_static_and_prepare(const Safetensors& st, const LatentUpscalerConfig
   upload_f32("norm_out.weight", w.norm_out_w);
   upload_f32("norm_out.bias", w.norm_out_b);
   upload_f32("conv_out.bias", w.conv_out_b);
+  if (cfg.has_spatial_residual) {
+    upload_f32("spatial_residual.depthwise.weight", w.sr_dw_w);
+    upload_f32("spatial_residual.depthwise.bias", w.sr_dw_b);
+    upload_bf16("spatial_residual.pointwise.weight", w.sr_pw_w);
+    upload_bf16("spatial_residual.pointwise.bias", w.sr_pw_b);
+  }
 
   if (!resident) sched.pieces.slot_bytes = round_up(cfg.max_raw_conv_bytes, 256);
 
@@ -415,6 +461,7 @@ void run_stage_blocks(const LatentUpscalerConfig& cfg, const std::vector<Upscale
     } else {
       const TemporalConvStatic& tc = wt.temp_blocks[std::size_t(tc_idx)];
       norm::group_norm_stats_bf16(a.x, a.stats, a.gn_ws, 1, thw, c, cfg.groups, cfg.gn_eps, stream);
+      const bool single_slab = (slab >= t);
       for (int t0 = 0; t0 < t; t0 += slab) {
         const SlabBounds sb = upscaler_slab_bounds(t0, slab, t, tc_radius);
         const int n_in = sb.b - sb.a;
@@ -423,9 +470,15 @@ void run_stage_blocks(const LatentUpscalerConfig& cfg, const std::vector<Upscale
                                     1, n_in * hw, c, cfg.groups, true, stream);
         latent_upscaler::temporal_dwconv_ndhwc_bf16(a.norm_buf, tc.dw_w, tc.dw_b, a.dw_buf, n_in, n_out, sb.t_offset,
                                                     hw, c, cfg.temporal_kernel, stream);
+        __nv_bfloat16* y_slab = (single_slab ? a.x : a.h) + std::size_t(sb.t0) * frame_elems;
+        if (!single_slab) {
+          CUDA_CHECK(cudaMemcpyAsync(y_slab, a.x + std::size_t(sb.t0) * frame_elems,
+                                     std::size_t(n_out) * frame_elems * sizeof(__nv_bfloat16),
+                                     cudaMemcpyDeviceToDevice, stream));
+        }
         linear::dense_gemm({.w = tc.pw_w,
                             .x = a.dw_buf,
-                            .y = a.h + std::size_t(sb.t0) * frame_elems,
+                            .y = y_slab,
                             .bias = tc.pw_b,
                             .m = n_out * hw,
                             .n = c,
@@ -433,13 +486,40 @@ void run_stage_blocks(const LatentUpscalerConfig& cfg, const std::vector<Upscale
                             .ab_type = CUDA_R_16BF,
                             .cd_type = CUDA_R_16BF,
                             .compute = CUBLAS_COMPUTE_32F,
+                            .beta = 1.0f,
                             .workspace = a.blas_ws,
                             .workspace_bytes = vae::k_blas_ws_bytes},
                            stream);
       }
-      norm::add_inplace(a.x, a.h, std::size_t(thw) * c, stream);
+      if (!single_slab) std::swap(a.x, a.h);
       ++tc_idx;
     }
+  }
+}
+
+void run_spatial_residual(const LatentUpscalerConfig& cfg, const StaticDeviceWeights& wt, ActivationBufs& a, int t,
+                          int h, int w, int slab, cudaStream_t stream) {
+  const int c = cfg.channels;
+  const int hw = h * w;
+  const std::size_t frame_elems = std::size_t(hw) * c;
+  for (int t0 = 0; t0 < t; t0 += slab) {
+    const int n_out = std::min(slab, t - t0);
+    __nv_bfloat16* x_slab = a.x + std::size_t(t0) * frame_elems;
+    latent_upscaler::spatial_dwconv3x3_silu_ndhwc_bf16(x_slab, wt.sr_dw_w, wt.sr_dw_b, a.dw_buf, n_out, h, w, c, stream);
+    linear::dense_gemm({.w = wt.sr_pw_w,
+                        .x = a.dw_buf,
+                        .y = x_slab,
+                        .bias = wt.sr_pw_b,
+                        .m = n_out * hw,
+                        .n = c,
+                        .k = c,
+                        .ab_type = CUDA_R_16BF,
+                        .cd_type = CUDA_R_16BF,
+                        .compute = CUBLAS_COMPUTE_32F,
+                        .beta = 1.0f,
+                        .workspace = a.blas_ws,
+                        .workspace_bytes = vae::k_blas_ws_bytes},
+                       stream);
   }
 }
 
@@ -482,37 +562,36 @@ std::size_t upscaler_activation_bytes(const LatentUpscalerConfig& cfg, int t, in
 
 UpscalerMemPlan plan_upscaler_memory(const LatentUpscalerConfig& cfg, int t, int h1, int w1, int h2, int w2,
                                      std::size_t avail_no_evict_bytes, std::size_t avail_after_park_bytes) {
-  const std::size_t act16 = upscaler_activation_bytes(cfg, t, h1, w1, h2, w2, k_default_slab);
-  if (vram::sat_add(cfg.resident_weight_bytes, act16) <= avail_no_evict_bytes) {
-    return {.tier = UpscalerMemPlan::Tier::resident_no_evict,
-            .resident = true,
-            .needs_park = false,
-            .slab = k_default_slab,
-            .activation_bytes = act16,
-            .weight_bytes = cfg.resident_weight_bytes,
-            .total_vram_bytes = cfg.resident_weight_bytes + act16};
-  }
-  if (vram::sat_add(cfg.stream_weight_bytes, act16) <= avail_no_evict_bytes) {
-    return {.tier = UpscalerMemPlan::Tier::stream_no_evict,
-            .resident = false,
-            .needs_park = false,
-            .slab = k_default_slab,
-            .activation_bytes = act16,
-            .weight_bytes = cfg.stream_weight_bytes,
-            .total_vram_bytes = cfg.stream_weight_bytes + act16};
-  }
-  for (int slab : {16, 8, 4, 2, 1}) {
-    const std::size_t act = upscaler_activation_bytes(cfg, t, h1, w1, h2, w2, slab);
-    if (vram::sat_add(cfg.stream_weight_bytes, act) <= avail_after_park_bytes) {
-      return {.tier = UpscalerMemPlan::Tier::stream_after_park,
-              .resident = false,
-              .needs_park = true,
-              .slab = slab,
-              .activation_bytes = act,
-              .weight_bytes = cfg.stream_weight_bytes,
-              .total_vram_bytes = cfg.stream_weight_bytes + act};
+  const int full_slab = std::min(t, k_max_auto_slab);
+  auto try_tier = [&](UpscalerMemPlan::Tier tier, bool resident, bool needs_park, std::size_t weight_bytes,
+                      std::size_t budget, std::initializer_list<int> candidates) -> std::optional<UpscalerMemPlan> {
+    int prev = -1;
+    for (int cand : candidates) {
+      const int slab = std::min(t, std::max(1, cand));
+      if (slab == prev) continue;
+      prev = slab;
+      const std::size_t act = upscaler_activation_bytes(cfg, t, h1, w1, h2, w2, slab);
+      if (vram::sat_add(weight_bytes, act) <= budget) {
+        return UpscalerMemPlan{.tier = tier,
+                               .resident = resident,
+                               .needs_park = needs_park,
+                               .slab = slab,
+                               .activation_bytes = act,
+                               .weight_bytes = weight_bytes,
+                               .total_vram_bytes = weight_bytes + act};
+      }
     }
-  }
+    return std::nullopt;
+  };
+  if (auto p = try_tier(UpscalerMemPlan::Tier::resident_no_evict, true, false, cfg.resident_weight_bytes,
+                        avail_no_evict_bytes, {full_slab, k_default_slab}))
+    return *p;
+  if (auto p = try_tier(UpscalerMemPlan::Tier::stream_no_evict, false, false, cfg.stream_weight_bytes,
+                        avail_no_evict_bytes, {full_slab, k_default_slab}))
+    return *p;
+  if (auto p = try_tier(UpscalerMemPlan::Tier::stream_after_park, false, true, cfg.stream_weight_bytes,
+                        avail_after_park_bytes, {full_slab, k_default_slab, 8, 4, 2, 1}))
+    return *p;
   const std::size_t act1 = upscaler_activation_bytes(cfg, t, h1, w1, h2, w2, 1);
   return {.tier = UpscalerMemPlan::Tier::tight_slab1_fallback,
           .resident = false,
@@ -521,6 +600,11 @@ UpscalerMemPlan plan_upscaler_memory(const LatentUpscalerConfig& cfg, int t, int
           .activation_bytes = act1,
           .weight_bytes = cfg.stream_weight_bytes,
           .total_vram_bytes = cfg.stream_weight_bytes + act1};
+}
+
+bool LatentUpscaler::has_spatial_residual(const Safetensors& st) noexcept {
+  return st.has("spatial_residual.depthwise.weight") || st.has("spatial_residual.depthwise.bias") ||
+         st.has("spatial_residual.pointwise.weight") || st.has("spatial_residual.pointwise.bias");
 }
 
 LatentUpscalerConfig LatentUpscaler::probe(const Safetensors& st) {
@@ -574,6 +658,14 @@ LatentUpscalerConfig LatentUpscaler::probe(const Safetensors& st) {
                         cfg.max_raw_conv_bytes);
   if (cfg.temporal_kernel <= 0) throw std::runtime_error("latent_upscaler: missing TemporalConv block");
 
+  if (has_spatial_residual(st)) {
+    expect_float(st, "spatial_residual.depthwise.weight", {channels, 1, 1, 3, 3});
+    expect_float(st, "spatial_residual.depthwise.bias", {channels});
+    expect_float(st, "spatial_residual.pointwise.weight", {channels, channels, 1, 1, 1});
+    expect_float(st, "spatial_residual.pointwise.bias", {channels});
+    cfg.has_spatial_residual = true;
+  }
+
   Bump b_res = Bump::measure();
   (void)carve_weights(b_res, cfg, true);
   cfg.resident_weight_bytes = b_res.bytes();
@@ -605,7 +697,7 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
   const LatentUpscalerConfig cfg = probe(st);
 
   const std::size_t avail_no_evict =
-      opts.avail_no_evict_bytes.value_or(vram::usable_bytes_or_fallback(opts.device, 0, opts.vram_budget_bytes));
+      opts.avail_no_evict_bytes.value_or(vram::usable_bytes(opts.device, 0, opts.vram_budget_bytes));
   const std::size_t avail_after_park = opts.avail_after_park_bytes.value_or(avail_no_evict);
 
   UpscalerMemPlan plan = plan_upscaler_memory(cfg, t, h1, w1, h2, w2, avail_no_evict, avail_after_park);
@@ -623,14 +715,14 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
   if (plan.tier == UpscalerMemPlan::Tier::tight_slab1_fallback) {
     log("[tela:perf]", "event=latent_upscaler_tight_vram reason=exceeds_budget impact=slab1_best_effort");
     perf::state().note("latent_upscaler_tight_vram", "latent upscaler exceeds VRAM budget; attempting SLAB=1");
-  } else if (plan.slab < k_default_slab) {
+  } else if (plan.slab < std::min(t, k_default_slab)) {
     log("[tela:perf]", std::format("event=latent_upscaler_slab reason=vram_budget impact=slab_{}", plan.slab));
     perf::state().note("latent_upscaler_slab", "latent upscaler reduced temporal slab to fit VRAM budget");
   }
 
   const os::HostTier host_tier =
       opts.force_host_tier.value_or(os::plan_host_tier(cfg.checkpoint_bytes, k_upload_slot_bytes * 2,
-                                                       vram::probe_host_budget(opts.device)));
+                                                       cuda::probe_host_budget(opts.device)));
   if (host_tier == os::HostTier::disk) {
     log("[tela:perf]", "event=latent_upscaler_disk_tier reason=host_ram_budget impact=disk_streaming");
     perf::state().note("latent_upscaler_disk_tier", "latent upscaler streaming weights from disk");
@@ -654,11 +746,14 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
   ActivationBufs act = carve_activations(ctx, cfg, t, h1, w1, h2, w2, plan.slab);
 
   StreamSchedule sched;
-  const float scale = 0.5f * (float(w2) / float(w1) + float(h2) / float(h1));
+  const float scale = cfg.has_spatial_residual
+                          ? float(std::sqrt((double(h2) * double(w2)) / (double(h1) * double(w1))))
+                          : 0.5f * (float(w2) / float(w1) + float(h2) / float(h1));
   {
     auto stage_sc = ctx.scope();
     void* raw_stage = ctx.alloc_ws(std::max(cfg.max_raw_conv_bytes, std::size_t(1))).data;
-    upload_static_and_prepare(st, cfg, scale, plan.resident, wt, sched, uploader, raw_stage, stream);
+    upload_static_and_prepare(st, opts.vae_checkpoint, cfg, scale, plan.resident, wt, sched, uploader, raw_stage,
+                              stream);
   }
 
   const int c_in = cfg.in_channels;
@@ -711,6 +806,7 @@ std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoi
 
     latent_upscaler::resize_bilinear_ndhwc_bf16(act.x, act.h, t, h1, w1, h2, w2, cfg.channels, stream);
     std::swap(act.x, act.h);
+    if (cfg.has_spatial_residual) run_spatial_residual(cfg, wt, act, t, h2, w2, plan.slab, stream);
 
     run_stage_blocks(cfg, cfg.out_blocks, wt, sched, ring_ptr, res_idx, tc_idx, act, t, h2, w2, plan.slab,
                      opts.cancel_flag, stream);

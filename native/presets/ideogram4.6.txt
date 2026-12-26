@@ -1,6 +1,4 @@
---steps 12
---sampler euler
---width 1024
---height 1024
---quant dit=int8
---quant text=int8
+steps=12
+sampler=euler
+quant=dit=int8
+quant=text=int8

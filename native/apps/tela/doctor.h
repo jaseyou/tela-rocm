@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
@@ -161,7 +162,7 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
   auto scan_subdir = [&](const char* sub, std::vector<std::string>& out) {
     std::set<std::string> seen;
     const bool allow_sharded = std::string_view(sub) == "text_encoders";
-    const bool allow_depth2 = std::string_view(sub) == "loras";
+    const bool allow_depth2 = parse::allows_nested_lookup(sub);
     for (const parse::ModelRoot& rt : active_roots) {
       std::error_code ec;
       const fs::path d = rt.dir / sub;
@@ -169,23 +170,29 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
       for (const auto& entry : fs::directory_iterator(d, fs::directory_options::skip_permission_denied, ec)) {
         std::error_code f_ec;
         const fs::path p = entry.path();
-        const std::string fn = p.filename().string();
+        const std::string fn = parse::utf8_from_path(p.filename());
         if (fs::is_regular_file(p, f_ec) && !f_ec) {
           if (ascii_lower(p.extension().string()) == ".safetensors" && seen.insert(fn).second) out.push_back(fn);
           continue;
         }
-        std::error_code d2_ec;
-        if (!fs::is_directory(p, d2_ec) || d2_ec) continue;
         if (allow_sharded) {
-          std::error_code idx_ec;
-          if (fs::is_regular_file(p / "model.safetensors.index.json", idx_ec) && !idx_ec && seen.insert(fn).second)
-            out.push_back(fn);
-        } else if (allow_depth2) {
+          std::error_code d2_ec;
+          if (fs::is_directory(p, d2_ec) && !d2_ec) {
+            std::error_code idx_ec;
+            if (fs::is_regular_file(p / "model.safetensors.index.json", idx_ec) && !idx_ec && seen.insert(fn).second)
+              out.push_back(fn);
+          }
+        }
+      }
+      if (allow_depth2) {
+        for (const fs::path& p : parse::sorted_subdirs(d)) {
+          const std::string fn = parse::utf8_from_path(p.filename());
+          std::error_code d2_ec;
           for (const auto& sub_entry : fs::directory_iterator(p, fs::directory_options::skip_permission_denied, d2_ec)) {
             std::error_code sf_ec;
             const fs::path sp = sub_entry.path();
             if (fs::is_regular_file(sp, sf_ec) && !sf_ec && ascii_lower(sp.extension().string()) == ".safetensors") {
-              const std::string rel = fn + "/" + sp.filename().string();
+              const std::string rel = fn + "/" + parse::utf8_from_path(sp.filename());
               if (seen.insert(rel).second) out.push_back(rel);
             }
           }
@@ -213,6 +220,14 @@ inline std::string l2_hints_off_reason(int cuda_toolkit_ver, const std::string& 
 }
 
 inline void probe_gpu_device(DoctorReport& r, int device) {
+  if (!os::has_cuda_driver()) {
+    r.cuda_ok = false;
+    r.kernel_image_ok = false;
+    r.kernel_image_error = "cudaErrorInsufficientDriver";
+    r.support_status = "cuda_error";
+    return;
+  }
+
   auto fail = [&](cudaError_t err) {
     (void)cudaGetLastError();
     const char* name = cudaGetErrorName(err);
@@ -252,9 +267,8 @@ inline void probe_gpu_device(DoctorReport& r, int device) {
   r.gpu_name = parse::clean_gpu_name(prop.name);
   r.cc = prop.major * 10 + prop.minor;
   r.unified_memory = (prop.integrated != 0);
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) r.vram_free_bytes = free_b, r.vram_total_bytes = total_b;
-  else (void)cudaGetLastError();
+  if (const auto info = cuda::try_device_vram_info(device))
+    r.vram_free_bytes = info->free_bytes, r.vram_total_bytes = info->total_bytes;
   (void)cudaDriverGetVersion(&r.driver_version);
   (void)cudaRuntimeGetVersion(&r.runtime_version);
 
@@ -291,9 +305,9 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.pin_free_bytes = budget.pin_free_bytes, r.allow_pin = budget.allow_pin;
   r.ram_budget_bytes = os::host_ram_budget_bytes();
   for (const char* env_name :
-       {"TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_SPILL_DIR", "TELA_VRAM_BUDGET", "TELA_RAM_BUDGET",
-        "TELA_GPU_LIMIT", "TELA_PRELOAD_CODECS", "TELA_OUTPUT_DIR", "TELA_CRF", "TELA_PREVIEW_PROTO", "TELA_FFMPEG",
-        "TELA_FFPROBE"}) {
+       {"TELA_MODELS", "COMFYUI_MODELS", "HF_HUB_CACHE", "HF_HOME", "TELA_CACHE", "TELA_SPILL_DIR", "TELA_VRAM_BUDGET",
+        "TELA_RAM_BUDGET", "TELA_GPU_LIMIT", "TELA_PRELOAD_CODECS", "TELA_STRICT_FASTPATH", "TELA_OUTPUT_DIR",
+        "TELA_CRF", "TELA_PREVIEW_PROTO", "TELA_FFMPEG", "TELA_FFPROBE"}) {
     if (const std::string val = os::env_var(env_name); !val.empty()) r.env_overrides.emplace(env_name, val);
   }
   r.ffmpeg_version = probe_media_tool_version("ffmpeg");

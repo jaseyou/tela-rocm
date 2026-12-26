@@ -208,7 +208,7 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
 
 ### Critical H3 engine quirks
 
-- **Defaults (`--shift`, `--cfg`, `--seed`, `--audio`):** Default `--shift` is `12/3` (`video/audio`), default `--cfg` is `1.0`, and default `--seed` is `0` (`--seed -1` or `random` for random). Default `--audio` is `forced` when a single guide video or canvas with audio is present (still encodes guide audio through `minimax_h3_audio_vae_fp32.safetensors`), `generate` when no guide audio is present (or with `>= 2` videos / `>= 2` audio refs), and `none` for stills (`--frames 1` / `H3-Image`).
+- **Defaults (`--shift`, `--cfg`, `--seed`, `--audio`):** Default `--shift` is `12/3` (`video/audio`), default `--cfg` is `1.0` (`--cfg > 1.0` requires non-empty `--prompt-neg`), and default `--seed` is random (`0`, `-1`, or `random`; pass `>= 1` for deterministic). Default `--audio` is `forced` when a single guide video or canvas with audio is present (still encodes guide audio through `minimax_h3_audio_vae_fp32.safetensors`), `generate` when no guide audio is present (or with `>= 2` videos / `>= 2` audio refs), and `none` for stills (`--frames 1` / `H3-Image`).
 - **The `default.txt` + `--lora` behavior:** Omitting both `--checkpoint` and `--preset` auto-loads `presets/default.txt` (`Singularity INT8` + Pika 6-step LoRA + Pika knots + `spark=on`) and logs `default.txt (auto)` at startup and in the banner. Passing `--checkpoint` or `--preset` skips `default.txt` — dropping both Pika LoRA and `spark=on`. Always pass `--spark on` for video and `>= 8 MP` stills, and pass Pika's `--sampler lcm --knots ...` explicitly whenever using Pika with `--checkpoint` (default `--shift` is already `12/3`). Passing `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:...` without `--checkpoint` cleanly overrides `default.txt`'s Pika entry (never double-loads), and duplicate explicit `--lora` files pointing to the same file on disk are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice. Conversely, never pass a different turbo LoRA without `--checkpoint`, `--preset`, or `--lora none` first, or you will stack two turbo LoRAs onto Pika's knots. When running `--preset anyflow2-ref2va` or `--preset anyflow2-t2va` with an INT4/NVFP4 checkpoint, pass `--lora none --lora anyflow2_...:1.0:branch` to clear the preset's `:fold` LoRA first.
 - **`--quant` auto-selection (`text=int4`/`w4a8` vs `text=w4a16`):** `dit` auto-selects `w4a8` on INT4, `nvfp4` on NVFP4, and `int8` on INT8. `text=auto` (default) picks `nvfp4_awq` → `nvfp4` → `w4a8` (`qwen3vl_32b_minimax_h3_int4.safetensors`) → `int8` → `bf16` on Blackwell, and `w4a8` → `int8` → `bf16` on Ampere/Ada. Both `--quant text=int4` and `--quant text=w4a8` load prebuilt `qwen3vl_32b_minimax_h3_int4.safetensors` as W4A8 and fail fast if missing (use `--quant text=w4a16` to explicitly opt into slow on-the-fly CPU W4A16 repacking of the INT8 file); omit `--quant text=...` to let `text=auto` fall back cleanly. Pass **both** `--quant dit=int8 --quant text=int8` whenever you want full INT8 parity while 4-bit weights are installed.
 - **Video FPS, frame cadence (`17k + 5` at 24 fps) & aspect ratio priority:**
@@ -231,12 +231,31 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --sampler euler --steps 25 --shift 6/3 --cfg 4.5 \
     --guidance zero-star,tcfg,norm=1.0 --slg 7,8,9:scale=2.5:range=0.1..0.5 \
     --size 1280x704 --frames 73 --audio generate --seed 42 \
-    --prompt @/abs/t2v_prompt.txt -o /abs/t2v_guided.mp4
+    --prompt @/abs/t2v_prompt.txt --prompt-neg "blurry, deformed, low quality, jitter, artifacts" \
+    -o /abs/t2v_guided.mp4
   ```
-- **Spectral Tracing with `--spectral`:** Coarse-to-fine latent resolution for single-stage samplers `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. `--spectral on[:<delta>[:<min_scale>]]` starts at `0.65` latent scale by default and grows to full size online. `--spectral fixed:<schedule>` follows explicit `HxW@step` or `scale@step` stages such as `fixed:0.65@0,1.0@2`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step`, `--guidance` stages, and `--slg`:
+- **Spectral Tracing with `--spectral`:** Coarse-to-fine latent resolution (`off | on[:<delta>[:<min_scale>]|:<schedule>] | speed[:<delta>[:<min_scale>]|:<schedule>]`) for single-stage samplers `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. `--spectral on` starts the generated video at `0.65` latent scale and grows to full size online while keeping `--ref` images and guide videos full-res on every step (bare `--spectral` equals `on`). `--spectral speed` additionally shrinks dense `--ref` latents via amplitude-preserving orthonormal 2D-DCT with aligned RoPE on coarse steps when dense references are `>= 10%` of total tokens (zero overhead on T2V / `--first-frame` I2V), then restores full resolution for all detail steps (`−7.2%` to `−9.7%` faster than `on`, `−26%` to `−29%` vs `off` on RTX 3090, `+0 B` VRAM, `0.0 dB` audio drift). Both `on` and `speed` accept optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages such as `on:0.65@0,1.0@2` or `speed:0.65@0,1.0@2`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step`, `--guidance` stages, and `--slg`:
   ```bash
   tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \
     --prompt @/abs/still_prompt.txt -o /abs/still_spectral.png
+  ```
+- **TaoMate-RefVSR 2K upscaling (`--latent-upscaler upsampler.safetensors:x2`):** Native latent-space 2K super-resolution using the RefVSR LoRA and spatial-residual upsampler, auto-detected from the upsampler checkpoint. Defaults to `:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked canvas audio, and automatic `--spark-warmup 0` when `--spark on` is set without an explicit warmup. Pass `--canvas <clip.mp4>` to upscale an existing clip directly, or omit `--canvas` to chain after stage-1 generation. Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity; fits in `--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown:
+  ```bash
+  tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 \
+    --lora adapter.safetensors:1.0 \
+    --latent-upscaler upsampler.safetensors:x2 --spark on \
+    --canvas /abs/clip.mp4 --ref /abs/face.png \
+    --prompt @/abs/prompt.txt -o /abs/clip_refvsr_2k.mp4
+  ```
+- **LiteCa step caching with `--step-cache liteca`:** Built for multi-step un-distilled Base H3 runs with `--steps 25` and a deterministic ODE sampler (`--sampler euler`, `dpmpp_2m`, `res_multistep`, or `piflow`) with zero extra knobs. On Base H3 with `--spark on` and `--lora none`, measured speedups are `1.88×` DiT on `--cfg 2.5` at `29.52 dB` PSNR and `1.56×–1.80×` DiT on `--cfg 1.0`, while keeping CUDA Graphs active on anchor steps and `0.0 dB` audio drift. Automatically bypassed on schedules with fewer than 10 steps such as 6-step distilled Pika, stochastic samplers (`lcm`, `er_sde`, `euler_ancestral`, `dpmpp_2m_sde`, `dpmpp_3m_sde`), multi-stage `res_2s`, windowed, `--spectral`, `--slg`, `--controlnet`, and partial-mask runs:
+  ```bash
+  tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+    --quant dit=int8 --quant text=int8 --lora none --spark on \
+    --step-cache liteca --sampler euler --steps 25 --cfg 2.5 \
+    --size 576x1024 --frames 73 \
+    --prompt @/abs/prompt.txt --prompt-neg "blurry, deformed, low quality, jitter, artifacts" \
+    -o /abs/out_liteca.mp4
   ```
 
 ### Hardware precision matrix

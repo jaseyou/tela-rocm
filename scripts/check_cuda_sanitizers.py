@@ -46,6 +46,12 @@ def find_sanitizer() -> str | None:
     found = shutil.which("compute-sanitizer")
     if found:
         return found
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path:
+        for name in ("compute-sanitizer.exe", "compute-sanitizer"):
+            cand = Path(cuda_path) / "bin" / name
+            if cand.is_file():
+                return str(cand)
     cuda_bin = Path("/usr/local/cuda/bin/compute-sanitizer")
     return str(cuda_bin) if cuda_bin.is_file() else None
 
@@ -145,7 +151,7 @@ def build_sanitizer_cmd(
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
-        cmd += ["--initcheck-track-filtered-global-memory", "no"]
+        cmd += ["--initcheck-address-space", "all"]
     cmd.extend(test.command)
     if use_fast and test.supports_fast and "--fast" not in test.command:
         cmd.append("--fast")
@@ -184,12 +190,18 @@ def run_one(
         return RunResult(test.name, bin_name, tool, "FAIL", proc.returncode, dt, summary, out)
     except subprocess.TimeoutExpired as exc:
         dt = time.monotonic() - t0
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        if isinstance(exc.stdout, bytes):
+            out = exc.stdout.decode("utf-8", errors="replace")
+        elif isinstance(exc.stdout, str):
+            out = exc.stdout
+        else:
+            out = ""
         return RunResult(test.name, bin_name, tool, "TIMEOUT", 124, dt, f"timed out after {timeout_s}s", out)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run compute-sanitizer sweeps across CTest L0 GPU tests")
+    ap.add_argument("build_pos", nargs="?", default=None, help="Optional positional CMake build directory")
     ap.add_argument("--build", "--build-dir", dest="build_dir", help="CMake build directory (default: build)")
     ap.add_argument(
         "--tools",
@@ -199,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--full",
         action="store_true",
-        help="Full sweep: add initcheck (--initcheck-track-filtered-global-memory no), memcheck --leak-check full, disable --fast",
+        help="Full sweep: add initcheck (--initcheck-address-space all), memcheck --leak-check full, disable --fast",
     )
     ap.add_argument("--filter", dest="pattern", help="Regex filter over CTest names or binary names")
     ap.add_argument("--fast", dest="fast", action="store_true", default=None, help="Pass --fast to tests declaring sanitizer_fast")
@@ -218,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     use_fast = (not args.full) if args.fast is None else bool(args.fast)
-    build_dir = resolve_build_dir(args.build_dir)
+    build_dir = resolve_build_dir(args.build_dir or args.build_pos)
 
     try:
         discovered = discover_l0_tests(build_dir, label=args.label)
@@ -309,7 +321,15 @@ def main(argv: list[str] | None = None) -> int:
             ),
             encoding="utf-8",
         )
-    return 0 if failed == 0 else 1
+    if failed > 0:
+        return 1
+    if passed == 0:
+        print(
+            f"error: 0 compute-sanitizer invocations passed ({skipped} skipped); failing closed",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

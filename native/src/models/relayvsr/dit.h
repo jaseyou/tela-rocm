@@ -161,6 +161,7 @@ class RelayDit {
 
  private:
   void ensure_restored(cudaStream_t stream);
+  void ensure_scratch(std::size_t bytes);
   void ensure_rope(int k_frames, int hp, int wp, cudaStream_t stream);
   void ensure_kv_cache(int hp, int wp, bool needed);
   void stage_all_resident_mods(cudaStream_t stream);
@@ -211,6 +212,7 @@ class RelayDit {
   int kv_hp_ = 0, kv_wp_ = 0;
 
   Arena scratch_;
+  model::PinnedStepStage step_stage_;
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
 };
 

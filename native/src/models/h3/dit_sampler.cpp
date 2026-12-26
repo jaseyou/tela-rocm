@@ -3,6 +3,7 @@
 #include "models/h3/controlnet.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -14,8 +15,9 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
 #include "models/common/sampler.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 #include "models/h3/dit_graph.h"
+#include "models/h3/dit_liteca.h"
 #include "models/h3/dit_spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
@@ -23,12 +25,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -42,6 +46,23 @@ int text_rows(const Request& request) { return int(request.text.size() / text_di
 
 bool is_all(const std::vector<float>& values, float value) {
   return std::all_of(values.begin(), values.end(), [&](float v) { return v == value; });
+}
+
+bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_mode,
+                                const vram::Pick& host_pick, const H3Mode* host_mode,
+                                bool has_blocks, os::HostTier host_tier) noexcept {
+  if (host_pick.index < 0 || !host_mode || host_tier == os::HostTier::disk) return false;
+  if (vram_pick.index < 0 || !vram_mode) return true;
+  if (has_blocks && host_pick.resident_blocks != vram_pick.resident_blocks)
+    return host_pick.resident_blocks > vram_pick.resident_blocks;
+  if (host_tier != os::HostTier::host_pinned) return false;
+  auto qkv_penalty = [](int q) noexcept -> std::int64_t {
+    return q == 0 ? std::numeric_limits<std::int64_t>::min() : -std::int64_t(q);
+  };
+  auto rank = [&](const H3Mode& m) noexcept {
+    return std::tuple{m.head_groups, m.stream_branch ? 1 : 0, qkv_penalty(m.qkv_chunk)};
+  };
+  return rank(*host_mode) < rank(*vram_mode);
 }
 
 void init_text_tables(Model& model, int n_text, cudaStream_t stream) {
@@ -62,8 +83,12 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
     const float sigma_v = std::max(eval.sigma, 1e-6f);
     audio_factor = (sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio)) / request.audio_scale;
   }
+  const float video_aug = request.prefix_noise_aug > 0.f
+                              ? pinned_video_timestep(request.prefix_noise_aug, eval.sigma, k_visual_pin)
+                              : request.visual_aug;
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
-                    request.visual_aug, audio_factor, stream, diff_threshold_for_step(request, eval.step, false));
+                    video_aug, audio_factor, stream,
+                    diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false));
 }
 
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
@@ -83,7 +108,8 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   std::vector<std::int32_t> audio_head_t(b.audio_head_t ? std::size_t(eval_count) * b.audio_head_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod = assign_modulation(request, ev.sigma, diff_threshold_for_step(request, ev.step));
+    const Modulation mod =
+        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
     std::copy(mod.timesteps.begin(), mod.timesteps.end(), t.begin() + std::size_t(idx) * b.timesteps);
     std::copy(mod.ranges.begin(), mod.ranges.end(), ranges.begin() + std::size_t(idx) * b.range_count);
     if (b.row_mod)
@@ -381,7 +407,8 @@ std::size_t measure_cfg_arena(const Model& model, const Request& u_req, const pl
   range_count_out = 0;
   bool use_row_mod = false;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod = assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req, ev.step));
+    const Modulation mod =
+        assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
     range_count_out = std::max(range_count_out, int(mod.ranges.size()));
     use_row_mod = use_row_mod || mod.use_row_mod;
   }
@@ -441,7 +468,8 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   std::vector<std::int32_t> u_row_mod(cfg.row_mod ? std::size_t(eval_count) * cfg.row_mod_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod = assign_modulation(cfg.req, ev.sigma, diff_threshold_for_step(cfg.req, ev.step));
+    const Modulation mod =
+        assign_modulation(cfg.req, ev.sigma, diff_threshold_for_step(cfg.req.sigmas, ev.step, cfg.req.diff_diffusion));
     std::copy(mod.ranges.begin(), mod.ranges.end(), u_ranges.begin() + std::size_t(idx) * cfg.range_count);
     if (cfg.row_mod)
       std::copy(mod.row_mod.begin(), mod.row_mod.end(), u_row_mod.begin() + std::size_t(idx) * cfg.row_mod_stride);
@@ -582,13 +610,14 @@ struct StepCacheRunner {
 void run_dwd_head(Model& model, const Request& request, const DwdCapture& capture, CfgState& cfg, Result& result,
                   cudaStream_t stream) {
   if (model.graph_cache) model.graph_cache->clear();
+  model.liteca_cache.reset();
   cfg.arena.release();
   model.arena.release();
   const std::size_t dwd_need =
       SolH3DWDHead::working_set_bytes(request.dwd_adapter, request.video_t, request.video_h, request.video_w);
   int dev = model.heap.device();
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
-  const std::size_t usable = vram::usable_bytes_or_fallback(dev, 0, model.vram_budget);
+  const std::size_t usable = vram::usable_bytes(dev, 0, model.vram_budget);
   if (usable < vram::sat_add(dwd_need, std::size_t(256) << 20)) {
     if (model.is_oneshot) {
       if (stream) gpu::sync_setup(stream);
@@ -689,16 +718,19 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
   };
 
   std::vector<H3Mode> modes;
-  modes.reserve(6);
+  modes.reserve(8);
   auto add = [&](int qkv, int g, bool sb, bool sr, RingMode rm) {
     modes.push_back({qkv, g, sb, sr, rm});
   };
   add(l2_default, 1, false, false, RingMode::block);
+  const int q4k = fused_quant ? (auto_qkv ? std::min(rows, 4096) : l2_default) : 0;
   const int q2k = fused_quant ? (auto_qkv ? std::min(rows, 2048) : l2_default) : 0;
   const int q1k = fused_quant ? (auto_qkv ? std::min(rows, 1024) : l2_default) : 0;
   const int q_base = q2k > 0 ? q2k : l2_default;
-  if (fused_quant && auto_qkv && q2k > 0 && q2k != l2_default) add(q2k, 1, false, false, RingMode::block);
+  if (fused_quant && auto_qkv && q4k > 0 && q4k != l2_default) add(q4k, 1, false, false, RingMode::block);
+  if (fused_quant && auto_qkv && q2k > 0 && q2k != l2_default && q2k != q4k) add(q2k, 1, false, false, RingMode::block);
   if (has_block_branch) add(q_base, 1, true, false, RingMode::block);
+  if (fused_quant && auto_qkv && q4k > 0 && q4k != q_base) add(q4k, 1, has_block_branch, false, RingMode::linear_2slot);
   add(q_base, 1, has_block_branch, false, RingMode::linear_2slot);
   if (fused_quant) {
     if (q2k > 0 && can_head_group(2)) add(q2k, 2, has_block_branch, true, RingMode::linear_2slot);
@@ -744,7 +776,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   bool has_video_head_t = request.force_video_head_t;
   bool has_audio_head_t = request.force_audio_head_t;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod = assign_modulation(request, ev.sigma, diff_threshold_for_step(request, ev.step));
+    const Modulation mod =
+        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
     s.timesteps = std::max(s.timesteps, int(mod.timesteps.size()));
     s.range_count = std::max(s.range_count, int(mod.ranges.size()));
     s.use_row_mod = s.use_row_mod || mod.use_row_mod;
@@ -758,7 +791,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     u_req.layout = request.layout_uncond;
     u_req.layout_no_kf = request.layout_uncond_no_kf;
     for (const EvalPoint& ev : evals) {
-      const Modulation u_mod = assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req, ev.step));
+      const Modulation u_mod =
+          assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
       s.step_ranges_cap = std::max(s.step_ranges_cap, int(u_mod.ranges.size()));
       s.use_row_mod = s.use_row_mod || u_mod.use_row_mod;
     }
@@ -904,11 +938,34 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
 }
 
-double mode_extra_ms(const H3Mode& mode, const plan::Settings& attention, double block_compute_ms) noexcept {
+double mode_extra_ms(const H3Mode& mode, const plan::Settings& attention, int rows, int sms, bool has_branch,
+                     double block_compute_ms) noexcept {
   const double step_ms = double(block_count) * block_compute_ms;
-  double extra = mode.head_groups == 4 ? 0.04 * step_ms
-                 : mode.head_groups == 2 ? 0.015 * step_ms
-                 : mode.qkv_chunk > 0 ? 0.005 * step_ms : 0.0;
+  double extra = 0.0;
+  if (mode.qkv_chunk > 0) {
+    const int n_rows = std::max(rows, 1);
+    const int n_sms = std::max(sms, 1);
+    const int g = std::max(1, mode.head_groups);
+    const int chunk_m = std::min(n_rows, mode.qkv_chunk);
+    const int chunks = div_up(n_rows, mode.qkv_chunk);
+
+    const int m_tiles = div_up(chunk_m, 128);
+    const int n_tiles = div_up(g == 1 ? (3 * heads * head_dim) : ((heads / g) * head_dim), 256);
+    const double ctas = double(m_tiles) * double(n_tiles);
+    const double ideal_waves = ctas / double(n_sms);
+    const double wave_overhead = (std::ceil(ideal_waves) / ideal_waves) - 1.0;
+
+    constexpr double k_qkv_compute_share = 0.25;
+    constexpr double k_launch_overhead_ms = 0.005;
+    const int launches_per_chunk = (g == 1) ? (has_branch ? 4 : 2) : (g * (has_branch ? 7 : 4));
+    const int base_launches = has_branch ? 3 : 2;
+    const int extra_launches = std::max(0, chunks * launches_per_chunk - base_launches);
+    const double planar_traffic_overhead = (g > 1) ? (0.03 * double(g - 1) * step_ms) : 0.0;
+
+    extra += wave_overhead * k_qkv_compute_share * step_ms +
+             double(block_count) * double(extra_launches) * k_launch_overhead_ms +
+             planar_traffic_overhead + 0.002 * step_ms;
+  }
   if (mode.stream_branch) extra += 0.002 * step_ms;
   if (mode.skip_reuse &&
       (attention.reuse_blocks > 0 || attention.step_cache == plan::StepCache::reuse ||
@@ -926,13 +983,15 @@ struct DitPlanPick {
   std::vector<H3Mode> modes;
   std::vector<vram::Option> opts;
   std::vector<std::size_t> extra_vram;
+  ControlRingPlan control_plan{};
   std::size_t budget = 0;
-  bool has_blocks = false, has_block_branch = false;
+  bool has_blocks = false, has_block_branch = false, has_control_stream = false;
 };
 
 template <class ExtraVramFn>
 DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Request* request,
-                           const plan::Settings& attention, bool record_notes, ExtraVramFn&& extra_vram_fn) {
+                           const plan::Settings& attention, bool has_control, bool record_notes,
+                           ExtraVramFn&& extra_vram_fn) {
   const Weights& w = model.weights;
   DitPlanPick out;
   out.has_block_branch = model_has_block_branch(w);
@@ -947,14 +1006,19 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
   const std::size_t control_mapped = controlnet::mapped_bytes(model);
-  const std::size_t control_fixed = controlnet::used_bytes(model);
-  out.budget = vram::usable_bytes(device,
-                                  model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
-                                  model.vram_budget, control_fixed);
+  const std::size_t lc_mapped = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
+  const std::size_t total_budget = vram::usable_bytes(
+      device, model.arena.capacity() + lc_mapped + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
+      model.vram_budget, 0);
   const double blk_ms = std::max(0.5, (double(std::max(shape.rows, 1)) / 30000.0) *
                                           (128.0 / double(std::max(1, model.profile.facts.sms))) * 8.0);
-  out.opts.reserve(out.modes.size());
-  out.extra_vram.reserve(out.modes.size());
+
+  struct ModeEval {
+    ModeMetrics mm{};
+    std::size_t ws = 0, extra = 0, fixed = 0, ring = 0;
+  };
+  std::vector<ModeEval> evals;
+  evals.reserve(out.modes.size());
   for (const H3Mode& mode : out.modes) {
     const ModeMetrics mm = compute_mode_metrics(w, mode);
     Buffers tmp_buf;
@@ -962,19 +1026,58 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
     Slots tmp_slots;
     layout_dit_slots(model, shape, request, attention, mode, tmp_buf, tmp_sc, tmp_slots);
     const std::size_t extra = extra_vram_fn(apply_skip_reuse(attention, mode.skip_reuse));
-    out.extra_vram.push_back(extra);
+    const std::size_t fixed =
+        w.non_block_bytes +
+        (mode.stream_branch && out.has_block_branch ? w.branch_non_block_bytes : model.branch_heap.used()) + extra;
+    evals.push_back({mm, tmp_slots.peak(), extra, fixed, out.has_blocks ? mm.ring_bytes : 0});
+  }
+
+  const bool can_stream_control =
+      has_control && model.controlnet != nullptr && model.controlnet->header.blocks > 0 &&
+      !model.controlnet->heap.is_fallback() &&
+      model.controlnet->block_offset.size() == std::size_t(model.controlnet->header.blocks) &&
+      model.controlnet->heap.used() > model.controlnet->non_block_bytes;
+  if (can_stream_control) {
+    const ControlNet& net = *model.controlnet;
+    const std::vector<std::size_t> cn_vmm = controlnet::block_vmm_spans(net);
+    std::size_t dit_blocks_total = 0;
+    for (std::size_t b : block_vmm) dit_blocks_total = vram::sat_add(dit_blocks_total, b);
+    const std::size_t dit_full_need =
+        vram::sat_add(vram::sat_add(model.heap.used(), model.branch_heap.used()),
+                      evals.empty() ? 0 : vram::sat_add(evals[0].ws, evals[0].extra));
+    std::size_t dit_min = std::numeric_limits<std::size_t>::max();
+    for (const ModeEval& e : evals)
+      dit_min = std::min(dit_min, vram::sat_add(vram::sat_add(e.fixed, e.ws), e.ring));
+    if (evals.empty()) dit_min = 0;
+    const JointControlPlan jp = controlnet::plan_joint_budget(
+        total_budget, dit_full_need, dit_min, dit_blocks_total, net.non_block_bytes, cn_vmm, net.block_bytes,
+        k_pcie_gbps, blk_ms);
+    out.control_plan = jp.control;
+    out.has_control_stream = jp.control.ring_bytes > 0;
+    out.budget = jp.dit_budget_bytes;
+  } else {
+    const std::size_t control_fixed = has_control ? controlnet::used_bytes(model) : control_mapped;
+    out.budget = vram::sat_sub(total_budget, control_fixed);
+    if (has_control && model.controlnet != nullptr)
+      out.control_plan = {model.controlnet->header.blocks, 0, model.controlnet->heap.used(), 0, 0};
+  }
+
+  out.opts.reserve(out.modes.size());
+  out.extra_vram.reserve(out.modes.size());
+  for (std::size_t i = 0; i < out.modes.size(); ++i) {
+    const H3Mode& mode = out.modes[i];
+    const ModeEval& e = evals[i];
+    out.extra_vram.push_back(e.extra);
     vram::Option o{
-        .fixed_bytes = w.non_block_bytes +
-                       (mode.stream_branch && out.has_block_branch ? w.branch_non_block_bytes : model.branch_heap.used()) +
-                       extra,
-        .workspace_bytes = tmp_slots.peak(),
-        .ring_bytes = out.has_blocks ? mm.ring_bytes : 0,
+        .fixed_bytes = e.fixed,
+        .workspace_bytes = vram::sat_add(e.ws, out.control_plan.ring_bytes),
+        .ring_bytes = e.ring,
         .extra_block_bytes = (out.has_blocks && mode.stream_branch && out.has_block_branch)
                                  ? std::span<const std::size_t>(branch_vmm)
                                  : std::span<const std::size_t>{},
-        .extra_ms = mode_extra_ms(mode, attention, blk_ms),
+        .extra_ms = mode_extra_ms(mode, attention, shape.rows, model.profile.facts.sms, out.has_block_branch, blk_ms),
         .non_overlap_ms = mode.ring_mode == RingMode::linear_2slot
-                              ? std::clamp(double(mm.max_qkv_bytes) / (k_pcie_gbps * 1e6), 0.5, 4.0) : 0.0,
+                              ? std::clamp(double(e.mm.max_qkv_bytes) / (k_pcie_gbps * 1e6), 0.5, 4.0) : 0.0,
         .allow_graph = !mode.stream_branch,
     };
     out.opts.push_back(o);
@@ -985,16 +1088,60 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   return out;
 }
 
+struct DitPlanChoice {
+  DitPlanPick plan;
+  bool liteca_host_history = false;
+};
+
+template <class BaseExtraFn>
+DitPlanChoice pick_dit_plan(const Model& model, const DitShape& shape, const Request* request,
+                            const plan::Settings& attention, int m_va, bool has_cfg, bool has_control,
+                            bool record_notes, BaseExtraFn&& base_extra_fn) {
+  const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
+  const int lc_rank = liteca::default_schedule(shape.steps).k_rank;
+  auto eval_for = [&](bool host_history, bool notes) {
+    return eval_dit_modes(model, shape, request, attention, has_control, notes, [&](const plan::Settings& ma) {
+      const std::size_t lc_b =
+          ma.step_cache == plan::StepCache::liteca ? liteca_vram_bytes(m_va, lc_rank, has_cfg, host_history) : 0;
+      return base_extra_fn(ma) + lc_b;
+    });
+  };
+  DitPlanChoice out{eval_for(false, record_notes), false};
+  if (use_liteca) {
+    const std::size_t existing_host = model.liteca_cache ? model.liteca_cache->host_bytes() : 0;
+    const std::size_t extra_host = vram::sat_sub(liteca_host_bytes(m_va, lc_rank, has_cfg), existing_host);
+    const os::HostTier host_tier =
+        os::plan_host_tier(extra_host, extra_host, cuda::probe_host_budget(model.heap.device()));
+    if (host_tier != os::HostTier::disk) {
+      DitPlanPick host_plan = eval_for(true, false);
+      const H3Mode* vram_mode =
+          out.plan.picked.index >= 0 ? &out.plan.modes[std::size_t(out.plan.picked.index)] : nullptr;
+      const H3Mode* host_mode =
+          host_plan.picked.index >= 0 ? &host_plan.modes[std::size_t(host_plan.picked.index)] : nullptr;
+      if (detail::prefer_liteca_host_history(out.plan.picked, vram_mode, host_plan.picked, host_mode,
+                                             out.plan.has_blocks, host_tier)) {
+        out.plan = std::move(host_plan);
+        out.liteca_host_history = true;
+      }
+    }
+  }
+  return out;
+}
+
 void prepare_dit_plan(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
                       cudaStream_t stream) {
   const Weights& w = model.weights;
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const DitShape shape = make_dit_shape(request, evals);
-  const DitPlanPick plan = eval_dit_modes(model, shape, &request, attention, true, [&](const plan::Settings& ma) {
-    return cfg_vram_bytes(model, request, ma, evals, shape.floats) +
-           dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
-           guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
-  });
+  const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
+  const bool has_control = !request.control_latent.empty() && model.controlnet != nullptr;
+  const int m_va = use_liteca ? (audio_segment_rows(request.layout) + video_segment_rows(request.layout)) : 0;
+  auto [plan, liteca_host_history] = pick_dit_plan(
+      model, shape, &request, attention, m_va, shape.has_cfg, has_control, true, [&](const plan::Settings& ma) {
+        return cfg_vram_bytes(model, request, ma, evals, shape.floats) +
+               dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
+               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
+      });
 
   int chosen_idx = plan.picked.index;
   int resident = plan.has_blocks ? plan.picked.resident_blocks : block_count;
@@ -1019,12 +1166,15 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                                      model.buffers.ring_mode, model.buffers.branch_streamed};
   Slots final_slots;
   layout_dit_slots(model, shape, &request, attention, chosen, model.buffers, model.plan.step_cache, final_slots);
+  model.buffers.liteca_host_history = liteca_host_history;
 
   std::size_t floor_bytes = 0, slot_bytes = 0;
+  if (has_control && plan.control_plan.ring_bytes > 0)
+    final_slots.add(model.buffers.control_stream_ring, plan.control_plan.ring_bytes, inputs, mlp);
   if (streaming) {
     slot_bytes = compute_mode_metrics(w, chosen).slot_bytes;
     final_slots.add(model.buffers.stream_ring, 2 * slot_bytes, attention_in, mlp);
-  } else if (chosen_idx == 0 && stage_bytes > final_slots.peak() &&
+  } else if (!plan.has_control_stream && chosen_idx == 0 && stage_bytes > final_slots.peak() &&
              model.heap.used() + model.branch_heap.used() + plan.extra_vram[0] + stage_bytes <= plan.budget) {
     floor_bytes = stage_bytes;
   }
@@ -1035,25 +1185,39 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                                       ? (resident > 0 ? w.branch_block_offset[resident] : w.branch_non_block_bytes)
                                       : branch_used;
   auto changed = [](const Heap& h, std::size_t keep, std::size_t used) {
-    return (keep == used) ? (h.mapped() < used) : (h.mapped() != keep);
+    return (keep == used) ? (h.mapped() < used || h.is_parked()) : (h.mapped() != keep || h.is_parked());
   };
   const bool heap_changed = changed(model.heap, keep_bytes, heap_used);
   const bool branch_changed = changed(model.branch_heap, branch_keep, branch_used);
+  const bool control_changed =
+      has_control && model.controlnet &&
+      changed(model.controlnet->heap, std::min(plan.control_plan.keep_bytes, model.controlnet->heap.used()),
+              model.controlnet->heap.used());
   const auto cur_shape = std::tuple{model.buffers.qkv_chunk, model.buffers.head_groups,
                                     model.buffers.ring_mode, model.buffers.branch_streamed};
   if (model.graph_cache &&
-      (heap_changed || branch_changed || model.arena.capacity() != std::max(final_slots.peak(), floor_bytes) ||
-       prev_shape != cur_shape))
+      (heap_changed || branch_changed || control_changed ||
+       model.arena.capacity() != std::max(final_slots.peak(), floor_bytes) || prev_shape != cur_shape))
     model.graph_cache->clear();
 
-  if (heap_changed || branch_changed) {
+  const std::size_t planned_lc_bytes =
+      use_liteca ? liteca_vram_bytes(m_va, liteca::default_schedule(shape.steps).k_rank, shape.has_cfg, liteca_host_history)
+                 : 0;
+  if (!use_liteca || (model.liteca_cache && model.liteca_cache->vram_bytes() != planned_lc_bytes))
+    model.liteca_cache.reset();
+  if (heap_changed || branch_changed || control_changed) {
+    model.liteca_cache.reset();
     model.arena.release();
+    if (control_changed && model.controlnet->heap.mapped() > plan.control_plan.keep_bytes)
+      model.controlnet->heap.set_resident(std::min(plan.control_plan.keep_bytes, model.controlnet->heap.used()), stream,
+                                          HostPin::unpinned);
     if (heap_changed && heap_used > 0) model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
     if (branch_changed && branch_used > 0) model.branch_heap.set_resident(branch_keep, stream, HostPin::unpinned);
     gpu::sync_setup(stream);
   }
   if (heap_used > 0) model.heap.pin_host_tail(keep_bytes);
   if (branch_used > 0) model.branch_heap.pin_host_tail(branch_keep);
+  if (has_control && model.controlnet) (void)controlnet::apply_plan(*model.controlnet, plan.control_plan, stream);
   final_slots.place_into(model.arena, floor_bytes);
 
   model.resident_blocks = resident;
@@ -1096,9 +1260,10 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                     double(model.branch_heap.mapped()) / (1024.0 * 1024.0)));
   }
 
+  const std::size_t steady_floor = vram::steady_floor_bytes(model.profile.facts.is_wddm, model.profile.facts.vram);
   const std::size_t peak_mib =
       (keep_bytes + branch_keep + controlnet::mapped_bytes(model) + model.arena.capacity() +
-       plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
+       plan.extra_vram[std::size_t(chosen_idx)] + steady_floor) >> 20;
   perf::state().set_field(
       "vram_plan",
       std::format("resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
@@ -1130,6 +1295,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
   StepCacheRunner cache;
   cache.init(model, request, attention);
+  LiteCaSession liteca;
+  if (attention.step_cache == plan::StepCache::liteca) {
+    liteca.init(model, request, has_cfg, b.liteca_host_history, stream);
+  }
   detail::StepHistory hist{b.res_prev, b.res_prev2};
   StepNoiseStage noise_stage;
   if (b.latents.step_noise != nullptr && noise_count(request.sampler, request.sigmas) > 0) noise_stage.init(floats);
@@ -1159,6 +1328,12 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
     if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
   }
+  if (has_dwd && dwd_video_rows > 0) {
+    dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
+    Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
+    dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
+    dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
+  }
   const coarse::Branch main_branch{&request, &request.layout, b.rope, &model.plan, b.plan_state,
                                      b.ranges, b.range_count, b.row_mod, b.row_mod_stride};
   const coarse::Branch uncond_branch{&cfg.req, &request.layout_uncond, cfg.rope, &cfg.plan, cfg.plan_state,
@@ -1184,22 +1359,19 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       prev_no_kf = cur_no_kf;
     }
     detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
-    const DwdCapture* cap_ptr = nullptr;
-    if (allow_dwd && has_dwd && dwd_video_rows > 0) {
-      dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
-      Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
-      dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
-      dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
-      cap_ptr = &dwd_capture;
-    }
+    const DwdCapture* cap_ptr = (allow_dwd && has_dwd && dwd_video_rows > 0) ? &dwd_capture : nullptr;
+    std::optional<LiteCaPass> lc_cond;
+    if (liteca.active()) lc_cond = liteca.pass_for(0, ev.step, request.active_layout(ev.sigma));
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,
-                          trace.view(0));
+                          trace.view(0), lc_cond ? &*lc_cond : nullptr);
     const bool slg_now = request.guidance.slg_active(ev.sigma, request.shift_video);
     if (has_cfg) {
       {
         CfgSwapGuard guard(model, cfg);
+        std::optional<LiteCaPass> lc_uncond;
+        if (liteca.active()) lc_uncond = liteca.pass_for(1, ev.step, cfg.req.active_layout(ev.sigma));
         evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, b.x_in, cfg.denoised, nullptr, stream,
-                              0, trace.view(1));
+                              0, trace.view(1), lc_uncond ? &*lc_uncond : nullptr);
       }
       if (request.guidance.needs_cfg()) {
         float* save_dst = (request.guidance.cfg_norm_strength > 0.f || slg_now) ? guidance_saved_cond : nullptr;
@@ -1272,7 +1444,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = run_steps > 1 && !cache.active && !trace.active() && request.layout_no_kf.rows == 0 && !gpu::is_paced();
+  const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() &&
+                          request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> step_start, step_end;
     step_start.reserve(std::size_t(run_steps));
@@ -1320,13 +1493,51 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                                  request.video_t, eval_h, eval_w, result.step_ms.back(), stream);
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
+    liteca.log_step(step, result.step_ms.back());
   }
+}
+
+bool has_heterogeneous_va_mask(const Request& request) noexcept {
+  if (request.diff_diffusion || request.force_row_mod || request.force_video_head_t || request.force_audio_head_t)
+    return true;
+  auto is_partial = [](const std::vector<float>& m) {
+    if (m.empty()) return false;
+    const bool all_one = std::all_of(m.begin(), m.end(), [](float v) { return v >= 1.f - 1e-3f; });
+    const bool all_zero = std::all_of(m.begin(), m.end(), [](float v) { return v == 0.f; });
+    return !all_one && !all_zero;
+  };
+  return is_partial(request.mask_video) || is_partial(request.mask_audio);
 }
 
 }
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
   plan::Settings out = attention;
+  if (out.step_cache == plan::StepCache::liteca) {
+    const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
+    const char* reason = nullptr;
+    if (steps < liteca::k_min_steps) reason = "too_few_steps";
+    else if (request.spectral.active()) reason = "spectral_trace";
+    else if (request.layout_no_kf.rows > 0) reason = "keyframe_until";
+    else if (stage_count(request.sampler) > 1) reason = "multi_stage_sampler";
+    else if (needs_step_noise(request.sampler)) reason = "stochastic_sampler";
+    else if (request.guidance.has_slg()) reason = "slg";
+    else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
+    else if (!request.control_latent.empty()) reason = "controlnet";
+    else if (has_heterogeneous_va_mask(request)) reason = "heterogeneous_mask";
+
+    if (reason != nullptr) {
+      out.step_cache = plan::StepCache::off;
+      if (log_disable) perf::state().note("liteca_disable", reason);
+    } else {
+      const bool had_reuse = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || out.reuse_adaptive;
+      out.ref_cache = plan::RefCache::off;
+      out.ref_cache_mask = 0;
+      out.reuse_blocks = 0;
+      out.reuse_adaptive = false;
+      if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
+    }
+  }
   const bool spectral_on = request.spectral.active();
   if (request.layout_no_kf.rows > 0 || spectral_on) {
     const bool drop_step_cache = out.step_cache == plan::StepCache::reuse ||
@@ -1363,7 +1574,7 @@ void mask_output(const Latents& latents, float* denoised, cudaStream_t stream) {
 
 void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream) {
   steps::mask_output(latents.clean, latents.mask, denoised, latents.floats, stream,
-                     diff_threshold_for_step(request, step, true), latents.video_floats);
+                     diff_threshold_for_step(request.sigmas, step, request.diff_diffusion, true), latents.video_floats);
 }
 
 void step_sampler(const Request& request, const Latents& latents, int step, const float* denoised, const float* prev,
@@ -1377,17 +1588,31 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
   const DitShape shape{.rows = rows, .text = std::max(1, text), .ref_rows = ref_rows,
                        .max_sparse_rows = max_sparse_rows, .steps = std::max(1, steps),
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
-  const DitPlanPick r = eval_dit_modes(model, shape, nullptr, attention, false, [&](const plan::Settings& ma) {
-    std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
-    if (has_cfg)
-      extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
-               std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
-    if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
-      extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
-    if (has_control) extra += controlnet::buffer_bytes(rows, floats);
-    return extra + guidance_bytes;
-  });
-  return {r.picked.index >= 0, r.picked.peak_bytes + vram::k_ctx_overhead_bytes};
+  const int m_va = std::max(0, rows - shape.text - std::max(0, ref_rows));
+  const DitPlanChoice c = pick_dit_plan(
+      model, shape, nullptr, attention, m_va, has_cfg, has_control, false, [&](const plan::Settings& ma) {
+        std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
+        if (has_cfg)
+          extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
+                   std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
+        if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
+          extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
+        if (has_control) extra += controlnet::buffer_bytes(rows, floats);
+        return extra + guidance_bytes;
+      });
+  const std::size_t floor_bytes = vram::steady_floor_bytes(model.profile.facts.is_wddm, model.profile.facts.vram);
+  const std::size_t total_peak = vram::sat_add(c.plan.picked.peak_bytes, floor_bytes);
+  if (c.plan.picked.index < 0) return {false, total_peak};
+  const gpu::Snapshot snap{
+      .limits = {{{gpu::ResourceKind::device, 0},
+                  {.free_bytes = vram::sat_add(c.plan.budget, floor_bytes), .floor_bytes = floor_bytes},
+                  true,
+                  false}},
+  };
+  const std::array<gpu::PhaseCost, 1> costs{{
+      {.phase = gpu::Phase::sample, .step = 0, .resource = {gpu::ResourceKind::device, 0}, .acquire_bytes = c.plan.picked.peak_bytes},
+  }};
+  return {static_cast<bool>(gpu::plan_memory(snap, costs)), total_peak};
 }
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,

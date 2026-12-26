@@ -24,6 +24,7 @@ struct RunPlan {
   std::vector<spectral::Stage> stages;
   std::vector<float> sigmas;
   int full_h = 0, full_w = 0, steps = 0, channels = 0, frames = 0;
+  int forced_full_step = 0;
 };
 
 void check_shape(const spectral::Config& config, int video_t, int video_h, int video_w, int steps);
@@ -39,6 +40,15 @@ struct Footprint {
 
 Footprint footprint(const Request& request);
 plan::Settings stage_attention(const Request& request, const plan::Settings& planned);
+
+bool should_shrink_refs(const layout::Layout& full) noexcept;
+double ref_scale_for_stage(int cur_h, int cur_w, int full_h, int full_w) noexcept;
+std::pair<int, int> ref_stage_size(int full_h, int full_w, double scale) noexcept;
+std::vector<float> dct_shrink_matrix(int out_dim, int in_dim);
+void shrink_planes_dct(const float* src, float* dst, int slices, int in_h, int in_w, int out_h, int out_w);
+layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_w_lat, double ref_scale = 1.0);
+std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, int new_h_lat,
+                                     int new_w_lat, double ref_scale = 1.0);
 
 struct Branch {
   const Request* request = nullptr;
@@ -80,6 +90,8 @@ class Trace {
     int h = 0, w = 0, hist_reset = 0, slices = 0;
     float video_sigma = 0.f;
     std::vector<float> video_sigmas;
+    bool shrink_refs = false;
+    bool cond_shrunk = false;
   };
 
   std::size_t floats_at(int rows_h, int rows_w) const noexcept { return std::size_t(run_->slices) * rows_h * rows_w; }

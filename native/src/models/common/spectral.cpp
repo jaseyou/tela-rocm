@@ -162,6 +162,37 @@ GrowthDecision choose_next_size(const RingStats* stats, double t_cur, double t_e
   return grow_to(size.first, size.second);
 }
 
+void validate_config(const Config& cfg) {
+  switch (cfg.mode) {
+    case Mode::off: return;
+    case Mode::online:
+      if (!(std::isfinite(cfg.delta) && cfg.delta > 0.f && cfg.delta <= k_max_delta))
+        fail("delta must be in (0, 0.25]; to set min_scale use on:0.01:<min_scale>, or for a fixed schedule use on:0.8@0,1.0@2");
+      if (!(std::isfinite(cfg.min_scale) && (cfg.min_scale == 0.f || (cfg.min_scale > 0.f && cfg.min_scale <= 1.f))))
+        fail("min_scale must be 0 (auto) or in (0, 1]");
+      if (!cfg.schedule_spec.empty()) fail("online mode must not set a schedule");
+      return;
+    case Mode::fixed:
+      validate_schedule_syntax(cfg.schedule_spec);
+      return;
+  }
+  fail("unknown spectral mode");
+}
+
+void validate_sigmas(std::span<const float> sigmas, float min_start_sigma) {
+  if (sigmas.size() < 2) fail("needs at least one denoise step");
+  for (const float s : sigmas)
+    if (!std::isfinite(s)) fail("sigmas must be finite");
+  if (sigmas.front() < min_start_sigma)
+    fail("needs a pure-noise start (the first sigma is " + std::to_string(sigmas.front()) +
+         "); it is incompatible with partial-noise starts");
+  if (sigmas.front() > 1.f + 1e-6f)
+    fail("first sigma must be at most 1 (got " + std::to_string(sigmas.front()) + ")");
+  if (sigmas.back() < 0.f) fail("sigmas must be non-negative");
+  for (std::size_t i = 1; i < sigmas.size(); ++i)
+    if (!(sigmas[i] < sigmas[i - 1])) fail("sigmas must strictly decrease");
+}
+
 void validate_schedule_syntax(std::string_view spec) { parse_items(spec); }
 
 std::vector<Stage> parse_schedule(std::string_view spec, int full_h, int full_w, int steps) {

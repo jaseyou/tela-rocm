@@ -5,6 +5,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace tela::linear {
@@ -109,7 +110,7 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
   switch (kind_of(format, path)) {
     case Kind::bf16:
       throw std::invalid_argument("bf16 rows have no fused norm: their plain input is a view of x, so norm::modulate writes it");
-    case Kind::int8: return int8::quantize_norm(norm, x, begin, rows, cols, memory, stream);
+    case Kind::int8: return int8::quantize_norm(norm, x, begin, rows, cols, memory, stream, smooth_out);
     case Kind::int4:
       if (!w || !smooth_out) throw std::invalid_argument("int4 quantize_norm requires Weight and smooth_out scratch buffer");
       return int4::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);
@@ -164,6 +165,21 @@ const char* swiglu_quant_gate_tag(SwiGLUQuantGate gate) {
   unreachable();
 }
 
+SwiGLUQuantGate swiglu_quant_gate_for(Format format, Path path, int group_size, int cc,
+                                      std::size_t smem_optin_bytes) noexcept {
+  const Kind kind = kind_of(format, path);
+  if (kind == Kind::bf16 || kind == Kind::nvfp4) return SwiGLUQuantGate::unsupported_format;
+  if (kind == Kind::int8) return cc >= 80 ? SwiGLUQuantGate::ready : SwiGLUQuantGate::old_arch;
+#if !defined(TELA_ROCM)
+  if (kind == Kind::int4 && cc >= 90) return SwiGLUQuantGate::unsupported_format;
+#endif
+  const std::size_t need = kind == Kind::w4a8
+                               ? w4a8::k_swiglu_quant_smem_bytes
+                               : (group_size == 128 ? int4::k_swiglu_quant128_smem_bytes
+                                                    : int4::k_swiglu_quant256_smem_bytes);
+  return smem_optin_bytes >= need ? SwiGLUQuantGate::ready : SwiGLUQuantGate::small_smem;
+}
+
 SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size) {
   const Kind kind = kind_of(format, path);
   if (kind == Kind::bf16 || kind == Kind::nvfp4) return SwiGLUQuantGate::unsupported_format;
@@ -172,12 +188,8 @@ SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size) {
     (void)cudaGetLastError();
     return SwiGLUQuantGate::unknown;
   }
-  if (kind == Kind::int8) return device_sm(dev) >= 80 ? SwiGLUQuantGate::ready : SwiGLUQuantGate::old_arch;
-  const int need = kind == Kind::w4a8
-                       ? int(w4a8::k_swiglu_quant_smem_bytes)
-                       : int(group_size == 128 ? int4::k_swiglu_quant128_smem_bytes
-                                               : int4::k_swiglu_quant256_smem_bytes);
-  return device_smem_optin_bytes(dev) >= need ? SwiGLUQuantGate::ready : SwiGLUQuantGate::small_smem;
+  return swiglu_quant_gate_for(format, path, group_size, device_sm(dev),
+                               static_cast<std::size_t>(std::max(0, device_smem_optin_bytes(dev))));
 }
 
 void quantize_weight(Format format, const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {

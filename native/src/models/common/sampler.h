@@ -1,7 +1,10 @@
 #pragma once
 
+#include "models/common/spectral.h"
+
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -79,6 +82,10 @@ constexpr bool supports_spectral_trace(Sampler sampler) noexcept {
   return stage_count(sampler) == 1 && (!needs_step_noise(sampler) || sampler == Sampler::lcm);
 }
 
+constexpr spectral::TailPolicy spectral_tail_policy(Sampler sampler) noexcept {
+  return sampler == Sampler::lcm ? spectral::TailPolicy{2, 0.5} : spectral::TailPolicy{1, 0.0};
+}
+
 constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {
   return sampler == Sampler::euler || sampler == Sampler::res_multistep || sampler == Sampler::dpmpp_2m;
 }
@@ -110,6 +117,16 @@ StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step,
 inline float shift_sigma(float sigma, float from, float to) noexcept {
   const float base = sigma / (from + sigma * (1.f - from));
   return to * base / (1.f + (to - 1.f) * base);
+}
+
+inline float diff_threshold_for_step(std::span<const float> sigmas, int step, bool diff_diffusion,
+                                     bool for_output = false) noexcept {
+  if (!diff_diffusion || sigmas.size() < 2 || !(sigmas.front() > 0.f)) return -1.f;
+  const int steps = int(sigmas.size()) - 1;
+  if (step < 0 || step >= steps) return -1.f;
+  const float sigma_next = sigmas[std::size_t(step + 1)];
+  if (for_output && (step + 1 >= steps || sigma_next <= 0.f)) return -1.f;
+  return std::clamp(sigma_next / sigmas.front(), 0.f, 1.f);
 }
 
 std::vector<float> shifted_schedule(int steps, float shift, float max_raw_t = 1.f,

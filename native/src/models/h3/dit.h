@@ -22,6 +22,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -35,15 +36,26 @@
 #include <utility>
 #include <vector>
 
+namespace tela::liteca { class Cache; }
+
 namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
     k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false},
-    k_off_reuse_cache{"reuse_cache", false}, k_off_tp2{"tp2", false};
+    k_off_reuse_cache{"reuse_cache", false}, k_off_tp2{"tp2", false}, k_off_liteca{"liteca", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
+inline constexpr float k_visual_pin = 0.999f;
+
+inline float pinned_video_timestep(float prefix_noise_aug, float sigma_v, float default_pin = k_visual_pin) noexcept {
+  const float sv = std::max(sigma_v, 1e-6f);
+  const float t_v = 1.f - sv;
+  if (!(prefix_noise_aug > 0.f)) return std::max(t_v, default_pin);
+  const float sigma_pin = std::min(prefix_noise_aug, sv);
+  return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
+}
 
 struct DitGraphCache;
 struct Tp2State;
@@ -52,6 +64,7 @@ struct Tp2Deleter {
   void operator()(Tp2State* p) const noexcept { tp2_destroy(p); }
 };
 struct ControlNet;
+struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
 struct Request {
@@ -60,6 +73,7 @@ struct Request {
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
   float visual_aug = 0, audio_aug = 0;
+  float prefix_noise_aug = 0.f;
   std::vector<float> video;
   int video_t = 0, video_h = 0, video_w = 0;
   std::vector<float> audio;
@@ -254,6 +268,7 @@ struct Buffers {
   HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
+  void *control_stream_ring = nullptr;
   void *refiner_stage = nullptr, *block_hdr_stage = nullptr;
   std::size_t refiner_stage_bytes = 0;
   std::size_t attn_scratch_bytes = 0;
@@ -267,6 +282,7 @@ struct Buffers {
   RingMode ring_mode = RingMode::none;
   bool branch_streamed = false;
   bool skip_reuse = false;
+  bool liteca_host_history = false;
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
@@ -318,6 +334,7 @@ struct Model {
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
+  std::unique_ptr<liteca::Cache> liteca_cache;
   std::atomic<std::uint64_t> heap_parks{0};
   std::unique_ptr<ControlNet> controlnet;
   int tp_size = 1;
@@ -417,7 +434,6 @@ struct Modulation {
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
 };
-float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);
 

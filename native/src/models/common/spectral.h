@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -10,6 +11,13 @@ namespace tela::spectral {
 
 enum class Mode : std::uint8_t { off, online, fixed };
 
+inline constexpr float k_max_delta = 0.25f;
+
+struct TailPolicy {
+  int min_full_steps = 1;
+  double min_full_sigma = 0.0;
+};
+
 struct Stage {
   int step = 0;
   int h = 0;
@@ -18,6 +26,7 @@ struct Stage {
 
 struct Config {
   Mode mode = Mode::off;
+  bool shrink_refs = false;
   float delta = 0.01f;
   float min_scale = 0.f;
   std::string schedule_spec;
@@ -63,6 +72,8 @@ struct GrowthDecision {
 GrowthDecision choose_next_size(const RingStats* stats, double t_cur, double t_end, double delta, int cur_h,
                                 int cur_w, int full_h, int full_w, int channels, int frames);
 
+void validate_config(const Config& cfg);
+void validate_sigmas(std::span<const float> sigmas, float min_start_sigma = 0.999f);
 void validate_schedule_syntax(std::string_view spec);
 std::vector<Stage> parse_schedule(std::string_view spec, int full_h, int full_w, int steps);
 

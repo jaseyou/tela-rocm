@@ -7,7 +7,9 @@
 #include "core/os.h"
 #include "kernels/conv/conv3d_bf16.h"
 #include "models/common/fit.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
+#include "models/common/codec_retain.h"
 #include "nn/ctx.h"
 
 #include <algorithm>
@@ -280,7 +282,7 @@ int pick_tile_px(int full_h, int full_w, int spatial_ratio, std::size_t vram_bud
   if (std::int64_t(full_h) * std::int64_t(full_w) > k_auto_tile_pixel_threshold) return k_default_tile_px;
   // 粗略估算单帧解码峰值工作区，若剩余可用显存紧绷则自动分块。
   const std::size_t est_bytes = std::size_t(full_h) * std::size_t(full_w) * 144u * 6u;
-  const std::size_t avail = vram::usable_bytes_or_fallback(device, 0, vram_budget_bytes);
+  const std::size_t avail = vram::usable_bytes(device, 0, vram_budget_bytes);
   if (avail > 0 && est_bytes > avail / 2) return k_default_tile_px;
   (void)spatial_ratio;
   return 0;

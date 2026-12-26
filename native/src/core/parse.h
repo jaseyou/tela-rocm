@@ -271,11 +271,12 @@ inline std::size_t budget_bytes(std::string_view key, std::string_view value) {
   }
   if (num.empty()) fail(key, value, "missing numeric amount before unit");
   const double amount = number<double>(key, value, num);
-  if (amount <= 0.0) fail(key, value, "must be positive");
-  const double bytes = amount * double(unit);
-  if (!(bytes > 0.0 && bytes <= double(std::size_t(1024) << 30)))
-    fail(key, value, "budget out of range (must be <= 1024 GiB)");
-  return static_cast<std::size_t>(std::llround(bytes));
+  if (!std::isfinite(amount) || amount <= 0.0) fail(key, value, "must be positive");
+  constexpr double k_size_limit = static_cast<double>(std::numeric_limits<std::size_t>::max() / 2 + 1) * 2.0;
+  const double bytes = std::round(amount * double(unit));
+  if (!std::isfinite(bytes) || bytes < 1.0 || bytes >= k_size_limit)
+    fail(key, value, "budget out of range (overflows size_t)");
+  return static_cast<std::size_t>(bytes);
 }
 
 inline std::size_t byte_env(const char* name) {
@@ -330,6 +331,33 @@ inline bool is_bare_filename(const std::filesystem::path& p) {
   return s != "." && s != ".." && s.find('\\') == std::string::npos && !has_drive_prefix(s);
 }
 
+inline bool is_explicit_relative_spec(std::string_view raw) noexcept {
+  return raw == "." || raw == ".." ||
+         (raw.size() >= 2 && raw[0] == '.' && (raw[1] == '/' || raw[1] == '\\')) ||
+         (raw.size() >= 3 && raw[0] == '.' && raw[1] == '.' && (raw[2] == '/' || raw[2] == '\\'));
+}
+
+inline bool is_readonly_model_source(const char* source) noexcept {
+  if (!source) return false;
+  const std::string_view sv(source);
+  return sv == "comfyui" || sv == "hf_cache";
+}
+
+inline bool is_isolated_roots(std::span<const ModelRoot> roots) noexcept {
+  return roots.size() == 1 && roots[0].source && std::string_view(roots[0].source) == "explicit";
+}
+
+inline bool is_safe_path_component(std::string_view s) noexcept {
+  if (s.empty() || s == "." || s == "..") return false;
+  for (unsigned char c : s)
+    if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\' || c == ':') return false;
+  return true;
+}
+
+inline bool is_safe_hf_id(std::string_view s) noexcept {
+  return is_safe_path_component(s) && s.find('@') == std::string_view::npos;
+}
+
 inline std::string_view trim_env_value(std::string_view s) noexcept {
   constexpr std::string_view k_ws = " \t\r\n";
   const std::size_t a = s.find_first_not_of(k_ws);
@@ -343,8 +371,7 @@ inline std::string_view trim_env_value(std::string_view s) noexcept {
   return s;
 }
 
-inline std::filesystem::path expand_env_path(std::string_view raw) {
-  const std::string_view s = trim_env_value(raw);
+inline std::filesystem::path expand_trimmed_env_path(std::string_view s) {
   if (s.empty()) return {};
   if (s == "~") return os::home_dir();
   if (s.size() >= 2 && s[0] == '~' && (s[1] == '/' || s[1] == '\\')) {
@@ -352,6 +379,10 @@ inline std::filesystem::path expand_env_path(std::string_view raw) {
       return home / path_from_utf8(s.substr(2));
   }
   return path_from_utf8(s);
+}
+
+inline std::filesystem::path expand_env_path(std::string_view raw) {
+  return expand_trimmed_env_path(trim_env_value(raw));
 }
 
 inline std::filesystem::path normalize_comfy_models(const std::filesystem::path& p) {
@@ -363,6 +394,14 @@ inline std::filesystem::path normalize_comfy_models(const std::filesystem::path&
   if (fs::is_directory(p / "ComfyUI" / "models", ec)) return p / "ComfyUI" / "models";
   return p;
 }
+
+std::filesystem::path hf_hub_cache_root();
+std::filesystem::path resolve_hf_snapshot_dir(const std::filesystem::path& repo_dir, std::string_view rev = "main",
+                                              bool allow_latest_fallback = true);
+std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root, const fetch::HfHubRef& ref);
+std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root, std::string_view spec);
+std::vector<std::filesystem::path> hf_hub_snapshot_roots(const std::filesystem::path& hub_root,
+                                                         bool comfy_layout_only = false);
 
 inline std::filesystem::path writable_models_dir(const std::filesystem::path& explicit_dir = {}) {
   if (!explicit_dir.empty()) return explicit_dir;
@@ -380,13 +419,15 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
   const std::string comfy_low = ascii_lower(comfy_sv);
   if (comfy_low != "off" && comfy_low != "none") {
     if (!comfy_sv.empty()) {
-      candidates.push_back({normalize_comfy_models(expand_env_path(comfy_sv)), "comfyui"});
+      candidates.push_back({normalize_comfy_models(expand_trimmed_env_path(comfy_sv)), "comfyui"});
     } else if (const fs::path home = os::home_dir(); !home.empty()) {
       candidates.push_back({home / "ComfyUI" / "models", "comfyui"});
       if constexpr (os::k_is_windows)
         candidates.push_back({home / "Documents" / "ComfyUI" / "models", "comfyui"});
     }
   }
+  for (fs::path& snap : hf_hub_snapshot_roots(hf_hub_cache_root(), true))
+    candidates.push_back({std::move(snap), "hf_cache"});
   std::vector<ModelRoot> roots;
   std::error_code ec;
   for (ModelRoot& c : candidates) {
@@ -400,30 +441,141 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
   return roots;
 }
 
-inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
+inline constexpr bool allows_nested_lookup(std::string_view folder) noexcept {
+  return folder == "loras" || folder == "vae";
+}
+
+inline std::vector<std::filesystem::path> sorted_subdirs(const std::filesystem::path& dir) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> out;
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec) || ec) return out;
+  for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+    std::error_code d_ec;
+    if (fs::is_directory(entry.path(), d_ec) && !d_ec) out.push_back(entry.path());
+  }
+  std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
+    return utf8_from_path(a.filename()) < utf8_from_path(b.filename());
+  });
+  return out;
+}
+
+struct ModelLookup {
+  bool is_model_id = false;
+  bool has_subdir = false;
+  std::string_view nested_folder;
+  std::filesystem::path rel_path;
+};
+
+inline ModelLookup parse_model_lookup(const std::filesystem::path& spec, std::string_view raw,
+                                      std::span<const std::string_view> folders) {
+  namespace fs = std::filesystem;
+  if (is_bare_filename(spec)) return {.is_model_id = true, .has_subdir = false, .nested_folder = {}, .rel_path = spec};
+  std::error_code ec;
+  if (raw.empty() || raw.back() == '/' || raw.back() == '\\' || spec.is_absolute() || has_drive_prefix(raw) ||
+      is_explicit_relative_spec(raw) || (fs::exists(spec, ec) && !ec))
+    return {};
+  std::vector<std::string_view> segs;
+  for (std::size_t pos = 0; pos < raw.size();) {
+    const std::size_t sep = raw.find_first_of("/\\", pos);
+    const std::string_view seg = raw.substr(pos, sep == std::string_view::npos ? sep : sep - pos);
+    if (!is_safe_path_component(seg)) return {};
+    segs.push_back(seg);
+    if (sep == std::string_view::npos) break;
+    pos = sep + 1;
+  }
+  auto find_nested_folder = [&](std::string_view name) -> std::string_view {
+    if (!allows_nested_lookup(name)) return {};
+    for (const std::string_view f : folders)
+      if (f == name) return f;
+    return {};
+  };
+  if (segs.size() == 2) {
+    if (const std::string_view nf = find_nested_folder(segs[0]); !nf.empty())
+      return {.is_model_id = true, .has_subdir = false, .nested_folder = nf, .rel_path = path_from_utf8(segs[1])};
+    if (std::any_of(folders.begin(), folders.end(), allows_nested_lookup))
+      return {.is_model_id = true,
+              .has_subdir = true,
+              .nested_folder = {},
+              .rel_path = path_from_utf8(segs[0]) / path_from_utf8(segs[1])};
+    return {};
+  }
+  if (segs.size() == 3) {
+    if (const std::string_view nf = find_nested_folder(segs[0]); !nf.empty())
+      return {.is_model_id = true,
+              .has_subdir = true,
+              .nested_folder = nf,
+              .rel_path = path_from_utf8(segs[1]) / path_from_utf8(segs[2])};
+  }
+  return {};
+}
+
+inline std::filesystem::path resolve_model(const std::filesystem::path& spec,
+                                           std::span<const std::string_view> folders,
                                            std::span<const ModelRoot> roots, std::string_view role,
                                            bool required = true, bool emit_log = true) {
   namespace fs = std::filesystem;
   if (spec.empty()) return spec;
+  const std::string_view primary_folder = folders.empty() ? std::string_view{} : folders.front();
   const std::string raw = utf8_from_path(spec);
-  if (fetch::is_url(raw)) return fetch::resolve_url(raw, folder, roots, role, emit_log);
-  if (!is_bare_filename(spec)) {
+  if (fetch::is_url(raw)) return fetch::resolve_url(raw, primary_folder, roots, role, emit_log);
+  const bool isolated = is_isolated_roots(roots);
+  std::error_code ec;
+  const ModelLookup lookup = parse_model_lookup(spec, raw, folders);
+  if (!lookup.is_model_id) {
+    if (!isolated && !spec.is_absolute() && !has_drive_prefix(raw) && !is_explicit_relative_spec(raw) &&
+        !(fs::exists(spec, ec) && !ec)) {
+      if (const fs::path hf_hit = resolve_hf_hub_entry(hf_hub_cache_root(), raw); !hf_hit.empty()) {
+        if (emit_log) log("model", std::string(role) + "=" + utf8_from_path(hf_hit) + " [hf_cache]");
+        return hf_hit;
+      }
+    }
     if (emit_log) log("model", std::string(role) + "=" + raw + " [path]");
     return spec;
   }
-  std::error_code ec;
   fs::path hit;
   const char* hit_src = nullptr;
   std::string shadows, tried;
-  const fs::path sub = path_from_utf8(folder);
-  for (const ModelRoot& r : roots) {
-    const fs::path cand = r.dir / sub / spec;
+  auto record_candidate = [&](const fs::path& cand, const char* source, bool record_tried) {
     if (fs::exists(cand, ec) && !ec) {
-      if (hit.empty()) { hit = cand; hit_src = r.source; }
-      else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
-    } else {
+      if (hit.empty()) {
+        hit = cand;
+        hit_src = source;
+      } else {
+        if (!shadows.empty()) shadows += ", ";
+        shadows += utf8_from_path(cand);
+      }
+    } else if (record_tried) {
       if (!tried.empty()) tried += ", ";
-      tried += utf8_from_path(cand) + " [" + r.source + "]";
+      tried += utf8_from_path(cand) + " [" + source + "]";
+    }
+  };
+  for (const std::string_view folder : folders) {
+    if (!lookup.nested_folder.empty() && folder != lookup.nested_folder) continue;
+    const bool allow_nested = allows_nested_lookup(folder);
+    if (lookup.has_subdir && !allow_nested) continue;
+    const fs::path sub = path_from_utf8(folder);
+    for (const ModelRoot& r : roots) {
+      record_candidate(r.dir / sub / lookup.rel_path, r.source, true);
+      if (allow_nested && !lookup.has_subdir) {
+        for (const fs::path& child : sorted_subdirs(r.dir / sub))
+          record_candidate(child / lookup.rel_path, r.source, false);
+      }
+    }
+    if (!hit.empty()) break;
+  }
+  if (hit.empty() && !isolated) {
+    if (!lookup.has_subdir && lookup.nested_folder.empty()) {
+      const fs::path hf_root = hf_hub_cache_root();
+      for (const fs::path& snap : hf_hub_snapshot_roots(hf_root, false))
+        record_candidate(snap / lookup.rel_path, "hf_cache", false);
+      if (hit.empty() && !hf_root.empty() && fs::is_directory(hf_root, ec) && !ec) {
+        if (!tried.empty()) tried += ", ";
+        tried += utf8_from_path(hf_root) + " [hf_cache]";
+      }
+    } else if (const fs::path hf_hit = resolve_hf_hub_entry(hf_hub_cache_root(), raw); !hf_hit.empty()) {
+      hit = hf_hit;
+      hit_src = "hf_cache";
     }
   }
   if (!hit.empty()) {
@@ -433,24 +585,70 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
     }
     return hit;
   }
-  if (!required) return roots.empty() ? spec : roots.front().dir / sub / spec;
+  if (!required) {
+    std::string_view miss_folder = lookup.nested_folder;
+    if (miss_folder.empty()) {
+      if (lookup.has_subdir) {
+        for (const std::string_view f : folders)
+          if (allows_nested_lookup(f)) {
+            miss_folder = f;
+            break;
+          }
+      }
+      if (miss_folder.empty()) miss_folder = primary_folder;
+    }
+    return roots.empty() ? spec : roots.front().dir / path_from_utf8(miss_folder) / lookup.rel_path;
+  }
   throw std::runtime_error(std::string(role) + " '" + utf8_from_path(spec) + "' not found" +
                            (tried.empty() ? " (set TELA_MODELS or pass --models)" : " (searched: " + tried + ")"));
 }
 
-inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
+inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
+                                           std::span<const ModelRoot> roots, std::string_view role,
+                                           bool required = true, bool emit_log = true) {
+  const std::string_view f[1] = {folder};
+  return resolve_model(spec, std::span<const std::string_view>(f, 1), roots, role, required, emit_log);
+}
+
+inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots,
+                                             std::span<const std::string_view> folders,
                                              std::span<const std::string_view> names) {
   std::error_code ec;
-  const std::filesystem::path sub = path_from_utf8(folder);
-  for (const std::string_view name : names) {
-    const std::filesystem::path leaf = path_from_utf8(name);
-    for (const ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const std::filesystem::path cand = rt.dir / sub / leaf;
-      if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+  for (const std::string_view folder : folders) {
+    const std::filesystem::path sub = path_from_utf8(folder);
+    const bool allow_nested = allows_nested_lookup(folder);
+    for (const std::string_view name : names) {
+      const std::filesystem::path leaf = path_from_utf8(name);
+      for (const ModelRoot& rt : roots) {
+        if (rt.dir.empty()) continue;
+        const std::filesystem::path cand = rt.dir / sub / leaf;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+        if (allow_nested) {
+          for (const std::filesystem::path& child : sorted_subdirs(rt.dir / sub)) {
+            const std::filesystem::path nested_cand = child / leaf;
+            if (std::filesystem::is_regular_file(nested_cand, ec) && !ec) return nested_cand;
+          }
+        }
+      }
+    }
+  }
+  if (!is_isolated_roots(roots)) {
+    const auto snaps = hf_hub_snapshot_roots(hf_hub_cache_root(), false);
+    for (const std::string_view name : names) {
+      const std::filesystem::path leaf = path_from_utf8(name);
+      for (const std::filesystem::path& snap : snaps) {
+        const std::filesystem::path cand = snap / leaf;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+      }
     }
   }
   return {};
+}
+
+inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
+                                             std::span<const std::string_view> names) {
+  const std::string_view f[1] = {folder};
+  return find_first_file(roots, std::span<const std::string_view>(f, 1), names);
 }
 
 inline std::filesystem::path resolve_models_dir(const std::filesystem::path& explicit_dir = {}) {
@@ -477,6 +675,8 @@ inline std::size_t default_vram_budget_bytes() { return byte_env("TELA_VRAM_BUDG
 inline std::size_t default_ram_budget_bytes() { return os::host_ram_env_bytes(); }
 
 inline bool default_preload_codecs() { return bool_env("TELA_PRELOAD_CODECS").value_or(false); }
+
+inline bool default_strict_fastpath() { return bool_env("TELA_STRICT_FASTPATH").value_or(false); }
 
 inline int gpu_limit(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim_env_value(value));

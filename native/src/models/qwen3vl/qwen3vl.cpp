@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -16,8 +17,8 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/norm/norm.h"
 #include "models/common/plato_key.h"
-#include "models/common/tokenizer.h"
-#include "models/common/vram.h"
+#include "text/tokenizer.h"
+#include "gpu/memory_plan.h"
 #include "models/qwen3vl/kernels/ops.h"
 #include "models/qwen3vl/tokens.h"
 #include "nn/ctx.h"
@@ -49,7 +50,7 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   Config cfg;
   detail::EmbedMeta embed;
-  Tokenizer tokenizer;
+  text::Tokenizer tokenizer;
   Host host;
   linear::Path nvfp4_proj_path = linear::Path::base;
   linear::Path nvfp4_down_path = linear::Path::w4a8;
@@ -415,19 +416,27 @@ void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, con
       }
     }
   }
-  for (int begin = 0; begin < r.rows; begin += m_step) {
+  auto run_mlp_chunk = [&](auto&& get_gate_up, auto&& get_down, int begin, int n) {
     auto step = c.scope();
-    const int n = std::min(m_step, r.rows - begin);
     auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
     {
       auto gate_sc = c.scope();
-      norm_proj(prep(w.gate_up), w.ln2, begin, n, 2, act.data, true);
+      norm_proj(get_gate_up(), w.ln2, begin, n, 2, act.data, true);
     }
     if (observe && !c.is_measuring()) obs->observe(obs->ctx, index, 3, act.data, n, cfg.ffn, c.stream);
     {
       auto down_sc = c.scope();
-      proj_add(prep(w.down), act.data, begin, n, cfg.ffn, true);
+      proj_add(get_down(), act.data, begin, n, cfg.ffn, true);
     }
+  };
+  if (r.rows <= m_step) {
+    run_mlp_chunk([&] { return prep(w.gate_up); }, [&] { return prep(w.down); }, 0, r.rows);
+  } else {
+    auto mlp_sc = c.scope();
+    const linear::Weight gate_up_w = prep(w.gate_up);
+    const linear::Weight down_w = prep(w.down);
+    for (int begin = 0; begin < r.rows; begin += m_step)
+      run_mlp_chunk([&] { return gate_up_w; }, [&] { return down_w; }, begin, std::min(m_step, r.rows - begin));
   }
 }
 
@@ -590,7 +599,7 @@ struct PassPlan {
 constexpr std::size_t k_sub3gb_budget_bytes = std::size_t(3) << 30;
 
 std::size_t query_text_usable_bytes(std::size_t owned_bytes, std::size_t cap_bytes) {
-  const std::size_t usable = vram::usable_bytes_or_fallback(-1, owned_bytes, cap_bytes);
+  const std::size_t usable = vram::usable_bytes(-1, owned_bytes, cap_bytes);
   return (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) ? usable / 2 : usable;
 }
 
@@ -1051,7 +1060,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
       }
       if (used_mmap && e.file &&
           os::plan_host_tier(vram::sat_add(e.file->total_bytes(), e.peer_host_need_bytes), 0,
-                             vram::probe_host_budget()) == os::HostTier::disk) {
+                             cuda::probe_host_budget()) == os::HostTier::disk) {
         detail::release_checkpoint_pages(*e.file);
       }
     } catch (...) {
@@ -1475,10 +1484,11 @@ void run_vision_pieces(Ring& ring, const Config& cfg, int v_pieces, std::span<co
       all_grids[ch.span_begin + j] = make_int2(s.grid.h, s.grid.w);
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(vs.segs.data, all_segs.data(), all_segs.size() * sizeof(std::int32_t),
-                             cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(vs.grids.data, all_grids.data(), all_grids.size() * sizeof(int2),
-                             cudaMemcpyHostToDevice, stream));
+  {
+    gpu::StreamSyncGuard sg(stream);
+    upload(all_segs, vs.segs.data, stream);
+    upload(all_grids, vs.grids.data, stream);
+  }
 
   const bool single_chunk = chunks.size() == 1;
   auto single_patch_sc = c.scope();
@@ -1639,7 +1649,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 
 const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
-const Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
+const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes) {
   encoder.vram_budget = bytes;
@@ -1693,7 +1703,7 @@ os::HostTier host_tier(const Encoder& encoder) noexcept {
     if (mf) file_bytes = vram::sat_add(file_bytes, mf->size());
   if (file_bytes == 0) return os::HostTier::disk;
   return os::plan_host_tier(vram::sat_add(file_bytes, encoder.peer_host_need_bytes), 0,
-                            vram::probe_host_budget()) != os::HostTier::disk
+                            cuda::probe_host_budget()) != os::HostTier::disk
              ? os::HostTier::host_pageable
              : os::HostTier::disk;
 }
@@ -1703,7 +1713,14 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   const std::size_t slot_bytes = layer_slot_bytes(precision, cfg);
   const int m2 = cfg.spatial_merge * cfg.spatial_merge;
   const int patches = std::max(vision_rows, 0) * m2;
-  const std::size_t usable = query_text_usable_bytes(0, resolve_vram_budget(vram_budget));
+  const std::size_t cap = resolve_vram_budget(vram_budget);
+  std::size_t usable = std::numeric_limits<std::size_t>::max();
+  if (cuda::try_device_vram_info()) {
+    usable = query_text_usable_bytes(0, cap);
+  } else if (cap > 0) {
+    const std::size_t raw = vram::budget_from_raw(cap);
+    usable = (cap <= k_sub3gb_budget_bytes) ? raw / 2 : raw;
+  }
   const Nvfp4Mode mode = detect_nvfp4_mode();
   const PassPlan p =
       make_pass_plan(cfg, precision, slot_bytes, rows, vision_rows, patches, cached_rows, 1, save_prefix, usable, mode);

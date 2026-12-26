@@ -1,6 +1,7 @@
 #include "core/os.h"
 
 #include "core/math.h"
+#include "core/parse.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <winioctl.h>
 #  include <io.h>
 #else
 #  include <cerrno>
@@ -61,7 +63,7 @@ std::size_t read_overlapped(HANDLE h, const fs::path& path, const char* tag, std
                             std::size_t req_bytes, std::size_t expected_bytes, std::size_t align,
                             bool* invalid_param_out) {
   HANDLE ev = thread_overlapped_event();
-  if (!ev) throw std::runtime_error(path.string() + ": CreateEventW failed");
+  if (!ev) throw std::runtime_error(parse::utf8_from_path(path) + ": CreateEventW failed");
   constexpr std::size_t k_max_win_read_bytes = std::size_t(64) << 20;
   std::size_t done = 0;
   while (done < expected_bytes) {
@@ -88,9 +90,9 @@ std::size_t read_overlapped(HANDLE h, const fs::path& path, const char* tag, std
         *invalid_param_out = true;
         return done;
       }
-      throw std::runtime_error(path.string() + ": ReadFile " + tag + " failed (win32 error " + std::to_string(err) + ")");
+      throw std::runtime_error(parse::utf8_from_path(path) + ": ReadFile " + tag + " failed (win32 error " + std::to_string(err) + ")");
     }
-    if (got == 0) throw std::runtime_error(path.string() + ": unexpected short read in " + tag);
+    if (got == 0) throw std::runtime_error(parse::utf8_from_path(path) + ": unexpected short read in " + tag);
     done += got;
     if (align > 0 && done < expected_bytes && (done & (align - 1)) != 0) return done;
   }
@@ -165,52 +167,49 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OVERLAPPED, nullptr);
   if (file == INVALID_HANDLE_VALUE)
-    throw std::runtime_error(path.string() + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
   BY_HANDLE_FILE_INFORMATION info{};
   if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
       GetFileType(file) != FILE_TYPE_DISK) {
     CloseHandle(file);
-    throw std::runtime_error(path.string() + ": not a regular file");
+    throw std::runtime_error(parse::utf8_from_path(path) + ": not a regular file");
   }
   LARGE_INTEGER li{};
   if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
     const DWORD err = GetLastError();
     CloseHandle(file);
-    throw std::runtime_error(path.string() + ": cannot stat (win32 error " + std::to_string(err) + ")");
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot stat (win32 error " + std::to_string(err) + ")");
   }
   size_ = static_cast<std::size_t>(li.QuadPart);
-  if (size_ == 0) {
-    CloseHandle(file);
-    return;
-  }
+  if (size_ == 0) { CloseHandle(file); return; }
   HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
   if (!map) {
     const DWORD err = GetLastError();
     CloseHandle(file);
-    throw std::runtime_error(path.string() + ": CreateFileMappingW failed (win32 error " + std::to_string(err) + ")");
+    throw std::runtime_error(parse::utf8_from_path(path) + ": CreateFileMappingW failed (win32 error " + std::to_string(err) + ")");
   }
   void* view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
   if (!view) {
     const DWORD err = GetLastError();
     CloseHandle(map);
     CloseHandle(file);
-    throw std::runtime_error(path.string() + ": MapViewOfFile failed (win32 error " + std::to_string(err) + ")");
+    throw std::runtime_error(parse::utf8_from_path(path) + ": MapViewOfFile failed (win32 error " + std::to_string(err) + ")");
   }
   data_ = static_cast<const std::byte*>(view);
   file_handle_ = file;
   map_handle_ = map;
 #else
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error(path.string() + ": cannot open: " + std::strerror(errno));
+  if (fd < 0) throw std::runtime_error(parse::utf8_from_path(path) + ": cannot open: " + std::strerror(errno));
   struct stat st {};
   if (::fstat(fd, &st) != 0) {
     const int err = errno;
     ::close(fd);
-    throw std::runtime_error(path.string() + ": cannot stat: " + std::strerror(err));
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot stat: " + std::strerror(err));
   }
   if (!S_ISREG(st.st_mode)) {
     ::close(fd);
-    throw std::runtime_error(path.string() + ": not a regular file");
+    throw std::runtime_error(parse::utf8_from_path(path) + ": not a regular file");
   }
   size_ = static_cast<std::size_t>(st.st_size);
   if (size_ == 0) {
@@ -222,7 +221,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
   ::close(fd);
   if (view == MAP_FAILED) {
     size_ = 0;
-    throw std::runtime_error(path.string() + ": cannot map: " + std::strerror(err));
+    throw std::runtime_error(parse::utf8_from_path(path) + ": cannot map: " + std::strerror(err));
   }
   data_ = static_cast<const std::byte*>(view);
 #endif
@@ -591,14 +590,14 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
       }
       continue;
     }
-    if (n == 0) throw std::runtime_error(path_.string() + ": unexpected EOF in read_direct");
+    if (n == 0) throw std::runtime_error(parse::utf8_from_path(path_) + ": unexpected EOF in read_direct");
     if (errno == EINTR) continue;
     if (errno == EINVAL) {
       direct_->align_bytes.store(0, std::memory_order_release);
       fallback_copy(done);
       return;
     }
-    throw std::runtime_error(path_.string() + ": pread O_DIRECT failed: " + std::strerror(errno));
+    throw std::runtime_error(parse::utf8_from_path(path_) + ": pread O_DIRECT failed: " + std::strerror(errno));
   }
 #endif
 }
@@ -617,6 +616,7 @@ bool MappedFile::prefers_cached_read() const noexcept {
 
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
+  if (is_wddm_host()) return false;
   if (!direct_ || size_ == 0 || path_.empty()) return false;
   std::call_once(direct_->cache_fit_once, [&] {
     direct_->cold_use_cached = plan_host_tier(size_, 0, probe_host_budget(false)) != HostTier::disk;
@@ -660,9 +660,9 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
         const ssize_t got = ::pread(fd, out, want, static_cast<off_t>(off));
         if (got < 0) {
           if (errno == EINTR) continue;
-          throw std::runtime_error(path_.string() + ": pread cached failed: " + std::strerror(errno));
+          throw std::runtime_error(parse::utf8_from_path(path_) + ": pread cached failed: " + std::strerror(errno));
         }
-        if (got == 0) throw std::runtime_error(path_.string() + ": unexpected EOF in read_cached");
+        if (got == 0) throw std::runtime_error(parse::utf8_from_path(path_) + ": unexpected EOF in read_cached");
         out += got;
         off += static_cast<std::size_t>(got);
         rem -= static_cast<std::size_t>(got);
@@ -684,17 +684,17 @@ std::FILE* open_file_write(const fs::path& path) noexcept {
 }
 
 void sync_file(std::FILE* fp, const fs::path& path) {
-  if (!fp) throw std::runtime_error(path.string() + ": null file handle");
+  if (!fp) throw std::runtime_error(parse::utf8_from_path(path) + ": null file handle");
 #ifdef _WIN32
   const int fd = ::_fileno(fp);
-  if (fd < 0 || ::_commit(fd) != 0) throw std::runtime_error(path.string() + ": _commit failed");
+  if (fd < 0 || ::_commit(fd) != 0) throw std::runtime_error(parse::utf8_from_path(path) + ": _commit failed");
 #else
   const int fd = ::fileno(fp);
-  if (fd < 0 || ::fsync(fd) != 0) throw std::runtime_error(path.string() + ": fsync failed");
+  if (fd < 0 || ::fsync(fd) != 0) throw std::runtime_error(parse::utf8_from_path(path) + ": fsync failed");
 #endif
 }
 
-DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) : path_(path) {
+DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes, bool allow_sparse) : path_(path) {
   if (preallocate_bytes == 0 || (preallocate_bytes & (k_align_bytes - 1)) != 0)
     throw std::invalid_argument("DirectWriter: preallocate_bytes must be a positive 4096B multiple");
 #ifdef _WIN32
@@ -708,19 +708,24 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                     FILE_ATTRIBUTE_NORMAL, nullptr);
   }
   if (h == INVALID_HANDLE_VALUE) {
-    throw std::runtime_error("DirectWriter: cannot create " + path.string() + " (win32 error " +
+    throw std::runtime_error("DirectWriter: cannot create " + parse::utf8_from_path(path) + " (win32 error " +
                              std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
   }
+  DWORD sparse_ret = 0;
+  const bool sparse =
+      allow_sparse && DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &sparse_ret, nullptr) != 0;
   LARGE_INTEGER li{};
   li.QuadPart = static_cast<LONGLONG>(preallocate_bytes);
   if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
     const DWORD err = GetLastError();
     CloseHandle(h);
-    throw std::runtime_error("DirectWriter: resize failed for " + path.string() + " (win32 error " +
+    throw std::runtime_error("DirectWriter: resize failed for " + parse::utf8_from_path(path) + " (win32 error " +
                              std::to_string(err) + "); pass --spill-dir <dir>");
   }
   handle_ = h;
+  capacity_bytes_ = preallocate_bytes;
   is_direct_.store(direct, std::memory_order_release);
+  is_sparse_ = sparse;
 #else
   int fd = -1;
 #ifdef __linux__
@@ -736,16 +741,18 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
   is_direct_.store(false, std::memory_order_release);
 #endif
   if (fd < 0) {
-    throw std::runtime_error("DirectWriter: cannot create " + path.string() + ": " + std::strerror(errno) +
-                             "; pass --spill-dir <dir>");
+    throw std::runtime_error("DirectWriter: cannot create " + parse::utf8_from_path(path) + ": " +
+                             std::strerror(errno) + "; pass --spill-dir <dir>");
   }
   if (::ftruncate(fd, static_cast<off_t>(preallocate_bytes)) != 0) {
     const int err = errno;
     ::close(fd);
-    throw std::runtime_error("DirectWriter: ftruncate failed for " + path.string() + ": " + std::strerror(err) +
-                             "; pass --spill-dir <dir>");
+    throw std::runtime_error("DirectWriter: ftruncate failed for " + parse::utf8_from_path(path) + ": " +
+                             std::strerror(err) + "; pass --spill-dir <dir>");
   }
   fd_ = fd;
+  capacity_bytes_ = preallocate_bytes;
+  is_sparse_ = allow_sparse;
 #endif
 }
 
@@ -758,7 +765,9 @@ DirectWriter::DirectWriter(DirectWriter&& other) noexcept
 #else
       fd_(std::exchange(other.fd_, -1)),
 #endif
-      is_direct_(other.is_direct_.exchange(false, std::memory_order_acq_rel)) {}
+      capacity_bytes_(std::exchange(other.capacity_bytes_, 0)),
+      is_direct_(other.is_direct_.exchange(false, std::memory_order_acq_rel)),
+      is_sparse_(std::exchange(other.is_sparse_, false)) {}
 
 DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
   if (this != &other) {
@@ -769,7 +778,9 @@ DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
 #else
     fd_ = std::exchange(other.fd_, -1);
 #endif
+    capacity_bytes_ = std::exchange(other.capacity_bytes_, 0);
     is_direct_.store(other.is_direct_.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
+    is_sparse_ = std::exchange(other.is_sparse_, false);
   }
   return *this;
 }
@@ -786,7 +797,9 @@ void DirectWriter::close() noexcept {
     fd_ = -1;
   }
 #endif
+  capacity_bytes_ = 0;
   is_direct_.store(false, std::memory_order_release);
+  is_sparse_ = false;
 }
 
 void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligned_buf, std::size_t aligned_bytes) {
@@ -802,7 +815,7 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
     ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
     DWORD wrote = 0;
     if (!WriteFile(static_cast<HANDLE>(handle_), p + done, req, &wrote, &ov) || wrote == 0) {
-      throw std::runtime_error("DirectWriter: write failed for " + path_.string() + " (win32 error " +
+      throw std::runtime_error("DirectWriter: write failed for " + parse::utf8_from_path(path_) + " (win32 error " +
                                std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
     }
     done += wrote;
@@ -826,8 +839,8 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
     }
 #endif
     const int err = n < 0 ? errno : EIO;
-    throw std::runtime_error("DirectWriter: pwrite failed for " + path_.string() + ": " + std::strerror(err) +
-                             "; pass --spill-dir <dir>");
+    throw std::runtime_error("DirectWriter: pwrite failed for " + parse::utf8_from_path(path_) + ": " +
+                             std::strerror(err) + "; pass --spill-dir <dir>");
   }
 #endif
 }
@@ -836,6 +849,12 @@ void DirectWriter::write_at(std::size_t aligned_offset, const void* src, std::si
   if (bytes == 0) return;
   if ((aligned_offset & (k_align_bytes - 1)) != 0)
     throw std::invalid_argument("DirectWriter::write_at: offset must be 4096B aligned");
+  if (!src) throw std::invalid_argument("DirectWriter::write_at: null source");
+  if (bytes > std::numeric_limits<std::size_t>::max() - (k_align_bytes - 1))
+    throw std::overflow_error("DirectWriter::write_at: byte size overflow");
+  const std::size_t aligned_bytes = round_up(bytes, k_align_bytes);
+  if (aligned_offset > capacity_bytes_ || aligned_bytes > capacity_bytes_ - aligned_offset)
+    throw std::out_of_range("DirectWriter::write_at: write exceeds preallocated capacity");
   const auto* p = static_cast<const std::byte*>(src);
   const bool src_aligned = (reinterpret_cast<std::uintptr_t>(p) & (k_align_bytes - 1)) == 0;
   if (src_aligned || !is_direct_.load(std::memory_order_acquire)) {
@@ -886,7 +905,39 @@ void DirectWriter::flush_range(std::size_t aligned_offset, std::size_t aligned_b
 void atomic_replace(const fs::path& tmp, const fs::path& final_path, bool accept_existing_on_race) {
 #ifdef _WIN32
   DWORD err = ERROR_SUCCESS;
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0A00 && defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && \
+    defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
+  auto try_posix_rename = [&](DWORD& posix_err) -> bool {
+    std::error_code abs_ec;
+    const fs::path abs_dst = fs::absolute(final_path, abs_ec);
+    const std::wstring dst = (abs_ec ? final_path : abs_dst).wstring();
+    if (dst.empty()) return false;
+    const std::size_t name_bytes = dst.size() * sizeof(wchar_t);
+    std::vector<std::byte> buf(offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t), std::byte{0});
+    HANDLE h = ::CreateFileW(tmp.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { posix_err = ::GetLastError(); return false; }
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(info->FileName, dst.data(), name_bytes);
+    const BOOL ok = ::SetFileInformationByHandle(h, FileRenameInfoEx, info, static_cast<DWORD>(buf.size()));
+    posix_err = ok ? ERROR_SUCCESS : ::GetLastError();
+    (void)::CloseHandle(h);
+    return ok != 0;
+  };
+  bool allow_posix = true;
+#endif
   for (int attempt = 0; attempt < 4; ++attempt) {
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0A00 && defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && \
+    defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
+    if (allow_posix) {
+      DWORD posix_err = ERROR_SUCCESS;
+      if (try_posix_rename(posix_err)) return;
+      if (posix_err == ERROR_INVALID_PARAMETER || posix_err == ERROR_NOT_SUPPORTED ||
+          posix_err == ERROR_INVALID_FUNCTION) allow_posix = false;
+    }
+#endif
     if (::MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
     err = ::GetLastError();
     if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
@@ -899,12 +950,12 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path, bool accept
     fs::remove(tmp, ec);
     return;
   }
-  throw std::runtime_error(tmp.string() + ": MoveFileExW failed (win32 error " + std::to_string(err) + ")");
+  throw std::runtime_error(parse::utf8_from_path(tmp) + ": MoveFileExW failed (win32 error " + std::to_string(err) + ")");
 #else
   (void)accept_existing_on_race;
   std::error_code ec;
   fs::rename(tmp, final_path, ec);
-  if (ec) throw std::runtime_error(tmp.string() + ": rename failed: " + ec.message());
+  if (ec) throw std::runtime_error(parse::utf8_from_path(tmp) + ": rename failed: " + ec.message());
 #endif
 }
 

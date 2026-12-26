@@ -67,7 +67,7 @@ Passing `--checkpoint ideogram_4.6_int8_convrot.safetensors` (or `ideogram_4.6_b
 | `--vae <path>` | auto `flux2-vae.safetensors` | Explicit Flux.2 VAE path or bare filename in `vae/`. |
 | `--vram-budget <tier>` | `auto` | Streams cleanly down to **`3gb` VRAM + `8gb` RAM** (`2.03 GiB` 1K T2I, `2.64 GiB` `--ref` edit, `2.62 GiB` native 2K; `<1 GB` cgroup RAM), bit-exact (`0.0` MAE / `∞ dB` PSNR) with full 24 GB residency. |
 | `--cuda-graph <auto\|on\|off>` | `auto` | Static-shape CUDA Graph capture enabled automatically when resident. |
-| `--preset ideogram4.6` | optional | Sets `--steps 12 --sampler euler --width 1024 --height 1024 --quant dit=int8 --quant text=int8`. Omit `--preset ideogram4.6` on `--ref` edits if you want auto-sizing from `ref[0]` (because the preset pins `1024×1024`). |
+| `--preset ideogram4.6` | optional | `key=value` preset setting `steps=12`, `sampler=euler`, `quant=dit=int8`, `quant=text=int8` (does not pin `--size`, so T2I defaults to `1024×1024` and `--ref` edits still auto-size from `ref[0]`). |
 
 ---
 

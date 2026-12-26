@@ -9,7 +9,7 @@
 <h2 align="center">tela-rocm</h2>
 
 <p align="center">
-  <b>Community AMD ROCm / HIP port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a> (based on upstream <code>v0.5.23</code>)</b><br/>
+  <b>Community AMD ROCm / HIP port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a> (based on upstream <code>v0.6.1</code>)</b><br/>
   Bare-metal C++20 / HIP inference engine for MiniMax-H3 video/audio/stills (with Spectral Tracing, 3.26× native RDNA video decode, zero-NCCL DiT TP=2, PrefixStream anti-burn &amp; 40 Hz latent chaining), Qwen-Image 2.1, Krea 2, Ideogram 4.6-dev, RelayVSR, SeedVR2, SelfLift 3D, and OpenAI-compatible serving on AMD RDNA 3 &amp; RDNA 4 GPUs.
 </p>
 
@@ -18,7 +18,7 @@
   <a href="#简体中文"><b>简体中文</b></a> ·
   <a href="#verified-test-results-v0523"><b>Benchmarks &amp; Visuals (EN)</b></a> ·
   <a href="#双代-amd-显卡完整实测结果v0523"><b>完整实测与实拍对比 (中文)</b></a> ·
-  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.5.23)</b></a> ·
+  <a href="https://github.com/sfumato-ai/tela"><b>Upstream sfumato-ai/tela (v0.6.1)</b></a> ·
   <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> ·
   <a href="LICENSE"><b>License (BUSL-1.1)</b></a>
 </p>
@@ -32,7 +32,12 @@
 > [!NOTE]
 > **Unofficial Community Port & Licensing:** `tela-rocm` is an independent community AMD ROCm / HIP port tracking upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.23`**, extended with native `Qwen-Image 2.1` and `Krea 2` image engines, zero-NCCL `MiniMax-H3 DiT TP=2`, `PrefixStream` zero-NFE anti-burn, and `Tela-Bridge` 40 Hz latent chaining. All upstream source code and this fork remain licensed under **[BUSL-1.1](LICENSE)** (free for personal, academic, evaluation, and commercial use under `$1M` revenue/funding; see [ENTERPRISE.md](ENTERPRISE.md) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)).
 
-### Highlights of the ROCm `v0.5.23` Port
+### Highlights of the ROCm `v0.6.1` Port
+
+- **New in `v0.6.1-rocm` — Upstream `v0.6.1` Sync (`LiteCa`, `TaoMate-RefVSR`, Unified WDDM/DXGI Capacity Ledger, `--extend`, `ControlNet` Ring Streaming & Multi-Threaded Tokenizer):**
+  - **Upstream `v0.5.24–v0.6.1` Full Merge on ROCm:** Brings **`LiteCa`** step cache (`1.7×–1.8×` multi-step video speedup), native **`TaoMate-RefVSR`** 2K video upscaler, lossless latent `--extend` & continuous multi-latent `tela decode`, `--prefix-noise-aug`, `--spectral speed` + spectral ringing & Spark audio fixes, **ControlNet Ring streaming**, Ideogram 4.6 native inpaint/img2img/`DiffDiffusion`, O(1)-RAM streaming `FrameSink`, multi-shot `/v1/videos` & `--idle-unload` in `tela serve`, multi-threaded `EncodePool` tokenizer + zero-dependency `utf8proc`, `tela pull <recipe>`, and unified `core/capacity` memory ledger (extended with Windows ROCm DXGI `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` budget enforcement).
+  - **All `tela-rocm` Extensions & Native RDNA 3/4 Kernels Preserved:** Keeps `gfx1201;gfx1200;gfx1100` 3-arch default targets, `Qwen-Image 2.1` & `Krea 2`, zero-NCCL `MiniMax-H3 DiT TP=2`, `PrefixStream` / `Tela-Bridge`, native RDNA 3/4 INT8 WMMA (`int8_rocm_wmma.cuh` + FP32 multi-branch `SwiGLU-Quant` fusion), and native `v_wmma` `W4A8` / `INT4` / `D=64` / `D=128` / `D=256` kernels.
+  - **Verified on `R9700 (gfx1201)`:** 3-arch fatbin (`gfx1201;gfx1200;gfx1100`), **15/15** core CPU & GPU unit tests PASS (including `INT8` `bit-lock 7fd7eec7a5b27e28` & `n_br=1..4` multi-branch fusion, `W4A8`, `INT4 g=256`, `Flash`, `Fuzz`, `Qwen-Image 2.1`, `Krea 2`, `Ideogram 4.6`), `PF_DELTA = 0`.
 
 - **New in `v0.5.23-rocm.1` — `RX 9060 XT (gfx1200)` Support, Windows DXGI VRAM Budget & RDNA 3/4 Kernel Upgrades:**
   - **Out-of-the-Box `gfx1200` (RDNA 4 / RX 9060 XT 16 GB) Target:** Default `TELA_ROCM_ARCHS` expanded to `"gfx1201;gfx1200;gfx1100"` across CMake and build scripts, with full compile-time and runtime guard coverage (`__gfx1200__` / `gfx1200`), resolving `device kernel image is invalid` on RX 9060 XT.
@@ -441,7 +446,12 @@ All 7 workflows below were verified end-to-end on `R9700 (gfx1201)` using the 8-
 > [!NOTE]
 > **社区移植与许可说明：** `tela-rocm` 是基于上游 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) **`v0.5.23`** 的独立社区 AMD ROCm / HIP 移植版本，并在此基础上原生扩展了 `Qwen-Image 2.1` 与 `Krea 2` 两套图像推理引擎、零 NCCL `MiniMax-H3 DiT TP=2` 双卡协同、`PrefixStream` 零 NFE 防烧糊以及 `Tela-Bridge` 40 Hz 潜空间续接。本仓库完整沿用上游 **[BUSL-1.1](LICENSE)** 开源商业许可协议（个人、学术、评估以及营收/融资低于 100 万美元的商业使用免费；商业授权与第三方声明见 [ENTERPRISE.md](ENTERPRISE.md) 与 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)）。本仓库仅面向 Linux + AMD ROCm 源码构建，已移除上游 Windows / NVIDIA CUDA 安装脚本与 CI/Release 工作流。
 
-### 本次 ROCm `v0.5.23` 移植核心特性
+### 本次 ROCm `v0.6.1` 移植核心特性
+
+- **`v0.6.1-rocm` 核心更新：同步合并上游 `v0.6.1` 全特性（`LiteCa`、`TaoMate-RefVSR`、统一显存账本、`ControlNet` 流式环与多线程分词器）：**
+  - **完整同步上游 `v0.5.24–v0.6.1`（58 项提交）：** 接入 **`LiteCa`** 步间缓存（多步视频提速 `1.7×–1.8×`）、原生 **`TaoMate-RefVSR`** 2K 视频超分、无损潜空间续拍 `--extend` 与多段 `tela decode`、`--prefix-noise-aug`、`--spectral speed` 与频域振铃/音频蜂鸣修复、**ControlNet 环形流式加载**、`Ideogram 4.6` 原生局部重绘/图生图/`DiffDiffusion`、`O(1)` 内存流式 `FrameSink`、`tela serve` 多镜头 `/v1/videos` 与空闲卸载、多线程 `EncodePool` 分词器 + 零外部依赖 `utf8proc`、`tela pull <recipe>`，以及统一 `core/capacity` 显存账本（并保留 Windows ROCm DXGI `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` 预算约束与跳过 `nvidia-smi` 警告修复）。
+  - **完整保留全部 `tela-rocm` 自研扩展与 RDNA 3/4 底核：** 保留 `gfx1201;gfx1200;gfx1100` 三架构默认编译、`Qwen-Image 2.1` 与 `Krea 2`、`MiniMax-H3 DiT TP=2`、`PrefixStream` / `Tela-Bridge`、原生 RDNA 3/4 INT8 WMMA（含全 FP32 多路 `SwiGLU-Quant` 分支融合）以及 `W4A8` / `INT4` / `D=64` / `D=128` / `D=256` 原生硬件 `v_wmma` 核。
+  - **`R9700 (gfx1201)` 真卡全绿验收：** 三架构 fatbin 核验通过，**15/15** 项核心 CPU / GPU 单测全绿（含 `INT8` `bit-lock 7fd7eec7a5b27e28` 与 `n_br=1..4` 多分支、`W4A8`、`INT4 g=256`、`Flash`、`Fuzz`、`Qwen-Image 2.1`、`Krea 2`、`Ideogram 4.6`），全程 `PF_DELTA = 0`。
 
 - **`v0.5.23-rocm.1` 核心更新：新增 `RX 9060 XT (gfx1200)` 默认支持、Windows DXGI 显存预算与 RDNA 3/4 底核升级：**
   - **开箱支持 `gfx1200`（RDNA 4 / RX 9060 XT 16 GB）：** 默认 `TELA_ROCM_ARCHS` 扩充为 `"gfx1201;gfx1200;gfx1100"`，全仓编译期宏与运行时架构守卫补齐 `gfx1200`，彻底解决 RX 9060 XT 上 `device kernel image is invalid` 问题。

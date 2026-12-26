@@ -18,6 +18,7 @@ struct WarmShapeKey {
   int head_groups = 1;
   int swiglu_chunk = 0;
   bool swiglu_quant = true;
+  bool liteca_accum = false;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -36,6 +37,8 @@ struct GraphKey {
   int range_count = 0;
   int cfg_branch = 0;
   bool has_lagged = false;
+  bool liteca_accum = false;
+  int liteca_va_begin = 0;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -61,6 +64,9 @@ struct GraphKey {
   std::uintptr_t step_row_mod_ptr = 0;
   std::uintptr_t qkv_stats_ptr = 0;
   std::uintptr_t qkv_v_peak_next_ptr = 0;
+  std::uintptr_t liteca_w_ptr = 0;
+  std::uintptr_t liteca_accum_ptr = 0;
+  std::uint64_t liteca_active_hash = 0;
   std::uint64_t weights_hash = 0;
   bool operator==(const GraphKey&) const = default;
 };
@@ -83,6 +89,6 @@ using EagerBlocksFn = void (*)(void* ctx, bool allow_block_progress);
 
 void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
                          const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx,
-                         std::uint64_t skip_block_mask = 0);
+                         std::uint64_t skip_block_mask = 0, const LiteCaPass* liteca = nullptr);
 
 }

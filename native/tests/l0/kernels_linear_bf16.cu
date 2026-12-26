@@ -1,8 +1,8 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "kernels/linear/linear.h"
-#include "linear_oracle.cuh"
-#include "test_gpu_utils.h"
+#include "common/linear_oracle.cuh"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <cmath>
@@ -82,7 +82,7 @@ void check_gemm(const Shape& s, int rows) {
 
 void check_gelu_tanh() {
   constexpr double k_c = 0.7978845608028654;
-  for (const auto [rows, cols] : {std::pair{37, 256}, std::pair{13, 19}}) {
+  for (const auto& [rows, cols] : {std::pair{37, 256}, std::pair{13, 19}}) {
     const std::size_t n = sz(rows, cols);
     DeviceBuf<__nv_bfloat16> x(n), memory(n);
     fill(x.ptr, n, 29u, 4.f);

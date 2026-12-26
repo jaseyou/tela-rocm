@@ -21,9 +21,9 @@ __device__ __forceinline__ float effective_mask(float m, std::size_t i, std::siz
   return m;
 }
 
-__global__ void mask_input_kernel(const float* __restrict__ x, const float* __restrict__ noise,
+__global__ void mask_input_kernel(const float* x, const float* __restrict__ noise,
                                   const float* __restrict__ clean, const float* __restrict__ mask,
-                                  float* __restrict__ x_in, std::size_t video_floats, std::size_t floats, float aug,
+                                  float* x_in, std::size_t video_floats, std::size_t floats, float aug,
                                   float audio_factor, float diff_threshold) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i >= floats) return;

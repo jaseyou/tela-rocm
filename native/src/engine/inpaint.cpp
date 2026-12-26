@@ -191,6 +191,15 @@ MaskSpec parse_mask_spec(std::string_view key, std::string_view value) {
   return spec;
 }
 
+DiffDiffusion parse_diff_diffusion(std::string_view key, std::string_view value) {
+  static constexpr std::pair<std::string_view, DiffDiffusion> k_diff[] = {
+      {"auto", DiffDiffusion::auto_}, {"on", DiffDiffusion::on},   {"1", DiffDiffusion::on},
+      {"true", DiffDiffusion::on},    {"off", DiffDiffusion::off}, {"0", DiffDiffusion::off},
+      {"false", DiffDiffusion::off},
+  };
+  return parse::named(key, value, k_diff, parse::ascii_lower(value));
+}
+
 CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames, double target_fps) {
   check_file(path, "canvas");
   if (is_image_path(path)) {
@@ -305,22 +314,44 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
   return out;
 }
 
-std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise, float shift_video) {
+std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise, float shift_video,
+                                  int steps_override) {
   if (base_knots.size() < 2) throw std::invalid_argument("inpaint: base knots need at least 2 sigmas");
-  if (!(denoise > 0.f && denoise <= 1.f)) throw std::invalid_argument("inpaint: denoise must be in (0, 1]");
-  if (denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
+  if (!(std::isfinite(denoise) && denoise > 0.f && denoise <= 1.f))
+    throw std::invalid_argument("inpaint: denoise must be in (0, 1]");
+  if (!(std::isfinite(shift_video) && shift_video > 0.f))
+    throw std::invalid_argument("inpaint: shift_video must be finite and positive");
+  if (steps_override < 0) throw std::invalid_argument("inpaint: steps_override must be >= 0");
+  if (steps_override == 0 && denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
 
-  const int base_steps = int(base_knots.size()) - 1;
-  const int steps = std::max(std::min(base_steps, 4), int(std::ceil(double(base_steps) * double(denoise) - 1e-6)));
-  const float shift = shift_video > 0.f ? shift_video : 1.f;
-  const float t_start = model::shift_sigma(denoise, shift, 1.f);
-  std::vector<float> out(std::size_t(steps) + 1, 0.f);
-  out[0] = denoise;
-  for (int i = 1; i < steps; ++i) {
-    const float t = float(double(t_start) * double(steps - i) / double(steps));
-    out[std::size_t(i)] = model::shift_sigma(t, 1.f, shift);
+  if (steps_override > 0) {
+    const float max_raw_t = std::clamp(model::shift_sigma(denoise, shift_video, 1.f), 0.f, 1.f);
+    std::vector<float> out = model::shifted_schedule(steps_override, shift_video, max_raw_t, 1.f);
+    out.front() = denoise;
+    if (!(out[1] < out[0])) throw std::invalid_argument("inpaint: denoise schedule is not strictly decreasing");
+    return out;
   }
-  out[std::size_t(steps)] = 0.f;
+
+  constexpr float k_snap_eps = 1e-4f;
+  const std::size_t last = base_knots.size() - 1;
+  std::size_t nearest = 0;
+  float best_dist = std::fabs(base_knots[0] - denoise);
+  for (std::size_t i = 1; i < last; ++i) {
+    const float d = std::fabs(base_knots[i] - denoise);
+    if (d < best_dist) {
+      best_dist = d;
+      nearest = i;
+    }
+  }
+  if (best_dist <= k_snap_eps) return {base_knots.begin() + std::ptrdiff_t(nearest), base_knots.end()};
+
+  std::vector<float> out;
+  out.reserve(base_knots.size());
+  out.push_back(denoise);
+  for (float s : base_knots) {
+    if (s < denoise) out.push_back(s);
+  }
+  if (out.size() < 2) out.push_back(0.f);
   return out;
 }
 
@@ -413,24 +444,60 @@ std::vector<float> crop_and_resize_mask(std::span<const float> mask, int frames,
   return out;
 }
 
+void composite_full_frame(const std::uint8_t* orig_frame, const std::uint8_t* gen_frame, const float* mask_frame,
+                          int h, int w, int feather_px, std::uint8_t* dst_frame) {
+  const std::size_t pixels = std::size_t(h) * w;
+  std::memcpy(dst_frame, orig_frame, pixels * 3);
+  const std::vector<float> alpha = composite_alpha_plane(mask_frame, h, w, feather_px);
+  for (std::size_t i = 0; i < pixels; ++i) {
+    const float a = alpha[i];
+    if (a <= 0.f) continue;
+    if (a >= 1.f) {
+      dst_frame[3 * i] = gen_frame[3 * i];
+      dst_frame[3 * i + 1] = gen_frame[3 * i + 1];
+      dst_frame[3 * i + 2] = gen_frame[3 * i + 2];
+      continue;
+    }
+    for (int c = 0; c < 3; ++c) dst_frame[3 * i + c] = blend_u8(orig_frame[3 * i + c], gen_frame[3 * i + c], a);
+  }
+}
+
+void paste_back_crop_frame(const std::uint8_t* orig_frame, const std::uint8_t* gen_crop_frame,
+                           const float* full_mask_frame, const CropPlan& plan, int feather_px, std::uint8_t* dst_frame) {
+  const std::size_t full_pixels = std::size_t(plan.full_h) * plan.full_w;
+  std::memcpy(dst_frame, orig_frame, full_pixels * 3);
+  const std::vector<float> alpha = composite_alpha_plane(full_mask_frame, plan.full_h, plan.full_w, feather_px);
+  const std::uint8_t* gen_src = gen_crop_frame;
+  std::vector<std::uint8_t> scaled;
+  if (plan.render_w != plan.w || plan.render_h != plan.h) {
+    scaled = vae::fit_sheet(gen_src, plan.render_w, plan.render_h, plan.w, plan.h);
+    gen_src = scaled.data();
+  }
+  for (int y = 0; y < plan.h; ++y) {
+    for (int x = 0; x < plan.w; ++x) {
+      const std::size_t gi = std::size_t(y) * plan.w + x;
+      const std::size_t fi = std::size_t(plan.y + y) * plan.full_w + (plan.x + x);
+      const float a = border_ramp(x, y, plan) * alpha[fi];
+      if (a <= 0.f) continue;
+      if (a >= 1.f) {
+        dst_frame[3 * fi] = gen_src[3 * gi];
+        dst_frame[3 * fi + 1] = gen_src[3 * gi + 1];
+        dst_frame[3 * fi + 2] = gen_src[3 * gi + 2];
+        continue;
+      }
+      for (int c = 0; c < 3; ++c) dst_frame[3 * fi + c] = blend_u8(orig_frame[3 * fi + c], gen_src[3 * gi + c], a);
+    }
+  }
+}
+
 std::vector<std::uint8_t> composite_full(const std::uint8_t* orig_rgb, const std::uint8_t* gen_rgb,
                                          std::span<const float> pixel_mask, int frames, int h, int w, int feather_px) {
   const std::size_t pixels = std::size_t(h) * w;
-  std::vector<std::uint8_t> out(orig_rgb, orig_rgb + std::size_t(frames) * pixels * 3);
+  std::vector<std::uint8_t> out(std::size_t(frames) * pixels * 3);
   for (int f = 0; f < frames; ++f) {
-    const std::vector<float> alpha = composite_alpha_plane(pixel_mask.data() + std::size_t(f) * pixels, h, w, feather_px);
-    const std::uint8_t* orig = orig_rgb + std::size_t(f) * pixels * 3;
-    const std::uint8_t* gen = gen_rgb + std::size_t(f) * pixels * 3;
-    std::uint8_t* dst = out.data() + std::size_t(f) * pixels * 3;
-    for (std::size_t i = 0; i < pixels; ++i) {
-      const float a = alpha[i];
-      if (a <= 0.f) continue;
-      if (a >= 1.f) {
-        dst[3 * i] = gen[3 * i], dst[3 * i + 1] = gen[3 * i + 1], dst[3 * i + 2] = gen[3 * i + 2];
-        continue;
-      }
-      for (int c = 0; c < 3; ++c) dst[3 * i + c] = blend_u8(orig[3 * i + c], gen[3 * i + c], a);
-    }
+    composite_full_frame(orig_rgb + std::size_t(f) * pixels * 3, gen_rgb + std::size_t(f) * pixels * 3,
+                         pixel_mask.data() + std::size_t(f) * pixels, h, w, feather_px,
+                         out.data() + std::size_t(f) * pixels * 3);
   }
   return out;
 }
@@ -440,31 +507,11 @@ std::vector<std::uint8_t> paste_back_crop(const std::uint8_t* orig_rgb, const st
                                           int feather_px) {
   const std::size_t full_pixels = std::size_t(plan.full_h) * plan.full_w;
   const std::size_t render_bytes = std::size_t(plan.render_h) * plan.render_w * 3;
-  std::vector<std::uint8_t> out(orig_rgb, orig_rgb + std::size_t(frames) * full_pixels * 3);
+  std::vector<std::uint8_t> out(std::size_t(frames) * full_pixels * 3);
   for (int f = 0; f < frames; ++f) {
-    const std::vector<float> alpha =
-        composite_alpha_plane(full_mask.data() + std::size_t(f) * full_pixels, plan.full_h, plan.full_w, feather_px);
-    const std::uint8_t* gen_src = gen_crop_rgb + std::size_t(f) * render_bytes;
-    std::vector<std::uint8_t> scaled;
-    if (plan.render_w != plan.w || plan.render_h != plan.h) {
-      scaled = vae::fit_sheet(gen_src, plan.render_w, plan.render_h, plan.w, plan.h);
-      gen_src = scaled.data();
-    }
-    const std::uint8_t* orig = orig_rgb + std::size_t(f) * full_pixels * 3;
-    std::uint8_t* dst = out.data() + std::size_t(f) * full_pixels * 3;
-    for (int y = 0; y < plan.h; ++y) {
-      for (int x = 0; x < plan.w; ++x) {
-        const std::size_t gi = std::size_t(y) * plan.w + x;
-        const std::size_t fi = std::size_t(plan.y + y) * plan.full_w + (plan.x + x);
-        const float a = border_ramp(x, y, plan) * alpha[fi];
-        if (a <= 0.f) continue;
-        if (a >= 1.f) {
-          dst[3 * fi] = gen_src[3 * gi], dst[3 * fi + 1] = gen_src[3 * gi + 1], dst[3 * fi + 2] = gen_src[3 * gi + 2];
-          continue;
-        }
-        for (int c = 0; c < 3; ++c) dst[3 * fi + c] = blend_u8(orig[3 * fi + c], gen_src[3 * gi + c], a);
-      }
-    }
+    paste_back_crop_frame(orig_rgb + std::size_t(f) * full_pixels * 3, gen_crop_rgb + std::size_t(f) * render_bytes,
+                          full_mask.data() + std::size_t(f) * full_pixels, plan, feather_px,
+                          out.data() + std::size_t(f) * full_pixels * 3);
   }
   return out;
 }

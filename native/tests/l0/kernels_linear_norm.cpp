@@ -1,8 +1,8 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cmath>
 #include <cstdio>
@@ -245,7 +245,7 @@ void check_swiglu_quant_case(int m, int h, int k, bool with_bias, bool emit_act,
   DeviceBuf<std::uint8_t> fc2_got_codes(linear::coded_bytes(linear::Format::int8, linear::Input::plain, m, h));
   DeviceBuf<std::uint8_t> sq_ws(linear::int8::swiglu_quant_scratch_bytes(m, h));
   const linear::Coded c_got = linear::int8::multiply_swiglu_quantize(
-      cx, fc1_w, fc2_got_codes.ptr, sq_ws.ptr, 0, emit_act ? act_got.ptr : nullptr);
+      cx, fc1_w, fc2_got_codes.ptr, sq_ws.ptr, 0, nullptr, 0, emit_act ? act_got.ptr : nullptr);
 
   DeviceBuf<bf16> y_ref(sz(m, k)), y_got(sz(m, k));
   linear::multiply(linear::Format::int8, linear::Path::base, c_ref, fc2.view, y_ref.ptr, 0);

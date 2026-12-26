@@ -1,10 +1,11 @@
 #include "models/h3/video_vae_config.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
-#include "models/common/vram.h"
+#include "gpu/memory_plan.h"
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -49,7 +50,8 @@ constexpr int k_frame_overlap = 5;
 constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;
 constexpr int k_max_tile_batch = 24, k_ff_tile_slice = 24, k_fp16_ff_tile_slice = 4;
 constexpr int k_w4_group = 128, k_w4_out_group = 64;
-constexpr std::size_t k_pinned_io_bytes = 128 * 1024 * 1024;
+constexpr std::size_t k_pinned_io_bytes = std::size_t(128) << 20;
+constexpr std::size_t k_max_pinned_io_bytes = std::size_t(256) << 20;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
 
 int attn_micro_batch(int b_max) {
@@ -670,7 +672,8 @@ struct DecodeChoice {
 
 std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
   if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
-  return vram::usable_bytes_or_fallback(-1, owned_bytes, vram_budget);
+  if (cuda::try_device_vram_info()) return vram::usable_bytes(-1, owned_bytes, vram_budget);
+  return vram::budget_from_raw(vram_budget);
 }
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
@@ -715,32 +718,37 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
 
 class D2hStager {
  public:
-  explicit D2hStager(std::byte* pinned_base) : base_(pinned_base) {
-    for (auto& slot : slots_) slot.ev = gpu::Event::create();
+  D2hStager(std::byte* pinned_base, std::size_t total_bytes, bool is_pinned)
+      : base_(is_pinned ? pinned_base : nullptr), half_bytes_(is_pinned ? (total_bytes / 2) : 0) {
+    if (base_)
+      for (auto& slot : slots_) slot.ev = gpu::Event::create();
   }
   D2hStager(const D2hStager&) = delete;
   D2hStager& operator=(const D2hStager&) = delete;
 
   void copy_async(std::uint8_t* dst, const std::uint8_t* dev_src, std::size_t bytes, cudaStream_t stream) {
-    if (bytes > k_half_bytes) {
+    if (!base_ || half_bytes_ == 0) {
       CUDA_CHECK(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
       return;
     }
-    flush(slot_);
-    std::byte* stage = base_ + std::size_t(slot_) * k_half_bytes;
-    CUDA_CHECK(cudaMemcpyAsync(stage, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
-    slots_[slot_].ev.record(stream);
-    slots_[slot_].dst = dst;
-    slots_[slot_].src = stage;
-    slots_[slot_].bytes = bytes;
-    slots_[slot_].active = true;
-    slot_ ^= 1;
+    for (std::size_t off = 0; off < bytes; off += half_bytes_) {
+      const std::size_t chunk = std::min(half_bytes_, bytes - off);
+      flush(slot_);
+      std::byte* stage = base_ + std::size_t(slot_) * half_bytes_;
+      CUDA_CHECK(cudaMemcpyAsync(stage, dev_src + off, chunk, cudaMemcpyDeviceToHost, stream));
+      slots_[slot_].ev.record(stream);
+      slots_[slot_].dst = dst + off;
+      slots_[slot_].src = stage;
+      slots_[slot_].bytes = chunk;
+      slots_[slot_].active = true;
+      slot_ ^= 1;
+    }
   }
 
   void flush_all() { flush(0); flush(1); }
+  bool is_pinned() const noexcept { return base_ != nullptr && half_bytes_ > 0; }
 
  private:
-  static constexpr std::size_t k_half_bytes = k_pinned_io_bytes / 2;
   struct Pending {
     gpu::Event ev{};
     std::uint8_t* dst = nullptr;
@@ -755,6 +763,7 @@ class D2hStager {
     slots_[idx].active = false;
   }
   std::byte* base_ = nullptr;
+  std::size_t half_bytes_ = 0;
   Pending slots_[2];
   int slot_ = 0;
 };
@@ -766,14 +775,18 @@ struct DecodeChunkState {
   const gpu::Event* layer_ready = nullptr;
   D2hStager& stager;
   std::vector<std::uint8_t>& out_u8;
+  std::vector<std::uint8_t>& chunk_u8;
   std::vector<float>* frames_f32 = nullptr;
+  Decoder::FrameCallback on_frame = nullptr;
+  void* on_frame_ctx = nullptr;
+  const std::atomic<bool>* cancel = nullptr;
   int out_f = 0;
   std::vector<float> lat_stage{};
   bool has_prev_overlap = false;
   int pass_idx = 0, write_pos = 0, prev_overlap_frames = 0;
 
   void ensure_out_u8() {
-    if (!out_u8.empty()) return;
+    if (on_frame != nullptr || !out_u8.empty()) return;
     const std::size_t n = std::size_t(out_f) * p.H * p.W * k_rgb_channels;
     out_u8.resize(n);
     if (frames_f32) frames_f32->resize(n);
@@ -787,10 +800,23 @@ void emit_decode_frames(nn::Ctx& c, DecodeChunkState& st, const __half* dev_fram
   auto dev_out_u8 = c.alloc<std::uint8_t>(copy_f * st.p.H, st.p.W * k_rgb_channels);
   auto dev_out_f32 = st.frames_f32 ? c.alloc<float>(copy_f * st.p.H, st.p.W * k_rgb_channels) : nn::Tensor<float>{};
   launch_finalize_frames(dev_frames, copy_f, st.p.H, st.p.W, dev_out_u8.data, dev_out_f32.data, c.stream);
+  if (st.on_frame != nullptr) {
+    const std::size_t frame_bytes = std::size_t(st.p.H) * st.p.W * k_rgb_channels;
+    if (st.chunk_u8.size() < dev_out_u8.bytes()) st.chunk_u8.resize(dev_out_u8.bytes());
+    st.stager.copy_async(st.chunk_u8.data(), dev_out_u8.data, dev_out_u8.bytes(), c.stream);
+    st.stager.flush_all();
+    if (!st.stager.is_pinned()) gpu::sync_download(c.stream);
+    for (int fi = 0; fi < copy_f; ++fi) {
+      throw_if_cancelled(st.cancel);
+      st.on_frame(st.on_frame_ctx, st.chunk_u8.data() + std::size_t(fi) * frame_bytes, st.write_pos + fi);
+    }
+    st.write_pos += copy_f;
+    return;
+  }
   st.ensure_out_u8();
   const std::size_t byte_off = std::size_t(st.write_pos) * st.p.H * st.p.W * k_rgb_channels;
   st.stager.copy_async(st.out_u8.data() + byte_off, dev_out_u8.data, dev_out_u8.bytes(), c.stream);
-  if (st.frames_f32) {
+  if (st.frames_f32 && !st.frames_f32->empty()) {
     CUDA_CHECK(cudaMemcpyAsync(st.frames_f32->data() + byte_off, dev_out_f32.data, dev_out_f32.bytes(),
                                cudaMemcpyDeviceToHost, c.stream));
   }
@@ -836,9 +862,17 @@ struct Decoder::Impl {
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
 
-  void ensure_gpu_ready(bool resident) {
+  void ensure_gpu_ready(bool resident, std::size_t min_io_bytes = k_pinned_io_bytes) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
-    if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
+    const std::size_t want_io =
+        std::clamp(round_up(min_io_bytes, std::size_t(8192)), k_pinned_io_bytes, k_max_pinned_io_bytes);
+    if (!pinned_io || pinned_io->size() < want_io) {
+      pinned_io.reset();
+      pinned_io = try_pin(want_io, headroom);
+      if (want_io > k_pinned_io_bytes && (!pinned_io || !pinned_io->is_pinned()))
+        pinned_io = try_pin(k_pinned_io_bytes, headroom);
+      if (pinned_io && !pinned_io->is_pinned()) pinned_io.reset();
+    }
     if (!resident) (void)layers.pin(headroom, "vae_dec_pin");
   }
 
@@ -1064,6 +1098,56 @@ struct Decoder::Impl {
     os::trim_working_set(std::size_t(256) << 20);
     return !cancelled();
   }
+  void decode_impl(const float* latent, int t, int h_lat, int w_lat, void* scratch, std::size_t scratch_bytes,
+                   cudaStream_t stream, std::vector<std::uint8_t>& out_u8, std::vector<float>* frames_f32,
+                   Decoder::FrameCallback on_frame, void* on_frame_ctx, const std::atomic<bool>* cancel) const {
+    const bool need_f32 = (frames_f32 != nullptr);
+    const std::size_t limit_bytes =
+        std::min(scratch_bytes, usable_decode_budget(vram_budget_bytes, scratch_bytes));
+    DecodeChoice choice =
+        select_decode_choice(t, h_lat, w_lat, static_bytes, slot_bytes, precision, limit_bytes, need_f32);
+    const DecodePlan& p = choice.plan;
+    const bool resident = choice.resident;
+    const std::size_t chunk_u8_bytes = std::size_t(p.still ? 1 : k_chunk_dec) * p.H * p.W * k_rgb_channels;
+    const_cast<Impl*>(this)->ensure_gpu_ready(resident, chunk_u8_bytes * 2);
+    Pinned::UnpinGuard unpin_guard(!resident ? layers.ram() : nullptr);
+
+    nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
+    const PersistentDecode pers =
+        carve_persistent(c, p, static_bytes, slot_bytes, resident, uses_flash_attn(precision));
+
+    gpu::Event start_ev;
+    std::array<gpu::Event, k_dec_layers> layer_ready;
+    gpu::Stream copy_stream;
+    std::vector<std::uint8_t> chunk_u8;
+    Pieces ring_pieces;
+    std::unique_ptr<Ring> ring;
+    D2hStager stager(pinned_io ? pinned_io->data() : nullptr, pinned_io ? pinned_io->size() : 0,
+                     pinned_io && pinned_io->is_pinned());
+    PinnedUploader::DrainGuard drain_guard(uploader, &copy_stream);
+    gpu::StreamSyncGuard stream_guard{stream};
+
+    upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
+    if (!resident) {
+      ring_pieces = layers.pieces(p.num_chunks * p.tile_groups);
+      ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &uploader);
+    }
+    DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),
+                           .layer_ready = resident ? layer_ready.data() : nullptr,
+                           .stager = stager, .out_u8 = out_u8, .chunk_u8 = chunk_u8,
+                           .frames_f32 = frames_f32, .on_frame = on_frame, .on_frame_ctx = on_frame_ctx,
+                           .cancel = cancel, .out_f = Decoder::output_frames(t)};
+    for (int ch = 0; ch < p.num_chunks; ++ch) {
+      throw_if_cancelled(cancel);
+      run_decode_chunk(c, state, ch, latent, t, h_lat, w_lat);
+    }
+
+    stager.flush_all();
+    gpu::sync_download(stream);
+    if (copy_stream) gpu::sync_download(copy_stream);
+    uploader.drain();
+    stream_guard.dismiss();
+  }
 };
 
 Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1104,6 +1188,12 @@ int Decoder::output_frames(int latent_t) {
     final_overlap = cf.part1;
   }
   return total + final_overlap - decode_temporal_pad_frames(z_len, pad);
+}
+
+std::size_t Decoder::chunk_host_bytes(int latent_t, int h_lat, int w_lat) noexcept {
+  if (latent_t <= 0 || h_lat <= 0 || w_lat <= 0) return 0;
+  const int chunk_f = latent_t == 1 ? 1 : std::min(output_frames(latent_t), k_chunk_dec);
+  return std::size_t(chunk_f) * std::size_t(h_lat * k_vae_ratio) * std::size_t(w_lat * k_vae_ratio) * k_rgb_channels;
 }
 
 std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
@@ -1159,46 +1249,18 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
 std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scratch,
                                           std::size_t scratch_bytes, cudaStream_t stream,
                                           std::vector<float>* frames_f32) const {
-  const bool need_f32 = (frames_f32 != nullptr);
-  const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
-  DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
-                                             limit_bytes, need_f32);
-  const DecodePlan& p = choice.plan;
-  const bool resident = choice.resident;
-  impl_->ensure_gpu_ready(resident);
-  Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
-
-  nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
-  const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
-                                                 uses_flash_attn(impl_->precision));
-
-  gpu::Event start_ev;
-  std::array<gpu::Event, k_dec_layers> layer_ready;
-  gpu::Stream copy_stream;
   std::vector<std::uint8_t> out_u8;
-  gpu::StreamSyncGuard stream_guard{stream};
-  PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
-  Pieces ring_pieces;
-  std::unique_ptr<Ring> ring;
-  impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
-
-  if (!resident) {
-    ring_pieces = impl_->layers.pieces(p.num_chunks * p.tile_groups);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
-  }
-  D2hStager stager(impl_->pinned_io->data());
-  DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),
-                         .layer_ready = resident ? layer_ready.data() : nullptr,
-                         .stager = stager, .out_u8 = out_u8, .frames_f32 = frames_f32,
-                         .out_f = output_frames(t)};
-  for (int ch = 0; ch < p.num_chunks; ++ch) impl_->run_decode_chunk(c, state, ch, latent, t, h_lat, w_lat);
-
-  stager.flush_all();
-  gpu::sync_download(stream);
-  impl_->uploader.drain();
-  stream_guard.dismiss();
-  if (copy_stream) gpu::sync_download(copy_stream);
+  impl_->decode_impl(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, out_u8, frames_f32, nullptr, nullptr,
+                     nullptr);
   return out_u8;
+}
+
+void Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scratch, std::size_t scratch_bytes,
+                     cudaStream_t stream, FrameCallback on_frame, void* ctx, const std::atomic<bool>* cancel) const {
+  if (!on_frame) throw std::invalid_argument("vae::Decoder::decode: null frame callback");
+  std::vector<std::uint8_t> unused_out;
+  impl_->decode_impl(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, unused_out, nullptr, on_frame, ctx,
+                     cancel);
 }
 
 }

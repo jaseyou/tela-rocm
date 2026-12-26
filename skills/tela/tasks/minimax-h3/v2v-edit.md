@@ -36,7 +36,7 @@ tela render --preset viggle-remake \
   --checkpoint viggle-remake-edit-int4.safetensors \
   --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
   --ref /abs/edit_source.mp4 --ref /abs/edited_f12.png --ref /abs/edited_f190.png \
-  --pins 12,190 --frames 226 --seed 0 \
+  --pins 12,190 --frames 226 --seed 42 \
   --prompt @/abs/edit_prompt.txt -o /abs/remake_edit.mp4
 ```
 

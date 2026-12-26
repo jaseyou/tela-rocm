@@ -5,6 +5,7 @@
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/common/sampler.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -43,15 +45,21 @@ inline constexpr dial::Schema k_h3_dial_schema{
 
 struct LatentUpscalerSpec {
   std::filesystem::path checkpoint;
-  enum class Mode : std::uint8_t { upscale_only, split, refine };
+  enum class Mode : std::uint8_t { upscale_only, split, refine, refvsr };
   Mode mode = Mode::upscale_only;
   int stage1_steps = 0;
   int stage2_steps = 0;
+  int refine_steps = 0;
   float split_sigma = 0.f;
   float denoise = 0.f;
   float scale = 2.0f;
   int width = 0, height = 0;
-  bool active() const noexcept { return !checkpoint.empty(); }
+  bool same_size = false;
+  std::optional<Sampler> stage2_sampler;
+  std::optional<float> stage2_spark_warmup;
+  bool has_checkpoint() const noexcept { return !checkpoint.empty(); }
+  bool active() const noexcept { return has_checkpoint() || same_size; }
+  int refvsr_steps() const noexcept { return refine_steps > 0 ? refine_steps : 2; }
   bool operator==(const LatentUpscalerSpec&) const = default;
 };
 
@@ -81,6 +89,8 @@ struct Options : engine::Options {
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;
   int stop_after_step = 0;
+  bool stop_preview = false;
+  std::filesystem::path save_request;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
@@ -110,6 +120,9 @@ struct Options : engine::Options {
   plan::Settings attention;
   engine::PackSettings pack;
   engine::CodecOpsdSettings codec_opsd;
+
+  bool skips_decode() const noexcept { return !is_decode || (stop_after_step > 0 && !stop_preview); }
+  bool uses_dwd() const noexcept { return !dwd_adapter.empty() && stop_after_step == 0; }
 };
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
@@ -226,11 +239,14 @@ Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
 std::string low_step_no_lora_warning(const Options& options, const StepHead& head);
+std::string video_only_lora_audio_warning(const Options& options, bool has_audio);
 std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
                                           bool allow_download, bool emit_log = true);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,
                        bool emit_log = true, bool allow_preview_download = false);
-engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);
+enum class CodecPathScope : std::uint8_t { full, refmod, decode };
+
+engine::CodecPaths make_codec_paths(const Options& opts, CodecPathScope scope = CodecPathScope::full);
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 

@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 
 #include "models/krea2/config.h"
 #include "models/krea2/lora_policy.h"

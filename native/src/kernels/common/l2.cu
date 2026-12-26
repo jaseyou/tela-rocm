@@ -1,5 +1,6 @@
 #include "kernels/common/l2.h"
 #include "core/check.h"
+#include "core/os.h"
 #include "kernels/common/l2.cuh"
 #include "tela_cuda_archs.h"
 
@@ -31,6 +32,12 @@ std::string_view compiled_cuda_architectures() noexcept {
 }
 
 KernelProbe probe_kernel_image(int device) noexcept {
+  if (!os::has_cuda_driver()) {
+    return KernelProbe{.ok = false,
+                       .error_code = int(cudaErrorInsufficientDriver),
+                       .error_name = "cudaErrorInsufficientDriver"};
+  }
+
   auto fail = [](cudaError_t err, bool missing = false) noexcept {
     (void)cudaGetLastError();
     const char* name = cudaGetErrorName(err);

@@ -3,6 +3,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
@@ -480,9 +481,10 @@ __device__ __forceinline__ void unpack_u4_to_f16(uint4 r0, uint4 r1, float (&dst
   }
 }
 
+template <bool EmitNorm>
 __global__ void __launch_bounds__(norm_warps * 32, 4)
     quantize_norm_rows_pair_g21(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes,
-                                float* scale, int cols) {
+                                float* scale, int cols, __nv_bfloat16* norm_out) {
   __shared__ union {
     float scratch[norm_half_warps * smem_group_stride];
     uint4 staged[28 * 32];
@@ -573,7 +575,12 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     const float4 sh1 = ld_f4_last(sh_ptr0 + c + 4, pl);
     const float4 sc0 = add1_f4(ld_f4_last(sc_ptr0 + c, pl));
     const float4 sc1 = add1_f4(ld_f4_last(sc_ptr0 + c + 4, pl));
-    smem.staged[g * 32 + st_lane] = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
+    const uint4 m0 = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
+    smem.staged[g * 32 + st_lane] = m0;
+    if constexpr (EmitNorm) {
+      l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx0) * cols + c),
+                         *reinterpret_cast<const float4*>(&m0));
+    }
     if (has1) {
       const uint4 m1 = same_mod
                            ? mod_bf16x8_loaded(held1[g0], wraw, sh0, sc0, sh1, sc1, inv1)
@@ -581,6 +588,10 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
                                                add1_f4(ld_f4_last(sc_ptr1 + c, pl)),
                                                ld_f4_last(sh_ptr1 + c + 4, pl),
                                                add1_f4(ld_f4_last(sc_ptr1 + c + 4, pl)), inv1);
+      if constexpr (EmitNorm) {
+        l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx1) * cols + c),
+                           *reinterpret_cast<const float4*>(&m1));
+      }
       if (g0 == 0) smem.staged[(21 + warp) * 32 + st_lane] = m1;
       else rem1[g0 - 1] = m1;
     }
@@ -654,10 +665,10 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   }
 }
 
-template <int Passes, int StridedPasses>
+template <int Passes, int StridedPasses, bool EmitNorm>
 __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     quantize_norm_rows_pair(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes, float* scale,
-                            int cols) {
+                            int cols, __nv_bfloat16* norm_out) {
   __shared__ union {
     float scratch[norm_half_warps * smem_group_stride];
     uint4 staged[norm_warps * StridedPasses * 32];
@@ -744,7 +755,12 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     const float4 sh1 = ld_f4_last(sh_ptr0 + c + 4, pol_last);
     const float4 sc0 = add1_f4(ld_f4_last(sc_ptr0 + c, pol_last));
     const float4 sc1 = add1_f4(ld_f4_last(sc_ptr0 + c + 4, pol_last));
-    smem.staged[g * 32 + st_lane] = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
+    const uint4 m0 = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
+    smem.staged[g * 32 + st_lane] = m0;
+    if constexpr (EmitNorm) {
+      l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx0) * cols + c),
+                         *reinterpret_cast<const float4*>(&m0));
+    }
     if (has1) {
       if (same_mod) {
         held1[g0] = mod_bf16x8_loaded(held1[g0], wraw, sh0, sc0, sh1, sc1, inv1);
@@ -752,6 +768,10 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
         held1[g0] = mod_bf16x8_loaded(held1[g0], wraw, ld_f4_last(sh_ptr1 + c, pol_last),
                                       add1_f4(ld_f4_last(sc_ptr1 + c, pol_last)), ld_f4_last(sh_ptr1 + c + 4, pol_last),
                                       add1_f4(ld_f4_last(sc_ptr1 + c + 4, pol_last)), inv1);
+      }
+      if constexpr (EmitNorm) {
+        l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx1) * cols + c),
+                           *reinterpret_cast<const float4*>(&held1[g0]));
       }
     }
   }
@@ -803,9 +823,10 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
   }
 }
 
-template <int Passes, int StridedPasses, bool HasResidual>
+template <int Passes, int StridedPasses, bool HasResidual, bool EmitNorm>
 __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual) ? 4 : (Passes <= 2 ? 3 : 2))
-    quantize_norm_rows(NormArgs a, __nv_bfloat16* x, int begin, int rows, std::int8_t* codes, float* scale, int cols) {
+    quantize_norm_rows(NormArgs a, __nv_bfloat16* x, int begin, int rows, std::int8_t* codes, float* scale, int cols,
+                       __nv_bfloat16* norm_out) {
   __shared__ union {
     float scratch[norm_half_warps * smem_group_stride];
     uint4 staged[Passes <= 2 ? (norm_warps * StridedPasses * 32) : 1];
@@ -945,12 +966,20 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
       for (int s = 0; s < 2; ++s) {
         const int c = col + 8 * s;
         const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(a.weight + c));
-        const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&held[p][s]);
-        const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wraw);
         const float4* shp = reinterpret_cast<const float4*>(row_shift + c);
         const float4* scp = reinterpret_cast<const float4*>(row_scale + c);
-        norm_pair4(hp, wp, __ldg(shp), __ldg(scp), inverse, &v[p][8 * s]);
-        norm_pair4(hp + 2, wp + 2, __ldg(shp + 1), __ldg(scp + 1), inverse, &v[p][8 * s + 4]);
+        if constexpr (EmitNorm) {
+          const uint4 mv = mod_bf16x8_loaded(held[p][s], wraw, __ldg(shp), add1_f4(__ldg(scp)),
+                                             __ldg(shp + 1), add1_f4(__ldg(scp + 1)), inverse);
+          l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(index) * cols + c),
+                             *reinterpret_cast<const float4*>(&mv));
+          unpack_bf16_ptr(mv, &v[p][8 * s]);
+        } else {
+          const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&held[p][s]);
+          const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+          norm_pair4(hp, wp, __ldg(shp), __ldg(scp), inverse, &v[p][8 * s]);
+          norm_pair4(hp + 2, wp + 2, __ldg(shp + 1), __ldg(scp + 1), inverse, &v[p][8 * s + 4]);
+        }
       }
       rotate_group16(v[p], sm, t, half_mask);
 #pragma unroll
@@ -978,41 +1007,51 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
   }
 }
 
-template <int Passes, int StridedPasses>
+template <int Passes, int StridedPasses, bool EmitNorm>
 void launch_quantize_norm_exact(const NormArgs& a, bool has_residual, __nv_bfloat16* x, int begin, int rows,
-                                std::int8_t* codes, float* scale, int cols, cudaStream_t stream) {
+                                std::int8_t* codes, float* scale, int cols, __nv_bfloat16* norm_out,
+                                cudaStream_t stream) {
   if (has_residual) {
-    quantize_norm_rows<Passes, StridedPasses, true><<<rows, norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
+    quantize_norm_rows<Passes, StridedPasses, true, EmitNorm><<<rows, norm_warps * 32, 0, stream>>>(
+        a, x, begin, rows, codes, scale, cols, norm_out);
   } else if constexpr (Passes <= 2) {
-    quantize_norm_rows_pair<Passes, StridedPasses><<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
+    quantize_norm_rows_pair<Passes, StridedPasses, EmitNorm><<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(
+        a, x, begin, rows, codes, scale, cols, norm_out);
   } else {
-    quantize_norm_rows<Passes, StridedPasses, false><<<rows, norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
+    quantize_norm_rows<Passes, StridedPasses, false, EmitNorm><<<rows, norm_warps * 32, 0, stream>>>(
+        a, x, begin, rows, codes, scale, cols, norm_out);
   }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __nv_bfloat16* x, int begin, int rows,
-                          std::int8_t* codes, float* scale, int cols, cudaStream_t stream) {
-  if (n_groups <= norm_warps) {
-    launch_quantize_norm_exact<1, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
-  } else if (n_groups <= norm_half_warps) {
-    launch_quantize_norm_exact<1, 2>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
-  } else if (n_groups <= norm_warps * 3) {
-    if (!has_residual) {
-      quantize_norm_rows_pair_g21<<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
-      CUDA_CHECK(cudaGetLastError());
+                          std::int8_t* codes, float* scale, int cols, __nv_bfloat16* norm_out, cudaStream_t stream) {
+  auto run = [&]<bool EmitNorm>() {
+    if (n_groups <= norm_warps) {
+      launch_quantize_norm_exact<1, 1, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
+    } else if (n_groups <= norm_half_warps) {
+      launch_quantize_norm_exact<1, 2, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
+    } else if (n_groups <= norm_warps * 3) {
+      if (!has_residual) {
+        quantize_norm_rows_pair_g21<EmitNorm><<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(
+            a, x, begin, rows, codes, scale, cols, norm_out);
+        CUDA_CHECK(cudaGetLastError());
+      } else {
+        launch_quantize_norm_exact<2, 3, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
+      }
+    } else if (n_groups <= norm_half_warps * 2) {
+      launch_quantize_norm_exact<2, 4, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
+    } else if (n_groups <= norm_half_warps * 3) {
+      launch_quantize_norm_exact<3, 1, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
+    } else if (n_groups <= norm_half_warps * 4) {
+      launch_quantize_norm_exact<4, 1, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
     } else {
-      launch_quantize_norm_exact<2, 3>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
+      throw std::runtime_error("int8 quantize_norm: " + std::to_string(cols) + " columns exceed its " +
+                               std::to_string(group * norm_half_warps * max_norm_passes));
     }
-  } else if (n_groups <= norm_half_warps * 2) {
-    launch_quantize_norm_exact<2, 4>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
-  } else if (n_groups <= norm_half_warps * 3) {
-    launch_quantize_norm_exact<3, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
-  } else if (n_groups <= norm_half_warps * 4) {
-    launch_quantize_norm_exact<4, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
-  } else {
-    throw std::runtime_error("int8 quantize_norm: " + std::to_string(cols) + " columns exceed its " + std::to_string(group * norm_half_warps * max_norm_passes));
-  }
+  };
+  if (norm_out != nullptr) run.template operator()<true>();
+  else run.template operator()<false>();
 }
 
 #if defined(TELA_ROCM)
@@ -1142,6 +1181,7 @@ struct SwiGluAccLoader {
   const float* w_scale;
   const __nv_bfloat16* bias;
   __nv_bfloat16* act_out;
+  const float* branch_f32 = nullptr;
 
   __device__ void operator()(int row, int col, int h, float (&v)[16]) const {
     const std::size_t row_off = std::size_t(row) * (2 * h);
@@ -1166,6 +1206,12 @@ struct SwiGluAccLoader {
         const float2 bb23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bb.y));
         a0 += ba01.x; a1 += ba01.y; a2 += ba23.x; a3 += ba23.y;
         b0 += bb01.x; b1 += bb01.y; b2 += bb23.x; b3 += bb23.y;
+      }
+      if (branch_f32) {
+        const float4 fa = *reinterpret_cast<const float4*>(branch_f32 + row_off + c);
+        const float4 fb = *reinterpret_cast<const float4*>(branch_f32 + row_off + h + c);
+        a0 += fa.x; a1 += fa.y; a2 += fa.z; a3 += fa.w;
+        b0 += fb.x; b1 += fb.y; b2 += fb.z; b3 += fb.w;
       }
       const float s0 = swiglu(a0, b0), s1 = swiglu(a1, b1), s2 = swiglu(a2, b2), s3 = swiglu(a3, b3);
       v[i * 4 + 0] = s0;
@@ -1725,11 +1771,11 @@ direct_gemm_kernel(int m, int n, int k,
       const int c_loc = wn * 64 + ni * 8 + 2 * t;
       const std::int32_t* d = acc + (mi + ni * 4) * 4;
       *reinterpret_cast<__nv_bfloat162*>(&smem.epi.bf16[r0_loc][c_loc]) = __floats2bfloat162_rn(
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[0]), xs0), ws0[ni]), b0[ni]),
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[1]), xs0), ws1[ni]), b1[ni]));
+          fmaf(__fmul_rn(float(d[0]), xs0), ws0[ni], b0[ni]),
+          fmaf(__fmul_rn(float(d[1]), xs0), ws1[ni], b1[ni]));
       *reinterpret_cast<__nv_bfloat162*>(&smem.epi.bf16[r1_loc][c_loc]) = __floats2bfloat162_rn(
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[2]), xs1), ws0[ni]), b0[ni]),
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[3]), xs1), ws1[ni]), b1[ni]));
+          fmaf(__fmul_rn(float(d[2]), xs1), ws0[ni], b0[ni]),
+          fmaf(__fmul_rn(float(d[3]), xs1), ws1[ni], b1[ni]));
     }
     __syncthreads();
 #pragma unroll
@@ -1737,38 +1783,42 @@ direct_gemm_kernel(int m, int n, int k,
       const int r_loc = warp + step * 8;
       const int w_m = r_loc >> 4, r_in_16 = r_loc & 15;
       const int r_glob = bm * 128 + w_m * 64 + mi * 16 + r_in_16;
-      if (r_glob < m && c_glob < n) {
-        const uint4 vo = *reinterpret_cast<const uint4*>(&smem.epi.bf16[r_loc][lane * 8]);
-        if constexpr (!IsGate) {
-          l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(r_glob) * n + c_glob),
-                             *reinterpret_cast<const float4*>(&vo));
-        } else {
-          const int h_row = gate.begin + r_glob;
-          int mod = 0;
-          if (lane == 0) mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, h_row);
+      if (r_glob < m) {
+        int mod = 0;
+        if constexpr (IsGate) {
+          if (lane == 0) mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, gate.begin + r_glob);
           mod = __shfl_sync(all_lanes, mod, 0);
-          __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + c_glob;
-          const uint4 h_raw = l2::ld_kv<l2::Evict::first>(h_ptr, pol);
-          const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + c_glob;
-          const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
-          const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
-          const auto* yp = reinterpret_cast<const __nv_bfloat162*>(&vo);
-          const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&h_raw);
-          uint4 out_u;
-          auto* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
-          {
-            const float2 y0 = __bfloat1622float2(yp[0]), h0 = __bfloat1622float2(hp[0]);
-            op[0] = __floats2bfloat162_rn(fmaf(y0.x, g0.x, h0.x), fmaf(y0.y, g0.y, h0.y));
-            const float2 y1 = __bfloat1622float2(yp[1]), h1 = __bfloat1622float2(hp[1]);
-            op[1] = __floats2bfloat162_rn(fmaf(y1.x, g0.z, h1.x), fmaf(y1.y, g0.w, h1.y));
+        }
+        if (c_glob < n) {
+          const uint4 vo = *reinterpret_cast<const uint4*>(&smem.epi.bf16[r_loc][lane * 8]);
+          if constexpr (!IsGate) {
+            l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(r_glob) * n + c_glob),
+                               *reinterpret_cast<const float4*>(&vo));
+          } else {
+            const int h_row = gate.begin + r_glob;
+            __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + c_glob;
+            const uint4 h_raw = l2::ld_kv<l2::Evict::first>(h_ptr, pol);
+            const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + c_glob;
+            const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
+            const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
+            const auto* yp = reinterpret_cast<const __nv_bfloat162*>(&vo);
+            const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&h_raw);
+            uint4 out_u;
+            auto* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+            {
+              const float2 y0 = __bfloat1622float2(yp[0]), h0 = __bfloat1622float2(hp[0]);
+              op[0] = __floats2bfloat162_rn(fmaf(y0.x, g0.x, h0.x), fmaf(y0.y, g0.y, h0.y));
+              const float2 y1 = __bfloat1622float2(yp[1]), h1 = __bfloat1622float2(hp[1]);
+              op[1] = __floats2bfloat162_rn(fmaf(y1.x, g0.z, h1.x), fmaf(y1.y, g0.w, h1.y));
+            }
+            {
+              const float2 y2 = __bfloat1622float2(yp[2]), h2 = __bfloat1622float2(hp[2]);
+              op[2] = __floats2bfloat162_rn(fmaf(y2.x, g1.x, h2.x), fmaf(y2.y, g1.y, h2.y));
+              const float2 y3 = __bfloat1622float2(yp[3]), h3 = __bfloat1622float2(hp[3]);
+              op[3] = __floats2bfloat162_rn(fmaf(y3.x, g1.z, h3.x), fmaf(y3.y, g1.w, h3.y));
+            }
+            l2::store_f32x4_cs(reinterpret_cast<float*>(h_ptr), *reinterpret_cast<const float4*>(&out_u));
           }
-          {
-            const float2 y2 = __bfloat1622float2(yp[2]), h2 = __bfloat1622float2(hp[2]);
-            op[2] = __floats2bfloat162_rn(fmaf(y2.x, g1.x, h2.x), fmaf(y2.y, g1.y, h2.y));
-            const float2 y3 = __bfloat1622float2(yp[3]), h3 = __bfloat1622float2(hp[3]);
-            op[3] = __floats2bfloat162_rn(fmaf(y3.x, g1.z, h3.x), fmaf(y3.y, g1.w, h3.y));
-          }
-          l2::store_f32x4_cs(reinterpret_cast<float*>(h_ptr), *reinterpret_cast<const float4*>(&out_u));
         }
       }
     }
@@ -1807,17 +1857,124 @@ struct DualSwiGLUQuant {
     RotStage rot;
   };
   static_assert(sizeof(SharedStorage) <= 73728);
+  static_assert(sizeof(SharedStorage) >= 49152);
 };
 
-template <bool EmitAct, bool StreamStore>
+struct SwiGLUQuantArgs {
+  int m, h, k;
+  const std::int8_t* a;
+  const float* x_scale;
+  const std::int8_t* w;
+  const float* w_scale;
+  const __nv_bfloat16* bias;
+  std::int8_t* fc2_codes;
+  unsigned* row_peak_u32;
+  float* group_peak;
+  __nv_bfloat16* sx0_slots;
+  __nv_bfloat16* act_out;
+  SwiGLUBranch branches[k_max_swiglu_branches];
+  int branch_count;
+  bool small_l2;
+};
+
+__device__ __forceinline__ int swz64_off(int row, int chunk) {
+  return (row * 4 + (chunk ^ ((row >> 1) & 3))) * 16;
+}
+
+__device__ __forceinline__ void issue_dual_bf16_stage(std::byte* stage_base, const __nv_bfloat16* mid,
+                                                      const __nv_bfloat16* up, int m, int h, int r, int rk,
+                                                      int bm_row, int bn_col, int tid) {
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int idx = tid + it * 256, row = idx >> 2, chunk = idx & 3;
+    const int g_row = bm_row + row, col = rk + chunk * 8;
+    const bool pred = (g_row < m) && (col < r);
+    kernels::cp_async16(stage_base + swz64_off(row, chunk),
+                        mid + std::size_t(min(g_row, m - 1)) * r + (pred ? col : 0), pred ? 16 : 0);
+  }
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int idx = tid + it * 256, row = idx >> 2, chunk = idx & 3;
+    const int g_row = (row < 128) ? (bn_col + row) : (h + bn_col + (row - 128));
+    const int col = rk + chunk * 8;
+    const bool pred = (col < r);
+    kernels::cp_async16(stage_base + 8192 + swz64_off(row, chunk),
+                        up + std::size_t(g_row) * r + (pred ? col : 0), pred ? 16 : 0);
+  }
+  kernels::cp_async_commit();
+}
+
+__device__ __forceinline__ void mma_dual_bf16_stage(const std::byte* stage_base, int wm, int wn, int lane,
+                                                    float (&f_acc)[4][8][4]) {
+  const int a_row0 = wm * 64 + (lane & 15);
+  const int a_c0 = lane >> 4;
+  const int b_c0 = (lane >> 3) & 1;
+#pragma unroll 1
+  for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+    for (int ni2 = 0; ni2 < 4; ++ni2) {
+      const int br = wn * 64 + ni2 * 16 + (lane & 7) + ((lane & 16) >> 1);
+      std::uint32_t lb[4];
+      kernels::ldmatrix_x4(lb, stage_base + 8192 + swz64_off(br, ks * 2 + b_c0));
+      const int n0 = ni2 * 2, n1 = n0 + 1;
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        std::uint32_t fa[4];
+        kernels::ldmatrix_x4(fa, stage_base + swz64_off(a_row0 + mi * 16, ks * 2 + a_c0));
+        kernels::mma_m16n8k16_bf16(f_acc[mi][n0], fa, lb[0], lb[1]);
+        kernels::mma_m16n8k16_bf16(f_acc[mi][n1], fa, lb[2], lb[3]);
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void add_dual_swiglu_branches(std::byte* smem_raw,
+                                                         const SwiGLUBranch (&branches)[k_max_swiglu_branches],
+                                                         int branch_count, int m, int h, int bm_row, int bn_col,
+                                                         int tid, int wm, int wn, int lane, float (&f_acc)[4][8][4]) {
+  constexpr int k_stage_bytes = 24576;
+  int st = -1;
+#pragma unroll 1
+  for (int bi = 0; bi < branch_count; ++bi) {
+    const __nv_bfloat16* mid = (bi == 0) ? branches[0].mid
+                             : (bi == 1) ? branches[1].mid
+                             : (bi == 2) ? branches[2].mid
+                                         : branches[3].mid;
+    const __nv_bfloat16* up = (bi == 0) ? branches[0].up
+                            : (bi == 1) ? branches[1].up
+                            : (bi == 2) ? branches[2].up
+                                        : branches[3].up;
+    const int r = (bi == 0) ? branches[0].rank
+                : (bi == 1) ? branches[1].rank
+                : (bi == 2) ? branches[2].rank
+                            : branches[3].rank;
+#pragma unroll 1
+    for (int rk = 0; rk < r; rk += 32) {
+      if (st < 0) {
+        issue_dual_bf16_stage(smem_raw, mid, up, m, h, r, rk, bm_row, bn_col, tid);
+        st = 0;
+      } else {
+        issue_dual_bf16_stage(smem_raw + (st ^ 1) * k_stage_bytes, mid, up, m, h, r, rk, bm_row, bn_col, tid);
+        kernels::cp_async_wait<1>();
+        __syncthreads();
+        mma_dual_bf16_stage(smem_raw + st * k_stage_bytes, wm, wn, lane, f_acc);
+        __syncthreads();
+        st ^= 1;
+      }
+    }
+  }
+  if (st >= 0) {
+    kernels::cp_async_wait<0>();
+    __syncthreads();
+    mma_dual_bf16_stage(smem_raw + st * k_stage_bytes, wm, wn, lane, f_acc);
+    __syncthreads();
+  }
+}
+
+template <bool HasBranch, bool EmitAct, bool StreamStore>
 __global__ void __launch_bounds__(256, 1)
-dual_swiglu_quant_kernel(int m, int h, int k,
-                         const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
-                         const std::int8_t* __restrict__ w, const float* __restrict__ w_scale,
-                         const __nv_bfloat16* __restrict__ bias,
-                         std::int8_t* __restrict__ fc2_codes, unsigned* __restrict__ row_peak_u32,
-                         float* __restrict__ group_peak, __nv_bfloat16* __restrict__ sx0_slots,
-                         __nv_bfloat16* __restrict__ act_out, bool small_l2) {
+dual_swiglu_quant_kernel(SwiGLUQuantArgs args) {
+  const int m = args.m, h = args.h, k = args.k;
   extern __shared__ std::byte smem_raw[];
   auto& smem = *reinterpret_cast<DualSwiGLUQuant::SharedStorage*>(smem_raw);
 
@@ -1830,113 +1987,181 @@ dual_swiglu_quant_kernel(int m, int h, int k,
   const int lane = tid & 31;
   const int wm = warp & 1, wn = warp >> 1, is_up = wn >> 1;
   const int g = lane >> 2, t4 = lane & 3;
-  const int row_in_step = tid >> 4, col_vec = (tid & 15) * 8;
-  const int sub_hw = lane >> 4, t16 = lane & 15, hw = warp * 2 + sub_hw;
-  const unsigned half_mask = sub_hw == 0 ? 0x0000ffffu : 0xffff0000u;
-  float* sm_rot = smem.rot.rot + hw * smem_group_stride;
-  const int c_off = (t16 & 7) * 16;
 
   DualSwiGLUQuant::IteratorA::Params params_a{cutlass::layout::RowMajor(k)};
   DualSwiGLUQuant::IteratorB::Params params_b{cutlass::layout::ColumnMajor(k)};
   const int c0_b = DualSwiGLUQuant::IteratorB::ThreadMap::initial_offset(tid).strided();
-  const std::int8_t* ptr_b = c0_b >= 128 ? (w + std::int64_t(h - 128) * k) : w;
+  const std::int8_t* ptr_b = c0_b >= 128 ? (args.w + std::int64_t(h - 128) * k) : args.w;
   float (*dst_tile)[DualSwiGLUQuant::epi_stride] = is_up ? smem.epi.up : smem.epi.gate;
-  __nv_bfloat16* sx0_cta = sx0_slots + std::size_t(blockIdx.x) * (128 * 128);
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
+  __nv_bfloat16* sx0_cta = args.sx0_slots + std::size_t(blockIdx.x) * (128 * 128);
 
 #pragma unroll 1
   for (int tile_id = int(blockIdx.x); tile_id < total_tiles; tile_id += int(gridDim.x)) {
-    const int grp_n = small_l2 ? 4 : 8;
+    const int grp_n = args.small_l2 ? 4 : 8;
     const int grp_tiles = grp_n * m_tiles;
     const int gid = tile_id / grp_tiles;
     const int first_n = gid * grp_n;
     const int gn = min(grp_n, n_groups - first_n);
     const int rem = tile_id - gid * grp_tiles;
-    const int tg = first_n + (rem % gn);
-    const int bm = (gid & 1) ? (m_tiles - 1 - (rem / gn)) : (rem / gn);
+    const std::uint32_t bm_tg =
+        (static_cast<std::uint32_t>((gid & 1) ? (m_tiles - 1 - (rem / gn)) : (rem / gn)) << 16) |
+        static_cast<std::uint32_t>(first_n + (rem % gn));
 
 #pragma unroll 1
     for (int sub = 0; sub < 2; ++sub) {
+      const int bm = static_cast<int>(bm_tg >> 16);
+      const int tg = static_cast<int>(bm_tg & 0xffffu);
       const int bn = tg * 2 + sub;
-      DualSwiGLUQuant::IteratorA iter_a(params_a, const_cast<std::int8_t*>(a), cutlass::MatrixCoord(m, k), tid,
-                                        cutlass::MatrixCoord(bm * 128, 0));
-      DualSwiGLUQuant::IteratorB iter_b(params_b, const_cast<std::int8_t*>(ptr_b), cutlass::MatrixCoord(k, 2 * h), tid,
-                                        cutlass::MatrixCoord(0, bn * 128));
-      DualSwiGLUQuant::Mma mma(smem.main_loop, tid, warp, lane);
-      DualSwiGLUQuant::Mma::FragmentC accum;
-      accum.clear();
-      mma((k + 63) / 64, accum, iter_a, iter_b, accum);
-      __syncthreads();
-
-      const int n_base = is_up * h + bn * 128 + (wn & 1) * 64;
-      float ws0[8], ws1[8], b0[8], b1[8];
-#pragma unroll
-      for (int ni = 0; ni < 8; ++ni) {
-        const int col = n_base + ni * 8 + 2 * t4;
-        const float2 ws = __ldg(reinterpret_cast<const float2*>(w_scale + col));
-        ws0[ni] = ws.x, ws1[ni] = ws.y;
-        if (bias) {
-          const float2 bp = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + col)));
-          b0[ni] = bp.x, b1[ni] = bp.y;
-        } else {
-          b0[ni] = 0.f, b1[ni] = 0.f;
+      auto emit_swiglu_row = [&](int w_m, int mi) {
+        const int row_in_step = tid >> 4, col_vec = (tid & 15) * 8;
+        const int r_tile = w_m * 64 + mi * 16 + row_in_step;
+        const int r_glob = bm * 128 + r_tile;
+        if (r_glob < m) {
+          const float4 g0 = *reinterpret_cast<const float4*>(&smem.epi.gate[row_in_step][col_vec]);
+          const float4 g1 = *reinterpret_cast<const float4*>(&smem.epi.gate[row_in_step][col_vec + 4]);
+          const float4 u0 = *reinterpret_cast<const float4*>(&smem.epi.up[row_in_step][col_vec]);
+          const float4 u1 = *reinterpret_cast<const float4*>(&smem.epi.up[row_in_step][col_vec + 4]);
+          uint4 vo;
+          auto* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+          po[0] = __floats2bfloat162_rn(__fdividef(g0.x, 1.f + __expf(-g0.x)) * u0.x,
+                                        __fdividef(g0.y, 1.f + __expf(-g0.y)) * u0.y);
+          po[1] = __floats2bfloat162_rn(__fdividef(g0.z, 1.f + __expf(-g0.z)) * u0.z,
+                                        __fdividef(g0.w, 1.f + __expf(-g0.w)) * u0.w);
+          po[2] = __floats2bfloat162_rn(__fdividef(g1.x, 1.f + __expf(-g1.x)) * u1.x,
+                                        __fdividef(g1.y, 1.f + __expf(-g1.y)) * u1.y);
+          po[3] = __floats2bfloat162_rn(__fdividef(g1.z, 1.f + __expf(-g1.z)) * u1.z,
+                                        __fdividef(g1.w, 1.f + __expf(-g1.w)) * u1.w);
+          if (sub == 0) {
+            l2::st16<l2::Evict::last>(sx0_cta + r_tile * 128 + col_vec, vo, l2::policy<l2::Evict::last>());
+          } else {
+            *reinterpret_cast<uint4*>(&smem.epi.sX1[r_tile * 128 + col_vec]) = vo;
+          }
+          if constexpr (EmitAct) {
+            l2::store_f32x4_cs(
+                reinterpret_cast<float*>(args.act_out + std::size_t(r_glob) * h + tg * 256 + sub * 128 + col_vec),
+                *reinterpret_cast<const float4*>(&vo));
+          }
         }
-      }
+      };
 
-      const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
+      if constexpr (HasBranch) {
+        float f_acc[4][8][4];
+        {
+          DualSwiGLUQuant::IteratorA iter_a(params_a, const_cast<std::int8_t*>(args.a), cutlass::MatrixCoord(m, k), tid,
+                                            cutlass::MatrixCoord(bm * 128, 0));
+          DualSwiGLUQuant::IteratorB iter_b(params_b, const_cast<std::int8_t*>(ptr_b), cutlass::MatrixCoord(k, 2 * h), tid,
+                                            cutlass::MatrixCoord(0, bn * 128));
+          DualSwiGLUQuant::Mma mma(smem.main_loop, tid, warp, lane);
+          DualSwiGLUQuant::Mma::FragmentC accum;
+          accum.clear();
+          mma((k + 63) / 64, accum, iter_a, iter_b, accum);
+          __syncthreads();
+
+          const int n_base = is_up * h + bn * 128 + (wn & 1) * 64;
+          float xs0[4], xs1[4];
 #pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
+          for (int mi = 0; mi < 4; ++mi) {
+            const int r0 = bm * 128 + wm * 64 + mi * 16 + g, r1 = r0 + 8;
+            xs0[mi] = r0 < m ? args.x_scale[r0] : 0.f;
+            xs1[mi] = r1 < m ? args.x_scale[r1] : 0.f;
+          }
+          const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
 #pragma unroll
-        for (int w_m = 0; w_m < 2; ++w_m) {
-          if (wm == w_m) {
-            const int r0 = bm * 128 + w_m * 64 + mi * 16 + g, r1 = r0 + 8;
-            const float xs0 = r0 < m ? x_scale[r0] : 0.f;
-            const float xs1 = r1 < m ? x_scale[r1] : 0.f;
+          for (int ni = 0; ni < 8; ++ni) {
+            const int col = n_base + ni * 8 + 2 * t4;
+            const float2 ws = __ldg(reinterpret_cast<const float2*>(args.w_scale + col));
+            const float2 bp =
+                args.bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(args.bias + col)))
+                          : make_float2(0.f, 0.f);
 #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-              const int c_loc = (wn & 1) * 64 + ni * 8 + 2 * t4;
+            for (int mi = 0; mi < 4; ++mi) {
               const std::int32_t* d = acc + (mi + ni * 4) * 4;
-              *reinterpret_cast<float2*>(&dst_tile[g][c_loc]) = {float(d[0]) * xs0 * ws0[ni] + b0[ni],
-                                                                 float(d[1]) * xs0 * ws1[ni] + b1[ni]};
-              *reinterpret_cast<float2*>(&dst_tile[g + 8][c_loc]) = {float(d[2]) * xs1 * ws0[ni] + b0[ni],
-                                                                     float(d[3]) * xs1 * ws1[ni] + b1[ni]};
+              f_acc[mi][ni][0] = float(d[0]) * xs0[mi] * ws.x + bp.x;
+              f_acc[mi][ni][1] = float(d[1]) * xs0[mi] * ws.y + bp.y;
+              f_acc[mi][ni][2] = float(d[2]) * xs1[mi] * ws.x + bp.x;
+              f_acc[mi][ni][3] = float(d[3]) * xs1[mi] * ws.y + bp.y;
             }
           }
-          __syncthreads();
-          const int r_tile = w_m * 64 + mi * 16 + row_in_step;
-          const int r_glob = bm * 128 + r_tile;
-          if (r_glob < m) {
-            const float4 g0 = *reinterpret_cast<const float4*>(&smem.epi.gate[row_in_step][col_vec]);
-            const float4 g1 = *reinterpret_cast<const float4*>(&smem.epi.gate[row_in_step][col_vec + 4]);
-            const float4 u0 = *reinterpret_cast<const float4*>(&smem.epi.up[row_in_step][col_vec]);
-            const float4 u1 = *reinterpret_cast<const float4*>(&smem.epi.up[row_in_step][col_vec + 4]);
-            uint4 vo;
-            auto* po = reinterpret_cast<__nv_bfloat162*>(&vo);
-            po[0] = __floats2bfloat162_rn(__fdividef(g0.x, 1.f + __expf(-g0.x)) * u0.x,
-                                          __fdividef(g0.y, 1.f + __expf(-g0.y)) * u0.y);
-            po[1] = __floats2bfloat162_rn(__fdividef(g0.z, 1.f + __expf(-g0.z)) * u0.z,
-                                          __fdividef(g0.w, 1.f + __expf(-g0.w)) * u0.w);
-            po[2] = __floats2bfloat162_rn(__fdividef(g1.x, 1.f + __expf(-g1.x)) * u1.x,
-                                          __fdividef(g1.y, 1.f + __expf(-g1.y)) * u1.y);
-            po[3] = __floats2bfloat162_rn(__fdividef(g1.z, 1.f + __expf(-g1.z)) * u1.z,
-                                          __fdividef(g1.w, 1.f + __expf(-g1.w)) * u1.w);
-            if (sub == 0) {
-              l2::st16<l2::Evict::last>(sx0_cta + r_tile * 128 + col_vec, vo, pl);
-            } else {
-              *reinterpret_cast<uint4*>(&smem.epi.sX1[r_tile * 128 + col_vec]) = vo;
+        }
+        add_dual_swiglu_branches(smem_raw, args.branches, args.branch_count, m, h, bm * 128, bn * 128, tid, wm, wn, lane,
+                                 f_acc);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+          for (int w_m = 0; w_m < 2; ++w_m) {
+            if (wm == w_m) {
+#pragma unroll
+              for (int ni = 0; ni < 8; ++ni) {
+                const int c_loc = (wn & 1) * 64 + ni * 8 + 2 * t4;
+                *reinterpret_cast<float2*>(&dst_tile[g][c_loc]) = {f_acc[mi][ni][0], f_acc[mi][ni][1]};
+                *reinterpret_cast<float2*>(&dst_tile[g + 8][c_loc]) = {f_acc[mi][ni][2], f_acc[mi][ni][3]};
+              }
             }
-            if constexpr (EmitAct) {
-              l2::store_f32x4_cs(
-                  reinterpret_cast<float*>(act_out + std::size_t(r_glob) * h + tg * 256 + sub * 128 + col_vec),
-                  *reinterpret_cast<const float4*>(&vo));
-            }
+            __syncthreads();
+            emit_swiglu_row(w_m, mi);
+            __syncthreads();
           }
-          __syncthreads();
+        }
+      } else {
+        DualSwiGLUQuant::IteratorA iter_a(params_a, const_cast<std::int8_t*>(args.a), cutlass::MatrixCoord(m, k), tid,
+                                          cutlass::MatrixCoord(bm * 128, 0));
+        DualSwiGLUQuant::IteratorB iter_b(params_b, const_cast<std::int8_t*>(ptr_b), cutlass::MatrixCoord(k, 2 * h), tid,
+                                          cutlass::MatrixCoord(0, bn * 128));
+        DualSwiGLUQuant::Mma mma(smem.main_loop, tid, warp, lane);
+        DualSwiGLUQuant::Mma::FragmentC accum;
+        accum.clear();
+        mma((k + 63) / 64, accum, iter_a, iter_b, accum);
+        __syncthreads();
+
+        const int n_base = is_up * h + bn * 128 + (wn & 1) * 64;
+        float ws0[8], ws1[8], b0[8], b1[8];
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+          const int col = n_base + ni * 8 + 2 * t4;
+          const float2 ws = __ldg(reinterpret_cast<const float2*>(args.w_scale + col));
+          ws0[ni] = ws.x, ws1[ni] = ws.y;
+          if (args.bias) {
+            const float2 bp = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(args.bias + col)));
+            b0[ni] = bp.x, b1[ni] = bp.y;
+          } else {
+            b0[ni] = 0.f, b1[ni] = 0.f;
+          }
+        }
+
+        const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+          for (int w_m = 0; w_m < 2; ++w_m) {
+            if (wm == w_m) {
+              const int r0 = bm * 128 + w_m * 64 + mi * 16 + g, r1 = r0 + 8;
+              const float xs0 = r0 < m ? args.x_scale[r0] : 0.f;
+              const float xs1 = r1 < m ? args.x_scale[r1] : 0.f;
+#pragma unroll
+              for (int ni = 0; ni < 8; ++ni) {
+                const int c_loc = (wn & 1) * 64 + ni * 8 + 2 * t4;
+                const std::int32_t* d = acc + (mi + ni * 4) * 4;
+                *reinterpret_cast<float2*>(&dst_tile[g][c_loc]) = {float(d[0]) * xs0 * ws0[ni] + b0[ni],
+                                                                   float(d[1]) * xs0 * ws1[ni] + b1[ni]};
+                *reinterpret_cast<float2*>(&dst_tile[g + 8][c_loc]) = {float(d[2]) * xs1 * ws0[ni] + b0[ni],
+                                                                       float(d[3]) * xs1 * ws1[ni] + b1[ni]};
+              }
+            }
+            __syncthreads();
+            emit_swiglu_row(w_m, mi);
+            __syncthreads();
+          }
         }
       }
     }
 
+    const int bm = static_cast<int>(bm_tg >> 16);
+    const int tg = static_cast<int>(bm_tg & 0xffffu);
+    const int sub_hw = lane >> 4, t16 = lane & 15, hw = warp * 2 + sub_hw;
+    const unsigned half_mask = sub_hw == 0 ? 0x0000ffffu : 0xffff0000u;
+    float* sm_rot = smem.rot.rot + hw * smem_group_stride;
+    const int c_off = (t16 & 7) * 16;
+    const std::uint64_t pf = l2::policy<l2::Evict::first>();
 #pragma unroll 1
     for (int ri = 0; ri < 8; ++ri) {
       const int r_tile = ri * 16 + hw;
@@ -1957,11 +2182,11 @@ dual_swiglu_quant_kernel(int m, int h, int k,
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) g_peak = fmaxf(g_peak, __shfl_xor_sync(half_mask, g_peak, off));
         if (t16 == 0) {
-          atomicMax(row_peak_u32 + r_glob, __float_as_uint(g_peak));
-          group_peak[std::size_t(r_glob) * n_groups + tg] = g_peak;
+          atomicMax(args.row_peak_u32 + r_glob, __float_as_uint(g_peak));
+          args.group_peak[std::size_t(r_glob) * n_groups + tg] = g_peak;
         }
         const float inv_g = 127.f / fmaxf(g_peak, 1e-30f);
-        std::int8_t* dst = fc2_codes + std::size_t(r_glob) * h + tg * 256 + t16 * 16;
+        std::int8_t* dst = args.fc2_codes + std::size_t(r_glob) * h + tg * 256 + t16 * 16;
         const uint4 packed = tela::kernels::pack_s8x16(v, inv_g);
         if constexpr (StreamStore) {
           l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
@@ -2042,11 +2267,14 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* me
   return out.view();
 }
 
-Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream) {
+Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream,
+                    __nv_bfloat16* norm_out) {
   if (cols % group != 0) throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns are not a multiple of " + std::to_string(group));
   for (const void* p : {static_cast<const void*>(x), static_cast<const void*>(norm.weight), static_cast<const void*>(norm.shift),
                         static_cast<const void*>(norm.scale)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 quantize_norm: rows and tables must be 16-byte aligned");
+  if (norm_out && !kernels::is_aligned16(norm_out))
+    throw std::invalid_argument("int8 quantize_norm: norm_out must be 16-byte aligned");
   if (norm.residual) {
     for (const void* p : {static_cast<const void*>(norm.residual->y), static_cast<const void*>(norm.residual->gate)})
       if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 quantize_norm: residual rows and gate must be 16-byte aligned");
@@ -2058,14 +2286,15 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
                         .gate = norm.residual ? norm.residual->gate : nullptr, .y = norm.residual ? norm.residual->y : nullptr,
                         .stride = norm.stride, .count = norm.count, .ranges = norm.ranges, .row_mod = norm.row_mod};
     const int n_groups = cols / group;
-    launch_quantize_norm(n_groups, args, norm.residual.has_value(), x, begin, rows, out.codes, out.scale, cols, stream);
+    launch_quantize_norm(n_groups, args, norm.residual.has_value(), x, begin, rows, out.codes, out.scale, cols, norm_out, stream);
   }
   return out.view();
 }
 
 #if defined(TELA_ROCM)
 
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Swizzle swizzle) {
+  (void)swizzle;
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
   if (rocm_int8::enabled_for_current_device()) {
@@ -2269,7 +2498,7 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 }
 
 template <bool IsGate>
-void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, bool small_l2,
+void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, bool use_swz4,
                         cudaStream_t stream) {
   const int m = x.rows, n = w.rows, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
@@ -2282,25 +2511,26 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
         w.bias, y, gate, swizzle.get_log_tile(grid_shape));
     CUDA_CHECK(cudaGetLastError());
   };
-  if (small_l2 && m >= 8192) run.template operator()<4>();
+  if (use_swz4) run.template operator()<4>();
   else run.template operator()<8>();
 }
 
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Swizzle swizzle) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
   if (kernels::device_cc() < 80) {
     int8_sm75::multiply(x, w, y, stream);
     return;
   }
-  const bool small_l2 = device_l2_bytes() < (32ull << 20);
-  if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
+  const bool use_swz4 = (swizzle == Swizzle::s4) ||
+                        (swizzle == Swizzle::auto_select && device_l2_bytes() < (32ull << 20) && x.rows >= 8192);
+  if (w.rows >= 1024 && (w.rows % 256 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
-    launch_direct_gemm<false>(x, w, y, Gate{}, small_l2, stream);
+    launch_direct_gemm<false>(x, w, y, Gate{}, use_swz4, stream);
     return;
   }
   // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
-  if (small_l2 && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
+  if (use_swz4) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);
 }
 
@@ -2345,7 +2575,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
     return;
   }
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_gate: weight cols must be a multiple of 16");
-  launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
+  launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20) && x.rows >= 8192, stream);
 }
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
@@ -2387,16 +2617,31 @@ std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
 }
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
-                               cudaStream_t stream, __nv_bfloat16* act_out) {
+                               cudaStream_t stream, const SwiGLUBranch* branches, int branch_count,
+                               __nv_bfloat16* act_out) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu_quantize: x.cols != w.cols");
   if (w.rows % 512 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight rows must be a multiple of 512");
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight cols must be a multiple of 16");
+  if (branch_count < 0 || branch_count > k_max_swiglu_branches)
+    throw std::invalid_argument("int8 multiply_swiglu_quantize: branch_count out of range");
+  if (act_out && !kernels::is_aligned16(act_out))
+    throw std::invalid_argument("int8 multiply_swiglu_quantize: act_out must be 16-byte aligned");
+  if (branch_count > 0) {
+    if (!branches) throw std::invalid_argument("int8 multiply_swiglu_quantize: branches pointer is null");
+    for (int i = 0; i < branch_count; ++i) {
+      if (!branches[i].mid || !branches[i].up || branches[i].rank <= 0 || (branches[i].rank % 8 != 0) ||
+          !kernels::is_aligned16(branches[i].mid) || !kernels::is_aligned16(branches[i].up))
+        throw std::invalid_argument("int8 multiply_swiglu_quantize: invalid branch descriptor");
+    }
+  }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   const CodedBuf out = coded_at(fc2_codes_mem, m, h);
   if (m == 0) return out.view();
 #if defined(TELA_ROCM)
+  if (!x.codes || !x.scale || !w.codes || !w.scale || !fc2_codes_mem)
+    throw std::invalid_argument("int8 multiply_swiglu_quantize: null pointer");
   (void)scratch_f32;
-  if (rocm_int8::enabled_for_current_device()) {
+  if (branch_count == 0 && rocm_int8::enabled_for_current_device()) {
     if (act_out) {
       rocm_int8::multiply_swiglu(x, w, act_out, stream);
       quantize_to<false>(Activations<Input::plain>{act_out}, out.codes, out.scale, m, h, false, 0, stream);
@@ -2417,15 +2662,35 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   const int n = w.rows;
   const int chunk_m = rocm_int8_chunk_m(m, n, k);
   std::int32_t* acc = rocm_int32_scratch(std::size_t(chunk_m) * n);
+  float* branch_f32 = branch_count > 0
+                          ? reinterpret_cast<float*>(rocm_bf16_scratch(std::size_t(chunk_m) * n * 2))
+                          : nullptr;
   const auto* x_bytes = static_cast<const std::int8_t*>(x.codes);
   for (int r0 = 0; r0 < m; r0 += chunk_m) {
     const int cm = std::min(chunk_m, m - r0);
     rocm_int8_gemm_i32(w.codes, x_bytes + std::size_t(r0) * k, acc, cm, n, k, stream);
-    quantize_to(SwiGluAccLoader{acc, x.scale + r0, w.scale, w.bias, act_out ? (act_out + std::size_t(r0) * h) : nullptr},
+    for (int bi = 0; bi < branch_count; ++bi) {
+      dense_gemm(DenseGemm{.w = branches[bi].up,
+                           .x = branches[bi].mid + std::size_t(r0) * branches[bi].rank,
+                           .y = branch_f32,
+                           .m = cm,
+                           .n = n,
+                           .k = branches[bi].rank,
+                           .ab_type = CUDA_R_16BF,
+                           .cd_type = CUDA_R_32F,
+                           .compute = CUBLAS_COMPUTE_32F,
+                           .alpha = 1.0f,
+                           .beta = (bi == 0) ? 0.0f : 1.0f},
+                 stream);
+    }
+    quantize_to(SwiGluAccLoader{acc, x.scale + r0, w.scale, w.bias,
+                                act_out ? (act_out + std::size_t(r0) * h) : nullptr, branch_f32},
                 out.codes + std::size_t(r0) * h, out.scale + r0, cm, h, false, 0, stream);
   }
   return out.view();
 #else
+  if (!x.codes || !x.scale || !w.codes || !w.scale || !fc2_codes_mem || !scratch_f32)
+    throw std::invalid_argument("int8 multiply_swiglu_quantize: null pointer");
   auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_f32);
   const std::size_t peak_bytes = round_up(std::size_t(m) * sizeof(unsigned), std::size_t(256));
   const std::size_t gpeak_bytes = round_up(std::size_t(m) * std::size_t(h / 256) * sizeof(float), std::size_t(256));
@@ -2434,23 +2699,34 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   auto* sx0_slots = reinterpret_cast<__nv_bfloat16*>(scratch_bytes + peak_bytes + gpeak_bytes);
   CUDA_CHECK(cudaMemsetAsync(row_peak_u32, 0, std::size_t(m) * sizeof(unsigned), stream));
 
+  SwiGLUQuantArgs args{
+      .m = m, .h = h, .k = k,
+      .a = static_cast<const std::int8_t*>(x.codes), .x_scale = x.scale,
+      .w = static_cast<const std::int8_t*>(w.codes), .w_scale = w.scale, .bias = w.bias,
+      .fc2_codes = out.codes, .row_peak_u32 = row_peak_u32, .group_peak = group_peak,
+      .sx0_slots = sx0_slots, .act_out = act_out, .branches = {}, .branch_count = branch_count,
+      .small_l2 = device_l2_bytes() < (32ull << 20),
+  };
+  for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
+
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLUQuant::SharedStorage);
   const int total_tiles = ((m + 127) >> 7) * (h >> 8);
   const int grid = std::min(total_tiles, std::min(kernels::device_sm_count(), DualSwiGLUQuant::max_persistent_ctas));
-  const bool small_l2 = device_l2_bytes() < (32ull << 20);
   const bool stream_store = (std::size_t(m) * h * 2ull) > device_l2_bytes();
-  auto launch = [&]<bool EmitA, bool StreamS>() {
-    kernels::configure_smem<dual_swiglu_quant_kernel<EmitA, StreamS>>(int(smem_bytes));
-    dual_swiglu_quant_kernel<EmitA, StreamS><<<grid, 256, smem_bytes, stream>>>(
-        m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes),
-        w.scale, w.bias, out.codes, row_peak_u32, group_peak, sx0_slots, act_out, small_l2);
+  auto launch = [&]<bool HasBr, bool EmitA, bool StreamS>() {
+    kernels::configure_smem<dual_swiglu_quant_kernel<HasBr, EmitA, StreamS>>(int(smem_bytes));
+    dual_swiglu_quant_kernel<HasBr, EmitA, StreamS><<<grid, 256, smem_bytes, stream>>>(args);
   };
-  auto run_s = [&]<bool EmitA>() {
-    if (stream_store) launch.template operator()<EmitA, true>();
-    else launch.template operator()<EmitA, false>();
+  auto run_s = [&]<bool HasBr, bool EmitA>() {
+    if (stream_store) launch.template operator()<HasBr, EmitA, true>();
+    else launch.template operator()<HasBr, EmitA, false>();
   };
-  if (act_out) run_s.template operator()<true>();
-  else run_s.template operator()<false>();
+  auto run_e = [&]<bool HasBr>() {
+    if (act_out) run_s.template operator()<HasBr, true>();
+    else run_s.template operator()<HasBr, false>();
+  };
+  if (branch_count > 0) run_e.template operator()<true>();
+  else run_e.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
   finalize_swiglu_quant_kernel<<<m, 256, 0, stream>>>(m, h, out.codes, out.scale, row_peak_u32, group_peak);
   CUDA_CHECK(cudaGetLastError());

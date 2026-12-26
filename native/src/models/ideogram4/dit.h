@@ -8,6 +8,7 @@
 #include "lora/lora.h"
 #include "models/common/graph.h"
 #include "models/common/quantize.h"
+#include "gpu/memory_plan.h"
 #include "models/ideogram4/config.h"
 #include "nn/linear.h"
 #include "plan/plan.h"
@@ -131,13 +132,16 @@ class Ideogram4Dit {
 
   void load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& arch, linear::Format target_format,
             std::span<const lora::File> lora_files, std::size_t vram_budget_bytes,
-            const std::filesystem::path& spill_dir, cudaStream_t stream);
+            const std::filesystem::path& spill_dir, cudaStream_t stream, std::size_t peer_vram_bytes = 0);
   void set_resident(int resident_blocks, cudaStream_t stream, int ring_slots = 2);
-  void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream);
+  void set_vram_budget(std::size_t vram_budget_bytes) noexcept { vram_budget_bytes_ = vram_budget_bytes; }
+  void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream, std::size_t peer_vram_bytes = 0, int l_total = 0);
+  void release_scratch() noexcept;
   bool free_vram(cudaStream_t stream);
   void release_vram() noexcept;
 
   bool is_loaded() const noexcept { return loaded_; }
+  bool is_parked() const noexcept { return loaded_ && parked_; }
   const ArchConfig& arch() const noexcept { return arch_; }
   linear::Format format() const noexcept { return format_; }
   int resident_blocks() const noexcept { return resident_blocks_; }
@@ -147,10 +151,15 @@ class Ideogram4Dit {
   const float* latent_scale_dev() const noexcept { return fixed_.latent_scale; }
   std::size_t fixed_weight_bytes() const noexcept { return fixed_arena_.capacity() + branch_arena_.capacity(); }
   std::size_t block_bytes(int idx) const noexcept { return blocks_[static_cast<std::size_t>(idx)].bytes; }
+  std::size_t scratch_bytes() const noexcept {
+    return cond_arena_.capacity() + step_arena_.capacity() + scratch_.capacity();
+  }
   std::size_t vram_mapped_bytes() const noexcept {
     return fixed_arena_.capacity() + branch_arena_.capacity() + heap_.mapped() + ring_arena_.capacity() +
            cond_arena_.capacity() + step_arena_.capacity() + scratch_.capacity();
   }
+  std::size_t full_vram_bytes(int l_total = 0) const noexcept;
+  static std::size_t estimate_vram_bytes(const ArchConfig& arch, linear::Format format, int l_total = 0) noexcept;
   std::size_t host_shadow_bytes() const noexcept { return heap_.host_shadow_bytes(); }
   std::size_t spill_bytes() const noexcept { return heap_.spill_bytes(); }
 
@@ -164,7 +173,9 @@ class Ideogram4Dit {
   std::size_t graph_cache_size() const noexcept { return graph_cache_.entries.size(); }
 
  private:
+  vram::RingPlan plan_ring(std::size_t vram_budget_bytes, std::size_t peer_vram_bytes, int l_total) const;
   void ensure_restored(cudaStream_t stream);
+  void ensure_scratch(std::size_t bytes);
   void refresh_weights_hash() noexcept;
   void run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
                      void (*on_block)(void* ctx, int block, int total), void* on_block_ctx);
@@ -175,6 +186,7 @@ class Ideogram4Dit {
   const std::atomic<bool>* cancel_flag_ = nullptr;
   ArchConfig arch_{};
   linear::Format format_ = linear::Format::bf16;
+  std::size_t vram_budget_bytes_ = 0;
   bool loaded_ = false;
   bool parked_ = false;
   std::uint64_t weights_hash_ = 0;

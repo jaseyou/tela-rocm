@@ -1,3 +1,4 @@
+#include "text/tokenizer.h"
 #include "models/krea2/pipeline.h"
 
 #include "core/arena.h"
@@ -7,7 +8,9 @@
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "models/common/codec_retain.h"
-#include "models/common/vram.h"
+#include "core/capacity.h"
+#include "gpu/memory_plan.h"
+#include "models/common/codec_retain.h"
 #include "models/common/wan_image_vae.h"
 #include "models/krea2/config.h"
 #include "models/krea2/dit.h"
@@ -61,7 +64,7 @@ struct EncodedTaps {
 // 1:1 复刻 ComfyUI Krea2Tokenizer + Krea2TEModel（Qwen3-VL-4B 12 层 tap + 剥离 system + user\n 前缀）
 EncodedTaps encode_krea2_prompt(text_encoder::Encoder& enc, const std::string& prompt, cudaStream_t stream) {
   const text_encoder::Config& cfg = text_encoder::config(enc);
-  const text_encoder::Tokenizer& tok = text_encoder::tokenizer(enc);
+  const text::Tokenizer& tok = text_encoder::tokenizer(enc);
 
   text_encoder::Tokens toks{};
   if (prompt.starts_with("<|im_start|>") || prompt.starts_with("<|start_header_id|>")) {
@@ -360,7 +363,7 @@ class Krea2Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_te("krea2_qwen3vl_4b");
       if (dit_.is_loaded() && dit_.vram_mapped_bytes() > 0 &&
-          vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(4) << 30)) {
+          vram::usable_bytes(device_, 0, vram_budget_bytes_) < (std::size_t(4) << 30)) {
         if (dit_.free_vram(stream)) {
           ++heap_parks_;
           perf::state().record_heap_park("te_vram");
@@ -391,9 +394,9 @@ class Krea2Pipeline final : public engine::Pipeline {
         const std::size_t peer_ram = dit_.host_shadow_bytes();
         const std::size_t extra_ram =
             (te_ram > 0) ? peer_ram : vram::sat_add(text_encoder::estimate_host_bytes(te_path_, te_precision_), peer_ram);
-        os::HostBudget hb = vram::probe_host_budget(device_);
-        const std::size_t usable_vram = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
-        const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, hb, usable_vram, preload_aux_);
+        os::HostBudget hb = cuda::probe_host_budget(device_);
+        const std::size_t usable_vram = vram::usable_bytes(device_, 0, vram_budget_bytes_);
+        const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, hb, usable_vram, std::size_t(0), preload_aux_, false);
         if (retain != vram::CodecRetain::keep) {
           text_enc_.reset();
           ++aux_evictions_;
@@ -489,7 +492,7 @@ class Krea2Pipeline final : public engine::Pipeline {
 
     const std::size_t est_dec_need =
         std::min<std::size_t>(std::size_t(out_h) * out_w, std::size_t(1024) * 1024) * 96u * 8u + (std::size_t(1) << 30);
-    if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dec_need) {
+    if (vram::usable_bytes(device_, 0, vram_budget_bytes_) < est_dec_need) {
       gpu::sync_setup(stream);
       if (is_oneshot_) {
         dit_.release_vram();
@@ -509,7 +512,7 @@ class Krea2Pipeline final : public engine::Pipeline {
       final_rgb = vae_.decode_device(z_dev, lat_h, lat_w, vram_budget_bytes_, stream);
       sample_peak();
       z_arena.release();
-      if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(1) << 30)) {
+      if (is_oneshot_ || vram::usable_bytes(device_, 0, vram_budget_bytes_) < (std::size_t(1) << 30)) {
         vae_.release_decoder();
       }
     }

@@ -209,7 +209,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   };
 
   if (!run_overlap) {
-    for (int piece = 0; piece < piece_count; ++piece)
+    for (int piece : {prompt, sheet, keyframes, guide, sound})
       if (!cached[piece]) encode_piece(piece);
     return piece_ms;
   }
@@ -239,7 +239,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 
   std::exception_ptr vae_err;
   try {
-    for (int piece : {sheet, guide, sound, keyframes}) if (!cached[piece]) encode_piece(piece);
+    for (int piece : {sheet, keyframes, guide, sound}) if (!cached[piece]) encode_piece(piece);
   } catch (...) {
     vae_err = std::current_exception();
   }
@@ -261,10 +261,11 @@ Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_b
   const Encoders& enc = encoders ? *encoders : encoders_;
   const std::vector<tela_picture> pics = input_sheets(in);
   const std::vector<tela_video> guides_in =
-      g.guides.empty() ? std::vector<tela_video>{} : input_guides(in, g.audio_mode, g.is_guide0_prompt_only());
+      g.guides.empty() ? std::vector<tela_video>{}
+                       : input_guides(in, g.audio_mode, g.is_guide0_prompt_only(), g.audio_window);
   const std::vector<tela_audio_ref> audios_in =
       g.standalone_audios.empty() ? std::vector<tela_audio_ref>{}
-                                  : standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only());
+                                  : standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only(), g.audio_window);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
   if (audios_in.size() != g.standalone_audios.size())
@@ -288,6 +289,17 @@ Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_b
     for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
 
+  double prompt_cache_ms = 0.0;
+  if (!cached[prompt] && !is_bypass && enc.try_prompt_cache) {
+    const auto t0 = Clock::now();
+    if (std::optional<Prompt> hit = enc.try_prompt_cache(in, g)) {
+      encoded_.prompt = std::move(*hit);
+      keys_[prompt] = wanted[prompt];
+      cached[prompt] = true;
+      prompt_cache_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+  }
+
   const bool has_sheets = !pics.empty();
   const bool has_guide = !g.guides.empty();
   const bool has_sound = g.is_remake ? (g.audio_t > 0 && g.target_audio_samples > 0) : g.has_any_vae_audio();
@@ -303,7 +315,8 @@ Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_b
 
   const bool run_overlap = enc.prepare && enc.should_overlap && miss_prompt &&
                            (miss_sheet || miss_guide || miss_sound || miss_keyframes) && enc.should_overlap();
-  const auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap, enc);
+  auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap, enc);
+  piece_ms[prompt] += prompt_cache_ms;
 
   const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound", "keyframes"};
   std::string line;

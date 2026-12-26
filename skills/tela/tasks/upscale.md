@@ -44,7 +44,7 @@ Add `--upscaler <spec>` to any standard `tela render` command. `tela` finishes S
 ```bash
 # MiniMax-H3 still -> 2x RelayVSR inside 3 GB VRAM (2.47 GiB peak)
 tela render \
-  --checkpoint minimax_h3_image_v1_int8_convrot.safetensors \
+  --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --vram-budget 3gb \
   --frames 1 --size 1024x1376 --seed 202 --prompt @prompt.txt \
   --upscaler relayvsr:x2 -o out_2x.png
@@ -61,8 +61,7 @@ tela render \
 
 `--upscaler` above resamples decoded pixels at the end of the run. `--latent-upscaler` instead lifts
 the **video latents** between two sampling stages, so stage 2 keeps generating at the larger size.
-Accepted by `render` but not listed in `tela render --help`; bare filenames resolve inside
-`latent_upscale_models/` under the model roots.
+Bare filenames resolve inside `latent_upscale_models/` under the model roots.
 
 Use it when you need new detail at the target resolution, not just a resampled frame. Cost is
 2-4x a plain run, so cheap stills and thumbnail passes belong on `--upscaler`.
@@ -76,16 +75,42 @@ tela render \
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:6+2:size=1920x1088 \
   --prompt @prompt.txt -o out_1920x1088.mp4
 
-# Refine mode: reuse the finished latents, denoise them at the lifted size (works with windowing)
-tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:size=1920x1088
+# Refine mode with explicit step count & stage-2 sampler override (works with windowing)
+tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088
+
+# Same-size in-place refine (no upscaler checkpoint loaded)
+tela render ... --latent-upscaler none:denoise=0.3:steps=4:sampler=euler
 
 # Upscale-only: lift the latents, no second denoise pass
 tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:size=1920x1088
 ```
 
-Modifiers are shared with `docs/cli.md` section 10e: `:<S1>+<S2>`, `:split=<sigma>`, `:size=<WxH>`,
-`:x<scale>`, `:denoise=<d>`, `off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count),
-and `:size` needs both edges on multiples of 32.
+Modifiers are shared with `docs/cli.md` (`--latent-upscaler`): `:<S1>+<S2>`, `:split=<sigma>`,
+`:denoise=<d>`, `:steps=<n>` (`1|2` for TaoMate-RefVSR, or resampled refine steps with `:denoise=<d>`),
+`:sampler=<name>` (stage-2 solver override), `:size=<WxH>`, `:x<scale>`, `none:denoise=<d>` (same-size in-place refine),
+`off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count), and `:size` needs both edges on multiples of 32.
+
+### TaoMate-RefVSR 2K upscaling
+
+Pass the TaoMate-RefVSR LoRA and spatial-residual latent upsampler via `--latent-upscaler upsampler.safetensors:x2`.
+`tela` auto-detects the spatial-residual checkpoint and activates RefVSR refinement with default
+`:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked audio, and automatic `--spark-warmup 0`
+whenever `--spark on` is passed without an explicit warmup. Pass `--canvas` to upscale an existing
+clip directly, or omit `--canvas` to generate stage 1 first.
+
+```bash
+# Standalone 2x RefVSR 2K video upscale with Spark
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
+  --lora adapter.safetensors:1.0 \
+  --latent-upscaler upsampler.safetensors:x2 --spark on \
+  --canvas clip.mp4 --ref face.png \
+  --prompt @prompt.txt -o clip_refvsr_2k.mp4
+```
+
+Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity, and fits cleanly in
+`--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown.
 
 **Choosing a path for long clips.** Split mode holds stage 1 at step `S1` through an internal
 `--stop-after-step`, and the windowed sampler rejects that, so **split cannot run with
@@ -105,7 +130,7 @@ Measured on RTX 4080 SUPER 32 GB, INT8 base, `--steps 8`, 362 f @ 960x544, `--au
 ## Modifiers (`--upscaler <name|path|off>[:<modifier>...]`)
 
 - **Scale:** `:x2` (default `x2` if omitted; `:x1`, `:x2`, `:x4` supported per model).
-- **Precision:** default `auto` selects `INT8-ConvRot` (pre-quantized or automatic on-the-fly ConvRot-256 on 256-aligned FP16/BF16 checkpoints); pass `:quant=bf16` to opt out to BF16.
+- **Precision:** `:quant=auto|int8|bf16|fp16` — default `auto` selects `INT8-ConvRot` (pre-quantized or automatic on-the-fly ConvRot-256 on 256-aligned FP16/BF16 checkpoints); pass `:quant=bf16` or `:quant=fp16` to opt out.
 - **VAE override:** `:vae=<filename|path>` (optional; matching VAE is auto-discovered from `vae/` roots).
 - **RelayVSR knobs:** `:detail=<0..1>` (default `1.0`), `:interval=<int>` (keyframe stride, default `15`), `:seed=<n>`.
 - **SeedVR2 knobs:** `:color-fix=lab|wavelet|adain|off` (default `lab`), `:batch=<4k+1>` (temporal chunk pixel frames, `0` = auto), `:overlap=<n>` (latent overlap frames), `:tile=<px>` / `:tile-overlap=<px>`, `:noise=<f>`, `:seed=<n>`.

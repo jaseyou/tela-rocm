@@ -74,25 +74,26 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
   const std::string head = ascii_lower(spec.substr(0, colon));
   const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
   spectral::Config next;
-  if (head == "on") {
-    next.mode = spectral::Mode::online;
-    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
-    const std::vector<std::string_view> parts = colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
-    if (parts.size() > 2) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
-    if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
-    if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
-    if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
-    if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
-      fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
-  } else if (head == "fixed") {
-    next.mode = spectral::Mode::fixed;
-    next.schedule_spec = std::string(trim(rest));
-    if (next.schedule_spec.empty())
-      fail(key, value, "wanted fixed:<schedule>, e.g. fixed:0.65@0,1.0@2 or fixed:30x52@0,46x80@2");
-    spectral::validate_schedule_syntax(next.schedule_spec);
+  if (head == "on" || head == "speed") {
+    next.shrink_refs = (head == "speed");
+    const std::string expected = "wanted " + head + "[:<delta>[:<min_scale>]|:<schedule>]";
+    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, expected);
+    if (rest.find('@') != std::string_view::npos) {
+      next.mode = spectral::Mode::fixed;
+      next.schedule_spec = std::string(trim(rest));
+    } else {
+      next.mode = spectral::Mode::online;
+      const std::vector<std::string_view> parts =
+          colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
+      if (parts.size() > 2) fail(key, value, expected);
+      if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
+      if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
+    }
   } else if (head != "off" || colon != std::string_view::npos) {
-    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]], or fixed:<schedule>");
+    fail(key, value,
+         "wanted off, on[:<delta>[:<min_scale>]|:<schedule>], or speed[:<delta>[:<min_scale>]|:<schedule>]");
   }
+  spectral::validate_config(next);
   opts.spectral = std::move(next);
 }
 
@@ -208,12 +209,11 @@ void apply_pair(Options& opts, std::string_view pair, RepeatState& seen) {
 std::vector<std::filesystem::path> preset_search_dirs(const std::filesystem::path& exe_dir) {
   namespace fs = std::filesystem;
   std::vector<fs::path> dirs;
-  if (!exe_dir.empty()) {
+  const fs::path root = exe_dir.empty() ? os::executable_dir() : exe_dir;
+  if (!root.empty()) {
     for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
-      dirs.push_back(exe_dir / rel);
+      dirs.push_back(root / rel);
   }
-  dirs.emplace_back("native/presets");
-  dirs.emplace_back("presets");
 #ifdef TELA_ASSETS_DIR
   dirs.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / "../presets");
 #endif
@@ -333,6 +333,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_preload_codecs = true;
     return true;
   }
+  if (norm == "strict-fastpath") {
+    opts.is_strict_fastpath = toggle(norm, value);
+    opts.has_explicit_strict_fastpath = true;
+    return true;
+  }
   if (norm == "one-shot" || norm == "oneshot") {
     opts.is_oneshot = toggle(norm, value);
     return true;
@@ -438,6 +443,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"device", OptionKind::integer, HttpPolicy::deny},
       {"encode-cache", OptionKind::flag, HttpPolicy::deny},
       {"preload-codecs", OptionKind::flag, HttpPolicy::deny},
+      {"strict-fastpath", OptionKind::flag, HttpPolicy::deny},
       {"one-shot", OptionKind::flag, HttpPolicy::deny},
       {"oneshot", OptionKind::flag, HttpPolicy::deny},
       {"decode", OptionKind::flag, HttpPolicy::deny},
@@ -496,7 +502,18 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   const fs::path literal = parse::path_from_utf8(name);
   if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
   if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
-  const fs::path file = parse::path_from_utf8(name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt");
+  const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
+  return find_data_file(file, exe_dir);
+}
+
+std::filesystem::path find_data_file(std::string_view name, const std::filesystem::path& exe_dir) {
+  namespace fs = std::filesystem;
+  if (name.empty()) return {};
+  if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
+  if (parse::has_drive_prefix(name)) return {};
+  const fs::path file = parse::path_from_utf8(name);
+  if (file.is_absolute() || file.has_root_name() || file.has_root_directory()) return {};
+  std::error_code ec;
   for (const fs::path& dir : preset_search_dirs(exe_dir)) {
     const fs::path p = dir / file;
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
@@ -538,6 +555,7 @@ void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
   if (!opts.has_explicit_gpu_limit) opts.gpu_limit = parse::default_gpu_limit();
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
+  if (!opts.has_explicit_strict_fastpath) opts.is_strict_fastpath = parse::default_strict_fastpath();
 }
 
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen) {

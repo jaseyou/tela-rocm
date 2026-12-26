@@ -3,19 +3,33 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
+#include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "core/pinned_uploader.h"
 
 namespace tela {
+
+#if !defined(TELA_ROCM)
+static_assert(static_cast<int>(CUDA_SUCCESS) == 0);
+static_assert(static_cast<int>(CUDA_ERROR_OUT_OF_MEMORY) == 2);
+static_assert(static_cast<int>(CUDA_ERROR_OPERATING_SYSTEM) == 304);
+static_assert(static_cast<int>(CUDA_ERROR_NOT_SUPPORTED) == 801);
+#endif
+
 namespace {
 
 template <class T>
@@ -28,6 +42,7 @@ constexpr std::size_t k_bounce_min_bytes = 0;
 #else
 constexpr std::size_t k_bounce_min_bytes = std::size_t(4) << 20;
 #endif
+constexpr std::size_t k_fallback_granularity_bytes = 256;
 
 #if defined(TELA_ROCM)
 void check_driver(hipError_t result, const char* what, int device = -1) {
@@ -48,29 +63,29 @@ hipMemAllocationProp device_prop(int device) {
   return prop;
 }
 
-unsigned long long map_pages(std::uintptr_t base, std::uintptr_t address, std::size_t size, int device) {
-  const hipMemAllocationProp prop = device_prop(device);
-  hipMemGenericAllocationHandle_t handle = nullptr;
-  check_driver(hipMemCreate(&handle, size, &prop, 0), "physical allocation", device);
-  hipError_t result = hipMemMap(reinterpret_cast<void*>(address), size, 0, handle, 0);
-  if (result != hipSuccess) {
-    (void)hipMemRelease(handle);
-    check_driver(result, "map");
-  }
+void set_access_range(int device, std::uintptr_t address, std::size_t bytes) {
+  if (bytes == 0) return;
   hipMemAccessDesc access{};
-  access.location = prop.location;
+  access.location = device_prop(device).location;
   access.flags = hipMemAccessFlagsProtReadWrite;
-  result = hipMemSetAccess(reinterpret_cast<void*>(base), (address - base) + size, &access, 1);
-  if (result != hipSuccess) {
-    (void)hipMemUnmap(reinterpret_cast<void*>(address), size);
-    (void)hipMemRelease(handle);
-    check_driver(result, "access");
+  check_driver(hipMemSetAccess(reinterpret_cast<void*>(address), bytes, &access, 1), "access", device);
+}
+
+bool device_supports_vmm(int device) noexcept {
+  try {
+    const hipMemAllocationProp prop = device_prop(device);
+    std::size_t gran = 0;
+    const hipError_t err = hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum);
+    return err == hipSuccess && gran > 0;
+  } catch (...) {
+    return false;
   }
-  return static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(handle));
 }
 #else
 struct Driver {
   CUresult(CUDAAPI* get_error_name)(CUresult, const char**) = nullptr;
+  CUresult(CUDAAPI* device_get)(CUdevice*, int) = nullptr;
+  CUresult(CUDAAPI* device_get_attribute)(int*, CUdevice_attribute, CUdevice) = nullptr;
   CUresult(CUDAAPI* mem_create)(CUmemGenericAllocationHandle*, std::size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
   CUresult(CUDAAPI* mem_map)(CUdeviceptr, std::size_t, std::size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
   CUresult(CUDAAPI* mem_release)(CUmemGenericAllocationHandle) = nullptr;
@@ -92,6 +107,8 @@ const Driver& driver() {
     };
     Driver d;
     load(d.get_error_name, "cuGetErrorName");
+    load(d.device_get, "cuDeviceGet");
+    load(d.device_get_attribute, "cuDeviceGetAttribute");
     load(d.mem_create, "cuMemCreate");
     load(d.mem_map, "cuMemMap");
     load(d.mem_release, "cuMemRelease");
@@ -107,7 +124,7 @@ const Driver& driver() {
 
 void check_driver(CUresult result, const char* what, int device = -1) {
   if (result == CUDA_SUCCESS) return;
-  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (cuda::classify_vmm_error(static_cast<int>(result)) == cuda::VmmErrorKind::exhausted) {
     int dev = device;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
     throw std::runtime_error(oom_message(dev, std::string("Heap: ") + what));
@@ -125,25 +142,24 @@ CUmemAllocationProp device_prop(int device) {
   return prop;
 }
 
-CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size, int device) {
-#if !defined(TELA_ROCM)
-  const Driver& cu = driver();
-#endif
-  const CUmemAllocationProp prop = device_prop(device);
-  CUmemGenericAllocationHandle handle = 0;
-  check_driver(cu.mem_create(&handle, size, &prop, 0), "physical allocation", device);
-  CUresult result = cu.mem_map(CUdeviceptr(address), size, 0, handle, 0);
-  if (result != CUDA_SUCCESS) { cu.mem_release(handle); check_driver(result, "map"); }
+void set_access_range(int device, std::uintptr_t address, std::size_t bytes) {
+  if (bytes == 0) return;
   CUmemAccessDesc access{};
-  access.location = prop.location;
+  access.location = device_prop(device).location;
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  result = cu.mem_set_access(CUdeviceptr(address), size, &access, 1);
-  if (result != CUDA_SUCCESS) {
-    cu.mem_unmap(CUdeviceptr(address), size);
-    cu.mem_release(handle);
-    check_driver(result, "access");
-  }
-  return handle;
+  check_driver(driver().mem_set_access(CUdeviceptr(address), bytes, &access, 1), "access", device);
+}
+
+bool device_supports_vmm(int device) noexcept {
+  try {
+    const Driver& cu = driver();
+    CUdevice cu_dev = 0;
+    int supported = 0;
+    return cu.device_get(&cu_dev, device) == CUDA_SUCCESS &&
+           cu.device_get_attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu_dev) ==
+               CUDA_SUCCESS &&
+           supported != 0;
+  } catch (...) { return false; }
 }
 #endif
 
@@ -151,91 +167,125 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
 
 Heap::~Heap() noexcept { release(); }
 
-Heap::Heap(Heap&& other) noexcept
-    : spill_dir_(std::move(other.spill_dir_)),
-      spill_session_(std::move(other.spill_session_)),
-      borrowed_(std::move(other.borrowed_)),
-      uploader_(std::move(other.uploader_)),
-      base_(std::exchange(other.base_, 0)),
-      reserved_(std::exchange(other.reserved_, 0)),
-      mapped_(std::exchange(other.mapped_, 0)),
-      virtual_mapped_(std::exchange(other.virtual_mapped_, 0)),
-      used_(std::exchange(other.used_, 0)),
-      granularity_(std::exchange(other.granularity_, 0)),
-      tail_start_(std::exchange(other.tail_start_, k_no_tail)),
-      host_valid_from_(std::exchange(other.host_valid_from_, k_no_tail)),
-      host_reserved_(std::exchange(other.host_reserved_, 0)),
-      host_pin_from_(std::exchange(other.host_pin_from_, k_no_tail)),
-      host_pin_end_(std::exchange(other.host_pin_end_, 0)),
-      host_pin_failed_span_(std::exchange(other.host_pin_failed_span_, k_no_tail)),
-      device_(std::exchange(other.device_, -1)),
-      handles_(std::move(other.handles_)),
-      sizes_(std::move(other.sizes_)),
-      host_(std::move(other.host_)),
-      is_parked_(std::exchange(other.is_parked_, false)),
-      host_defer_pin_(std::exchange(other.host_defer_pin_, false)) {}
+Heap::Heap(Heap&& other) noexcept { *this = std::move(other); }
 
-Heap& Heap::operator=(Heap&& other) noexcept {
-  if (this != &other) {
+Heap& Heap::operator=(Heap&& o) noexcept {
+  if (this != &o) {
     release();
-    spill_dir_ = std::move(other.spill_dir_);
-    spill_session_ = std::move(other.spill_session_);
-    borrowed_ = std::move(other.borrowed_);
-    uploader_ = std::move(other.uploader_);
-    base_ = std::exchange(other.base_, 0);
-    reserved_ = std::exchange(other.reserved_, 0);
-    mapped_ = std::exchange(other.mapped_, 0);
-    virtual_mapped_ = std::exchange(other.virtual_mapped_, 0);
-    used_ = std::exchange(other.used_, 0);
-    granularity_ = std::exchange(other.granularity_, 0);
-    tail_start_ = std::exchange(other.tail_start_, k_no_tail);
-    host_valid_from_ = std::exchange(other.host_valid_from_, k_no_tail);
-    host_reserved_ = std::exchange(other.host_reserved_, 0);
-    host_pin_from_ = std::exchange(other.host_pin_from_, k_no_tail);
-    host_pin_end_ = std::exchange(other.host_pin_end_, 0);
-    host_pin_failed_span_ = std::exchange(other.host_pin_failed_span_, k_no_tail);
-    device_ = std::exchange(other.device_, -1);
-    handles_ = std::move(other.handles_);
-    sizes_ = std::move(other.sizes_);
-    host_ = std::move(other.host_);
-    is_parked_ = std::exchange(other.is_parked_, false);
-    host_defer_pin_ = std::exchange(other.host_defer_pin_, false);
+    spill_dir_ = std::move(o.spill_dir_); spill_session_ = std::move(o.spill_session_);
+    borrowed_ = std::move(o.borrowed_); uploader_ = std::move(o.uploader_);
+    base_ = std::exchange(o.base_, 0); reserved_ = std::exchange(o.reserved_, 0);
+    mapped_ = std::exchange(o.mapped_, 0); virtual_mapped_ = std::exchange(o.virtual_mapped_, 0);
+    used_ = std::exchange(o.used_, 0); granularity_ = std::exchange(o.granularity_, 0);
+    tail_start_ = std::exchange(o.tail_start_, k_no_tail); host_valid_from_ = std::exchange(o.host_valid_from_, k_no_tail);
+    host_reserved_ = std::exchange(o.host_reserved_, 0); host_pin_from_ = std::exchange(o.host_pin_from_, k_no_tail);
+    host_pin_end_ = std::exchange(o.host_pin_end_, 0); host_pin_failed_span_ = std::exchange(o.host_pin_failed_span_, k_no_tail);
+    device_ = std::exchange(o.device_, -1); chunks_ = std::move(o.chunks_);
+    sizes_ = std::move(o.sizes_); fallback_buf_ = std::move(o.fallback_buf_); host_ = std::move(o.host_);
+    is_parked_ = std::exchange(o.is_parked_, false); host_defer_pin_ = std::exchange(o.host_defer_pin_, false);
+    is_fallback_ = std::exchange(o.is_fallback_, false);
+    fallback_noted_ = std::exchange(o.fallback_noted_, false); is_wddm_ = std::exchange(o.is_wddm_, false);
+    unmapped_since_grow_ = std::exchange(o.unmapped_since_grow_, false);
   }
   return *this;
 }
 
+void Heap::enter_fallback() {
+  is_fallback_ = true;
+  granularity_ = k_fallback_granularity_bytes;
+  if (!fallback_noted_) {
+    fallback_noted_ = true;
+    perf::state().note("vmm_fallback", "cuda: VMM unavailable; using cudaMalloc fallback");
+  }
+}
+
+void Heap::maybe_settle_wddm_regrow(std::size_t need_bytes) noexcept {
+  if (!is_wddm_ || !unmapped_since_grow_ || need_bytes == 0) return;
+  const auto info = cuda::try_device_vram_info(device_);
+  if (!info || !needs_wddm_regrow_settle(is_wddm_, unmapped_since_grow_, info->free_bytes, need_bytes)) return;
+  std::this_thread::sleep_for(std::chrono::milliseconds(k_wddm_unmap_settle_ms));
+  (void)cuda::try_device_vram_info(device_);
+  unmapped_since_grow_ = false;
+}
+
+Heap::VmmChunk Heap::map_chunk_with_settle(std::uintptr_t address, std::size_t size) {
+  admission::Ledger::Grant grant;
+  for (int attempt = 0;; ++attempt) {
+    try { grant = cuda::reserve_device_vram(device_, size); break; }
+    catch (const admission::Exhausted&) {
+      if (attempt > 0 || !is_wddm_ || !unmapped_since_grow_) throw std::runtime_error(oom_message(device_, "Heap: physical allocation"));
+      unmapped_since_grow_ = false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(k_wddm_unmap_settle_ms));
+    }
+  }
+#if defined(TELA_ROCM)
+  const hipMemAllocationProp prop = device_prop(device_);
+  hipMemGenericAllocationHandle_t handle = nullptr;
+  grant.back(
+      [&] {
+        hipError_t rc = hipMemCreate(&handle, size, &prop, 0);
+        if (rc == hipErrorMemoryAllocation && is_wddm_ && unmapped_since_grow_) {
+          unmapped_since_grow_ = false;
+          std::this_thread::sleep_for(std::chrono::milliseconds(k_wddm_unmap_settle_ms));
+          rc = hipMemCreate(&handle, size, &prop, 0);
+        }
+        check_driver(rc, "physical allocation", device_);
+        check_driver(hipMemMap(reinterpret_cast<void*>(address), size, 0, handle, 0), "map", device_);
+      },
+      [&] {
+        if (handle) (void)hipMemRelease(handle);
+      });
+  return {static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(handle)), std::move(grant)};
+#else
+  const Driver& cu = driver();
+  const CUmemAllocationProp prop = device_prop(device_);
+  CUmemGenericAllocationHandle handle = 0;
+  grant.back(
+      [&] {
+        CUresult rc = cu.mem_create(&handle, size, &prop, 0);
+        if (cuda::classify_vmm_error(static_cast<int>(rc)) == cuda::VmmErrorKind::exhausted && is_wddm_ &&
+            unmapped_since_grow_) {
+          unmapped_since_grow_ = false;
+          std::this_thread::sleep_for(std::chrono::milliseconds(k_wddm_unmap_settle_ms));
+          rc = cu.mem_create(&handle, size, &prop, 0);
+        }
+        check_driver(rc, "physical allocation", device_);
+        check_driver(cu.mem_map(CUdeviceptr(address), size, 0, handle, 0), "map", device_);
+      },
+      [&] {
+        if (handle) (void)cu.mem_release(handle);
+      });
+  return {static_cast<unsigned long long>(handle), std::move(grant)};
+#endif
+}
+
 void Heap::clear_allocations() noexcept {
   sizes_.clear();
-  mapped_ = virtual_mapped_ = used_ = 0;
-  tail_start_ = k_no_tail;
-  host_valid_from_ = k_no_tail;
-  uploader_.reset();
-  borrowed_.clear();
-  spill_session_.reset();
-  host_.reset();
-  host_reserved_ = 0;
+  mapped_ = virtual_mapped_ = used_ = host_reserved_ = 0;
+  tail_start_ = host_valid_from_ = k_no_tail;
+  uploader_.reset(); borrowed_.clear(); spill_session_.reset(); host_.reset();
   unpin_shadow();
-  is_parked_ = false;
-  host_defer_pin_ = false;
+  is_parked_ = host_defer_pin_ = unmapped_since_grow_ = false;
 }
 
 void Heap::release() noexcept {
   reset_nothrow();
-  if (base_ != 0) {
+  if (is_fallback_) {
+    fallback_buf_.release();
+    is_fallback_ = false;
+    fallback_noted_ = false;
+  } else if (base_ != 0) {
 #if defined(TELA_ROCM)
     (void)hipMemAddressFree(reinterpret_cast<void*>(base_), reserved_);
 #else
     (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
 #endif
-    base_ = 0;
-    reserved_ = 0;
-    granularity_ = 0;
   }
-  device_ = -1;
+  base_ = 0; reserved_ = granularity_ = 0; device_ = -1; is_wddm_ = false;
 }
 
 void Heap::reset_nothrow() noexcept {
-  if (!handles_.empty()) {
+  if (!chunks_.empty()) {
     int prev_device = -1;
     const bool switched = (device_ >= 0 && cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_);
     if (switched) (void)cudaSetDevice(device_);
@@ -246,29 +296,11 @@ void Heap::reset_nothrow() noexcept {
   clear_allocations();
 }
 
-void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
-  if (keep_chunks >= handles_.size()) return;
-#if !defined(TELA_ROCM)
-  const Driver& cu = driver();
-#endif
-  const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-  if (!is_nothrow) CUDA_CHECK(sync_err);
-
+void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow, bool need_sync) {
+  if (is_fallback_ || keep_chunks >= chunks_.size()) return;
   std::size_t offset = 0;
   for (std::size_t i = 0; i < keep_chunks; ++i) offset += sizes_[i];
-  std::size_t cursor = offset;
-  for (std::size_t i = keep_chunks; i < handles_.size(); ++i) {
-#if defined(TELA_ROCM)
-    (void)hipMemUnmap(reinterpret_cast<void*>(base_ + cursor), sizes_[i]);
-    auto handle = reinterpret_cast<hipMemGenericAllocationHandle_t>(static_cast<std::uintptr_t>(handles_[i]));
-    (void)hipMemRelease(handle);
-#else
-    (void)cu.mem_unmap(CUdeviceptr(base_ + cursor), sizes_[i]);
-    (void)cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-#endif
-    cursor += sizes_[i];
-  }
-  handles_.resize(keep_chunks);
+  unmap_range(keep_chunks, offset, need_sync, is_nothrow);
   if (tail_start_ == k_no_tail) {
     sizes_.resize(keep_chunks);
     virtual_mapped_ = offset;
@@ -276,30 +308,43 @@ void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
   mapped_ = offset;
 }
 
-void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept {
-  if (from_chunk >= handles_.size()) return;
+void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset, bool need_sync, bool is_nothrow) {
+  if (is_fallback_ || from_chunk >= chunks_.size()) return;
 #if !defined(TELA_ROCM)
   const Driver& cu = driver();
 #endif
   std::size_t at = from_offset;
-  for (std::size_t i = from_chunk; i < handles_.size(); ++i) {
+  for (std::size_t i = from_chunk; i < chunks_.size(); ++i) {
+    const std::uintptr_t addr = base_ + at;
+    const std::size_t sz = sizes_[i];
+    const unsigned long long handle = chunks_[i].handle;
+    const bool do_sync = need_sync && i == from_chunk;
+    auto drop_chunk = [&, addr, sz, handle, do_sync] {
+      if (do_sync) {
+        const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
+        if (!is_nothrow) CUDA_CHECK(sync_err);
+      }
 #if defined(TELA_ROCM)
-    (void)hipMemUnmap(reinterpret_cast<void*>(base_ + at), sizes_[i]);
-    auto handle = reinterpret_cast<hipMemGenericAllocationHandle_t>(static_cast<std::uintptr_t>(handles_[i]));
-    (void)hipMemRelease(handle);
+      (void)hipMemUnmap(reinterpret_cast<void*>(addr), sz);
+      auto h = reinterpret_cast<hipMemGenericAllocationHandle_t>(static_cast<std::uintptr_t>(handle));
+      (void)hipMemRelease(h);
 #else
-    cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
-    cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
+      (void)cu.mem_unmap(CUdeviceptr(addr), sz);
+      (void)cu.mem_release(CUmemGenericAllocationHandle(handle));
 #endif
-    at += sizes_[i];
+    };
+    if (is_nothrow || !chunks_[i].grant.is_backed()) chunks_[i].grant.teardown(drop_chunk);
+    else chunks_[i].grant.release(drop_chunk);
+    at += sz;
   }
-  handles_.resize(from_chunk);
+  chunks_.resize(from_chunk);
+  unmapped_since_grow_ = true;
 }
 
 void Heap::reserve(std::size_t bytes) {
   if (bytes == 0) throw std::invalid_argument("Heap::reserve: bytes must be nonzero");
   if (base_ != 0) {
-    if (used_ == 0 && handles_.empty()) {
+    if (used_ == 0 && chunks_.empty()) {
       int cur = -1;
       if (cudaGetDevice(&cur) != cudaSuccess) (void)cudaGetLastError();
       else if (cur != device_) release();
@@ -309,36 +354,28 @@ void Heap::reserve(std::size_t bytes) {
       throw std::logic_error("Heap::reserve: already reserved with smaller VA range");
     }
   }
-#if !defined(TELA_ROCM)
-  const Driver& cu = driver();
-#endif
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
+  if (!device_supports_vmm(dev)) {
+    fallback_buf_.resize(bytes);
+    device_ = dev;
+    is_wddm_ = cuda::is_wddm_device(dev);
+    base_ = reinterpret_cast<std::uintptr_t>(fallback_buf_.at(0));
+    reserved_ = bytes;
+    mapped_ = 0;
+    enter_fallback();
+    return;
+  }
 #if defined(TELA_ROCM)
   const hipMemAllocationProp prop = device_prop(dev);
   std::size_t gran = 0;
-  const hipError_t gran_err = hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum);
-#  if defined(_WIN32)
-  if (gran_err == hipErrorNotSupported) {
-    throw std::runtime_error(
-        "Heap: HIP virtual memory (hipMemGetAllocationGranularity) is not supported by this Windows AMD driver / "
-        "ROCm runtime; update to AMD Adrenalin + ROCm 7.x/10.x Windows runtime");
-  }
-#  endif
-  check_driver(gran_err, "granularity", dev);
+  check_driver(hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum), "granularity", dev);
   const std::size_t res = round_up(bytes, gran);
   void* address_ptr = nullptr;
-  const hipError_t res_err = hipMemAddressReserve(&address_ptr, res, gran, nullptr, 0);
-#  if defined(_WIN32)
-  if (res_err == hipErrorNotSupported) {
-    throw std::runtime_error(
-        "Heap: HIP virtual memory (hipMemAddressReserve) is not supported by this Windows AMD driver / "
-        "ROCm runtime; update to AMD Adrenalin + ROCm 7.x/10.x Windows runtime");
-  }
-#  endif
-  check_driver(res_err, "address reserve", dev);
+  check_driver(hipMemAddressReserve(&address_ptr, res, gran, nullptr, 0), "address reserve", dev);
   const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(address_ptr);
 #else
+  const Driver& cu = driver();
   const CUmemAllocationProp prop = device_prop(dev);
   std::size_t gran = 0;
   check_driver(cu.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity", dev);
@@ -347,6 +384,7 @@ void Heap::reserve(std::size_t bytes) {
   check_driver(cu.mem_address_reserve(&address, res, gran, 0, 0), "address reserve", dev);
 #endif
   device_ = dev;
+  is_wddm_ = cuda::is_wddm_device(dev);
   granularity_ = gran;
   reserved_ = res;
   base_ = std::uintptr_t(address);
@@ -359,22 +397,27 @@ std::size_t Heap::ensure_granularity() {
 
 void Heap::ensure_reserved() {
   if (base_ != 0) {
-    if (used_ == 0 && handles_.empty()) {
+    if (used_ == 0 && chunks_.empty()) {
       int cur = -1;
       if (cudaGetDevice(&cur) != cudaSuccess) (void)cudaGetLastError();
       else if (cur != device_) release();
     }
     if (base_ != 0) return;
   }
-  std::size_t free = 0, total = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  int dev = -1;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
+  if (!device_supports_vmm(dev)) {
+    reserve(std::min<std::size_t>(std::max<std::size_t>(vram.free_bytes / 2, std::size_t(16) << 20), std::size_t(64) << 20));
+    return;
+  }
 #if defined(TELA_ROCM) && defined(_WIN32)
   // Windows WDDM 的 GPU 虚拟地址保留上限比 Linux 严格，逐档回退至 1x 显存上限
-  const std::size_t want = std::max<std::size_t>(total + os::host_mem_info().total_bytes, std::size_t(128) << 30);
+  const std::size_t want = std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30);
   const std::size_t candidates[] = {
-      std::min<std::size_t>(want, std::max<std::size_t>(total * 2, std::size_t(32) << 30)),
-      total + (total / 2),
-      total,
+      std::min<std::size_t>(want, std::max<std::size_t>(vram.total_bytes * 2, std::size_t(32) << 30)),
+      vram.total_bytes + (vram.total_bytes / 2),
+      vram.total_bytes,
   };
   for (std::size_t i = 0; i < 3; ++i) {
     if (candidates[i] == 0) continue;
@@ -386,46 +429,55 @@ void Heap::ensure_reserved() {
     }
   }
 #else
-  reserve(std::max<std::size_t>(total + os::host_mem_info().total_bytes, std::size_t(128) << 30));
+  reserve(std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30));
 #endif
 }
 
-void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
+void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
   if (target_bytes == 0) return;
-  if (is_parked_ || handles_.size() < sizes_.size() || tail_start_ != k_no_tail)
+  if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap::grow while parked or partially unmapped");
-  ensure_reserved();
-  const std::size_t aligned_target = round_up(target_bytes, granularity_);
+  if (is_fallback_ && base_ == 0) reserve(target_bytes);
+  else ensure_reserved();
+  if (is_fallback_) {
+    if (target_bytes > reserved_) throw std::bad_alloc();
+    mapped_ = std::max(mapped_, target_bytes);
+    virtual_mapped_ = mapped_;
+    return;
+  }
+  const std::size_t aligned_target = checked::align_up(target_bytes, granularity_);
   if (aligned_target > reserved_) throw std::bad_alloc();
   if (aligned_target <= mapped_) return;
-  const std::size_t step =
-      chunk_bytes > 0 ? round_up(chunk_bytes, granularity_) : (aligned_target - mapped_);
-  const std::size_t prev_chunks = handles_.size();
-  const std::size_t extra_chunks = div_up(aligned_target - mapped_, step);
-  handles_.reserve(prev_chunks + extra_chunks);
-  sizes_.reserve(prev_chunks + extra_chunks);
+  const std::size_t remain = aligned_target - mapped_;
+  maybe_settle_wddm_regrow(remain);
+  const std::size_t step = choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_, is_wddm_, is_elastic);
+  const std::size_t prev_chunks = chunks_.size();
+  const std::size_t start_offset = mapped_;
+  const std::size_t extra_chunks = checked::ceil_div(remain, step);
+  chunks_.reserve(checked::add(prev_chunks, extra_chunks));
+  sizes_.reserve(checked::add(prev_chunks, extra_chunks));
+  bool access_granted = false;
   try {
     while (mapped_ < aligned_target) {
       const std::size_t delta = std::min(step, aligned_target - mapped_);
-#if defined(TELA_ROCM)
-      handles_.push_back(map_pages(base_, base_ + mapped_, delta, device_));
-#else
-      const CUmemGenericAllocationHandle h = map_pages(base_ + mapped_, delta, device_);
-      handles_.push_back(static_cast<unsigned long long>(h));
-#endif
+      chunks_.push_back(map_chunk_with_settle(checked::add(base_, mapped_), delta));
       sizes_.push_back(delta);
       mapped_ += delta;
       virtual_mapped_ = mapped_;
     }
+    set_access_range(device_, checked::add(base_, start_offset), mapped_ - start_offset);
+    access_granted = true;
+    if (is_wddm_) gpu::sync_setup(nullptr);
+    unmapped_since_grow_ = false;
   } catch (...) {
-    unmap_from(prev_chunks, true);
+    unmap_from(prev_chunks, true, access_granted);
     throw;
   }
 }
 
 void Heap::shrink(std::size_t target_bytes) {
-  if (handles_.empty()) return;
-  if (is_parked_ || handles_.size() < sizes_.size() || tail_start_ != k_no_tail)
+  if (is_fallback_ || chunks_.empty()) return;
+  if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap::shrink while parked or partially unmapped");
   const std::size_t keep_bytes = std::max(target_bytes, used_);
   std::size_t keep_chunks = 0;
@@ -528,7 +580,7 @@ void Heap::pin_host_tail(std::size_t from_bytes) {
 void* Heap::bump_alloc(std::size_t bytes, std::size_t align, bool commit, const char* op) {
   if (bytes == 0) throw std::invalid_argument(std::string("Heap::") + op + ": allocation must be nonzero");
   if (!is_pow2(align)) throw std::invalid_argument(std::string("Heap::") + op + ": alignment must be a power of two");
-  if (is_parked_ || handles_.size() < sizes_.size() || tail_start_ != k_no_tail)
+  if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error(std::string("Heap::") + op + " while parked or partially unmapped");
   ensure_reserved();
 
@@ -556,7 +608,7 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr
   if (is_parked_) throw std::logic_error("Heap: alloc_unmapped while parked");
   ensure_reserved();
   const bool starting_tail = (tail_start_ == k_no_tail);
-  if (starting_tail && handles_.size() < sizes_.size())
+  if (starting_tail && chunks_.size() < sizes_.size())
     throw std::logic_error("Heap: alloc_unmapped on partially unmapped heap");
   const std::size_t cur_used = starting_tail ? mapped_ : used_;
   const std::size_t pad = (align - ((base_ + cur_used) & (align - 1))) & (align - 1);
@@ -594,7 +646,7 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr
 
 void Heap::align_granularity() {
   if (is_parked_) throw std::logic_error("Heap: align_granularity while parked");
-  if (handles_.size() < sizes_.size() && tail_start_ == k_no_tail)
+  if (chunks_.size() < sizes_.size() && tail_start_ == k_no_tail)
     throw std::logic_error("Heap: align_granularity while partially unmapped");
   if (used_ == 0) return;
 
@@ -614,10 +666,7 @@ void Heap::reset() {
     release();
     return;
   }
-  if (!handles_.empty()) {
-    CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-    unmap_range(0, 0);
-  }
+  if (!chunks_.empty()) unmap_range(0, 0, true, false);
   clear_allocations();
 }
 
@@ -689,23 +738,45 @@ void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<c
 void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, cudaStream_t stream) {
   if (bytes == 0) return;
   if (!src_dev) throw std::invalid_argument("Heap::spill_device_range: null device pointer");
-  if (offset > used_ || bytes > used_ - offset)
+  const std::size_t limit = used_ > 0 ? used_ : host_reserved_;
+  if (offset > limit || bytes > limit - offset)
     throw std::out_of_range("Heap::spill_device_range: range exceeds heap");
-  SpillSession& session = ensure_spill_session(bytes);
-  ensure_host(used_, k_no_tail);
+  std::vector<std::pair<std::size_t, std::size_t>> unborrowed;
+  std::size_t unborrowed_bytes = 0;
+  const std::size_t end = offset + bytes;
+  std::size_t cursor = offset;
+  for (const Borrowed& span : borrowed_) {
+    if (span.offset >= end) break;
+    const std::size_t from = std::max(cursor, span.offset);
+    const std::size_t to = std::min(end, span.offset + span.bytes);
+    if (from >= to) continue;
+    if (cursor < from) {
+      unborrowed.push_back({cursor - offset, from - cursor});
+      unborrowed_bytes += from - cursor;
+    }
+    cursor = to;
+  }
+  if (cursor < end) {
+    unborrowed.push_back({cursor - offset, end - cursor});
+    unborrowed_bytes += end - cursor;
+  }
+  if (unborrowed_bytes == 0) {
+    if (host_) host_->decommit(offset, bytes);
+    return;
+  }
+  SpillSession& session = ensure_spill_session(unborrowed_bytes);
+  ensure_host(limit, k_no_tail);
   if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill");
-  const std::vector<Copy> spans = sources(offset, bytes);
   const auto* base_dev = static_cast<const std::byte*>(src_dev);
   struct StagedSpan {
     std::size_t abs_off;
     SpillRange range;
   };
   std::vector<StagedSpan> staged;
-  staged.reserve(spans.size());
-  for (const Copy& span : spans) {
-    if (span.file || span.bytes == 0) continue;
-    SpillRange spilled = session.write_device(base_dev + span.offset, span.bytes, stream, *uploader_);
-    staged.push_back({offset + span.offset, std::move(spilled)});
+  staged.reserve(unborrowed.size());
+  for (const auto& [rel_off, span_bytes] : unborrowed) {
+    SpillRange spilled = session.write_device(base_dev + rel_off, span_bytes, stream, *uploader_);
+    staged.push_back({offset + rel_off, std::move(spilled)});
   }
   borrowed_.reserve(borrowed_.size() + staged.size());
   for (StagedSpan& s : staged) {
@@ -777,14 +848,18 @@ std::byte* Heap::host_mut_at(std::size_t offset, std::size_t commit_bytes) {
 }
 
 void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin) {
-  if (used_ == 0) {
+  if (used_ == 0 || is_fallback_) {
     is_parked_ = false;
+    return;
+  }
+  if (keep_bytes == 0 && os::is_wsl() && !os::supports_vmm_ram_parking()) {
+    perf::state().note("vmm_ram_park_disabled_wsl2", "WSL2 /dev/dxg disables VMM RAM parking");
     return;
   }
   const std::size_t target = std::min(used_, keep_bytes);
   std::size_t keep_chunks = 0, target_mapped = 0;
   while (keep_chunks < sizes_.size() && target_mapped < target) target_mapped += sizes_[keep_chunks++];
-  const std::size_t cur = handles_.size();
+  const std::size_t cur = chunks_.size();
   if (cur == keep_chunks) {
     if (pin == HostPin::unpinned && host_ && host_->is_pinned()) {
       gpu::sync_setup(stream);
@@ -798,7 +873,11 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
       ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = snap_end - target_mapped;
-      if (os::prefers_nvme_spill(snap_bytes)) {
+      const std::size_t ram_floor = cuda::refresh_host_memory();
+      const bool spill_to_nvme =
+          os::prefers_nvme_spill(snap_bytes) ||
+          admission::available_ram_above_floor(&cuda::memory_ledger(), os::host_mem_info(), ram_floor) < snap_bytes;
+      if (spill_to_nvme) {
         spill_device_range(target_mapped, snap_bytes, reinterpret_cast<const void*>(base_ + target_mapped), stream);
       } else {
         const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
@@ -849,15 +928,15 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
         host_->is_pinned() && (target_mapped >= used_ || pin == HostPin::unpinned || host_pin_from_ < target_mapped);
     std::size_t at = old_mapped;
     try {
-      handles_.reserve(keep_chunks);
+      maybe_settle_wddm_regrow(target_mapped - old_mapped);
+      chunks_.reserve(keep_chunks);
       for (std::size_t i = cur; i < keep_chunks; ++i) {
-#if defined(TELA_ROCM)
-        handles_.push_back(map_pages(base_, base_ + at, sizes_[i], device_));
-#else
-        handles_.push_back(map_pages(base_ + at, sizes_[i], device_));
-#endif
+        chunks_.push_back(map_chunk_with_settle(checked::add(base_, at), sizes_[i]));
         at += sizes_[i];
       }
+      set_access_range(device_, checked::add(base_, old_mapped), at - old_mapped);
+      if (is_wddm_) gpu::sync_setup(nullptr);
+      unmapped_since_grow_ = false;
       if (copy_bytes > 0) {
         const bool range_pinned =
             host_->is_pinned() && old_mapped >= host_pin_from_ && (old_mapped + copy_bytes) <= host_pin_end_;

@@ -73,27 +73,6 @@ std::string curl_quote(std::string_view s) {
   return out + "\"";
 }
 
-std::string build_curl_config(std::string_view url, ParsedUrl::Host host) {
-  std::string raw = host == ParsedUrl::Host::huggingface ? os::env_var("HF_TOKEN") : os::env_var("CIVITAI_TOKEN");
-  if (host == ParsedUrl::Host::huggingface && raw.empty()) raw = os::env_var("HUGGING_FACE_HUB_TOKEN");
-  const std::string_view tok = parse::trim(raw);
-  std::string cfg = "url = " + curl_quote(url) + "\n";
-  if (!tok.empty() && !has_ctrl(tok)) cfg += "header = " + curl_quote("Authorization: Bearer " + std::string(tok)) + "\n";
-  return cfg;
-}
-
-std::string hash_file_sha256(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) throw std::runtime_error("fetch: cannot read downloaded file " + parse::utf8_from_path(path));
-  std::vector<char> buf(std::size_t(1) << 20);
-  Sha256 sha;
-  while (in) {
-    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    if (const std::streamsize got = in.gcount(); got > 0) sha.update(buf.data(), static_cast<std::size_t>(got));
-  }
-  return sha.hex();
-}
-
 std::string query_civitai_json(std::string_view api_url) {
   const std::vector<std::string> args = {
       k_curl_bin, "-sSfL", "--proto", "=https", "--proto-redir", "=https", "-g",
@@ -141,22 +120,77 @@ void run_curl_download(std::string_view dl_url, std::string_view display_url, Pa
     throw std::runtime_error("fetch: download failed (curl exit " + std::to_string(code) + ") for " + std::string(display_url));
 }
 
-ParsedUrl build_hf_url(std::string_view owner, std::string_view repo, std::string_view rev,
+ParsedUrl build_hf_url(std::string_view owner, std::string_view repo, std::string_view rev, bool explicit_rev,
                        std::span<const std::string_view> segs, std::string_view raw_url) {
   auto bad = [](std::string_view s) { return s.empty() || s == "." || s == ".."; };
   if (bad(owner) || bad(repo) || bad(rev) || segs.empty())
     throw std::runtime_error("fetch: invalid HuggingFace URL '" + std::string(raw_url) + "'");
-  std::string file_path;
+  std::string file_path, decoded_path;
+  bool cache_ok = parse::is_safe_hf_id(owner) && parse::is_safe_hf_id(repo) && parse::is_safe_hf_id(rev);
   for (std::string_view seg : segs) {
     if (bad(seg)) throw std::runtime_error("fetch: invalid path segment in '" + std::string(raw_url) + "'");
     if (!file_path.empty()) file_path.push_back('/');
     file_path.append(seg);
+    const std::string dec = url_decode(seg);
+    if (!parse::is_safe_path_component(dec)) cache_ok = false;
+    else {
+      if (!decoded_path.empty()) decoded_path.push_back('/');
+      decoded_path.append(dec);
+    }
   }
+  HfHubRef hf_ref{};
+  if (cache_ok && !decoded_path.empty())
+    hf_ref = {std::string(owner), std::string(repo), std::string(rev), std::move(decoded_path), explicit_rev};
   return {ParsedUrl::Host::huggingface,
           "https://huggingface.co/" + std::string(owner) + "/" + std::string(repo) + "/resolve/" + std::string(rev) + "/" + file_path,
-          sanitize_filename(url_decode(segs.back())), {}};
+          sanitize_filename(url_decode(segs.back())), {}, std::move(hf_ref)};
 }
 
+}  // namespace
+
+bool is_https_url(std::string_view url) noexcept { return !parse_https_host(url).empty(); }
+
+std::string build_curl_config(std::string_view url, ParsedUrl::Host host) {
+  if (!is_https_url(url)) throw std::runtime_error("fetch: only https:// URLs can be downloaded, got '" + std::string(url) + "'");
+  std::string raw = host == ParsedUrl::Host::huggingface ? os::env_var("HF_TOKEN") : os::env_var("CIVITAI_TOKEN");
+  if (host == ParsedUrl::Host::huggingface && raw.empty()) raw = os::env_var("HUGGING_FACE_HUB_TOKEN");
+  const std::string_view tok = parse::trim(raw);
+  std::string cfg = "url = " + curl_quote(url) + "\n";
+  if (!tok.empty() && !has_ctrl(tok)) cfg += "header = " + curl_quote("Authorization: Bearer " + std::string(tok)) + "\n";
+  return cfg;
+}
+
+void download_to_part(std::string_view url, std::string_view display_url, ParsedUrl::Host host,
+                      const std::filesystem::path& part_path) {
+  const std::string cfg = build_curl_config(url, host);
+  auto run = [&](bool resume) {
+    std::vector<std::string> args = {
+        k_curl_bin, "-fSL", "--proto", "=https", "--proto-redir", "=https", "-g",
+        "--retry", "3", "--retry-delay", "2", "--connect-timeout", "15", "--progress-bar", "-K", "-",
+        "-o", parse::utf8_from_path(part_path),
+    };
+    if (resume) args.insert(args.begin() + 2, {"-C", "-"});
+    return os::run_subprocess_stdin(args, cfg.data(), cfg.size());
+  };
+  std::error_code ec;
+  const bool had_part = fs::exists(part_path, ec) && !ec;
+  int code = run(true);
+  if ((code == 22 || code == 33) && had_part) { fs::remove(part_path, ec); code = run(false); }
+  if (code != 0)
+    throw std::runtime_error("fetch: download failed (curl exit " + std::to_string(code) + ") for " + std::string(display_url));
+}
+
+std::string sha256_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw std::runtime_error("fetch: cannot read downloaded file " + parse::utf8_from_path(path));
+  std::vector<char> buf(std::size_t(1) << 20);
+  Sha256 sha;
+  while (in) {
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    if (const std::streamsize got = in.gcount(); got > 0) sha.update(buf.data(), static_cast<std::size_t>(got));
+  }
+  if (in.bad()) throw std::runtime_error("fetch: read error on " + parse::utf8_from_path(path));
+  return sha.hex();
 }
 
 bool is_url(std::string_view spec) noexcept {
@@ -170,11 +204,8 @@ ScopedOffline::ScopedOffline(bool offline) noexcept : prev_(tl_offline) { tl_off
 ScopedOffline::~ScopedOffline() noexcept { tl_offline = prev_; }
 
 std::string sanitize_filename(std::string_view raw) {
-  if (raw.empty() || raw == "." || raw == "..")
-    throw std::runtime_error("fetch: invalid filename '" + std::string(raw) + "'");
-  for (unsigned char c : raw)
-    if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\' || c == ':')
-      throw std::runtime_error("fetch: unsafe character in filename '" + std::string(raw) + "'");
+  if (!parse::is_safe_path_component(raw))
+    throw std::runtime_error("fetch: unsafe or invalid filename '" + std::string(raw) + "'");
   return std::string(raw);
 }
 
@@ -189,12 +220,14 @@ ParsedUrl parse_url(std::string_view raw_url) {
     if (segs.size() < 3 || segs[0].find_first_of("@:") != std::string_view::npos)
       throw std::runtime_error("fetch: expected hf://<owner>/<repo>[@<rev>]/<path/to/file>, got '" + std::string(raw_url) + "'");
     std::string_view repo = segs[1], rev = "main";
+    bool explicit_rev = false;
     if (const std::size_t at = segs[1].find('@'); at != std::string_view::npos) {
       repo = segs[1].substr(0, at);
       rev = segs[1].substr(at + 1);
+      explicit_rev = true;
       if (rev.find('@') != std::string_view::npos) throw std::runtime_error("fetch: invalid HuggingFace repo/rev in '" + std::string(raw_url) + "'");
     }
-    return build_hf_url(segs[0], repo, rev, std::span(segs).subspan(2), raw_url);
+    return build_hf_url(segs[0], repo, rev, explicit_rev, std::span(segs).subspan(2), raw_url);
   }
   if (!starts_with_ci(raw_url, "https://"))
     throw std::runtime_error("fetch: only https:// and hf:// model URLs are supported");
@@ -211,7 +244,7 @@ ParsedUrl parse_url(std::string_view raw_url) {
     const auto segs = parse::split(path, '/');
     if (segs.size() < 5 || (segs[2] != "resolve" && segs[2] != "blob"))
       throw std::runtime_error("fetch: expected https://huggingface.co/<owner>/<repo>/resolve/<rev>/<path/to/file>, got '" + std::string(raw_url) + "'");
-    return build_hf_url(segs[0], segs[1], segs[3], std::span(segs).subspan(4), raw_url);
+    return build_hf_url(segs[0], segs[1], segs[3], true, std::span(segs).subspan(4), raw_url);
   }
   if (host == "civitai.com" || host == "civitai.red") {
     while (!path.empty() && path.back() == '/') path.remove_suffix(1);
@@ -221,10 +254,10 @@ ParsedUrl parse_url(std::string_view raw_url) {
       for (std::string_view kv : parse::split(query, '&'))
         if (kv.starts_with("modelVersionId=")) { vid = std::string(kv.substr(15)); break; }
       if (!vid.empty() && !is_digits(vid)) throw std::runtime_error("fetch: invalid Civitai modelVersionId '" + vid + "'");
-      return {ParsedUrl::Host::civitai, "https://" + host + "/api/v1/models/" + std::string(segs[1]), {}, std::move(vid)};
+      return {ParsedUrl::Host::civitai, "https://" + host + "/api/v1/models/" + std::string(segs[1]), {}, std::move(vid), {}};
     }
     if (segs.size() == 4 && segs[0] == "api" && segs[1] == "download" && segs[2] == "models" && is_digits(segs[3]))
-      return {ParsedUrl::Host::civitai, "https://" + host + "/api/v1/model-versions/" + std::string(segs[3]), {}, std::string(segs[3])};
+      return {ParsedUrl::Host::civitai, "https://" + host + "/api/v1/model-versions/" + std::string(segs[3]), {}, std::string(segs[3]), {}};
     throw std::runtime_error("fetch: expected https://" + host + "/models/<id>[?modelVersionId=<vid>] or https://" + host + "/api/download/models/<version_id>, got '" + std::string(raw_url) + "'");
   }
   throw std::runtime_error("fetch: unsupported host '" + host + "' (supported: huggingface.co, civitai.com, civitai.red)");
@@ -308,13 +341,13 @@ fs::path resolve_url(std::string_view url, std::string_view folder, std::span<co
   const ParsedUrl parsed = parse_url(url);
   const fs::path sub = parse::path_from_utf8(folder);
   const bool first_writable = !roots.empty() && !roots.front().dir.empty() &&
-                              std::string_view(roots.front().source ? roots.front().source : "") != "comfyui";
+                              !parse::is_readonly_model_source(roots.front().source);
   const fs::path write_base = first_writable ? roots.front().dir : parse::writable_models_dir();
   auto try_cache = [&](std::string_view fname) -> fs::path {
     std::error_code ec;
     const fs::path leaf = parse::path_from_utf8(fname);
     for (const parse::ModelRoot& r : roots)
-      if (!r.dir.empty())
+      if (!r.dir.empty() && !(r.source && std::string_view(r.source) == "hf_cache"))
         if (const fs::path c = r.dir / sub / leaf; fs::is_regular_file(c, ec) && !ec) {
           if (emit_log) log("model", std::string(role) + "=" + parse::utf8_from_path(c) + " [" + r.source + ", url]");
           return c;
@@ -329,6 +362,14 @@ fs::path resolve_url(std::string_view url, std::string_view folder, std::span<co
 
   if (!parsed.filename.empty())
     if (const fs::path hit = try_cache(parsed.filename); !hit.empty()) return hit;
+  if (!parsed.hf_ref.empty() && !parse::is_isolated_roots(roots)) {
+    std::error_code ec;
+    if (const fs::path hit = parse::resolve_hf_hub_entry(parse::hf_hub_cache_root(), parsed.hf_ref);
+        !hit.empty() && fs::is_regular_file(hit, ec) && !ec) {
+      if (emit_log) log("model", std::string(role) + "=" + parse::utf8_from_path(hit) + " [hf_cache, url]");
+      return hit;
+    }
+  }
   if (is_offline())
     throw std::runtime_error("fetch: remote model download disabled (--offline / TELA_OFFLINE=1): " + std::string(url));
 
@@ -353,7 +394,7 @@ fs::path resolve_url(std::string_view url, std::string_view folder, std::span<co
     throw std::runtime_error("fetch: download cancelled for " + std::string(url));
   verify_downloaded_file(part_path, filename);
   if (!sha256_hex.empty()) {
-    if (const std::string got = hash_file_sha256(part_path); got != sha256_hex) {
+    if (const std::string got = sha256_file(part_path); got != sha256_hex) {
       std::error_code ec;
       fs::remove(part_path, ec);
       throw std::runtime_error("fetch: SHA256 mismatch for " + filename + " (expected " + sha256_hex + ", got " + got + ")");

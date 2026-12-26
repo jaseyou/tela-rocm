@@ -1,5 +1,5 @@
-#include "check.h"
-#include "l0/latent_upscaler_oracle.h"
+#include "common/bf16_support.h"
+#include "common/latent_upscaler_oracle.h"
 
 #include "core/arena.h"
 #include "core/check.h"
@@ -59,21 +59,7 @@ Metrics compare_f64(const std::vector<float>& got, const std::vector<double>& re
   return {max_abs, cos_sim, psnr};
 }
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() /
-          (std::string("tela_lu_l0_") + name + "_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void test_conv3d_symmetric_tail_pad(cudaStream_t stream) {
   std::mt19937 rng(42);
@@ -349,7 +335,8 @@ void test_five_leaves_and_non_monotonic_resize(cudaStream_t stream) {
   require(mtc.max_abs <= 1e-2 && mtc.cos_sim >= 0.9999, "temporal_dwconv parity");
 }
 
-void write_mini_upscaler_ckpt(const fs::path& path, Dtype dt, std::uint32_t seed, int c = 64, int emb = 16, int kt = 5) {
+void write_mini_upscaler_ckpt(const fs::path& path, Dtype dt, std::uint32_t seed, int c = 64, int emb = 16, int kt = 5,
+                              bool with_spatial_residual = false) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
   std::uniform_real_distribution<float> pw_bias_dist(-3.0f, 3.0f);
@@ -411,6 +398,12 @@ void write_mini_upscaler_ckpt(const fs::path& path, Dtype dt, std::uint32_t seed
     add_vals(p1 + "dwconv.bias", {c}, 0.1f);
     add_vals(p1 + "pwconv.weight", {c, c, 1, 1, 1}, 0.12f);
     add_vals(p1 + "pwconv.bias", {c}, 1.0f, true);
+  }
+  if (with_spatial_residual) {
+    add_vals("spatial_residual.depthwise.weight", {c, 1, 1, 3, 3}, 0.25f);
+    add_vals("spatial_residual.depthwise.bias", {c}, 0.1f);
+    add_vals("spatial_residual.pointwise.weight", {c, c, 1, 1, 1}, 0.12f);
+    add_vals("spatial_residual.pointwise.bias", {c}, 0.2f);
   }
   write_safetensors(path, tensors);
 }
@@ -563,6 +556,72 @@ void test_locked_latent_audio_mask_roundtrip(cudaStream_t stream) {
   }
 }
 
+void test_spatial_residual_kernel_and_e2e(cudaStream_t stream) {
+  std::mt19937 rng(9001);
+  std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+  for (int c : {64, 12}) {
+    constexpr int k_t = 3, k_h = 5, k_w = 7;
+    const std::size_t elems = std::size_t(k_t) * k_h * k_w * c;
+    std::vector<__nv_bfloat16> x_bf16(elems);
+    std::vector<double> x_f64(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+      x_bf16[i] = __float2bfloat16_rn(dist(rng));
+      x_f64[i] = double(__bfloat162float(x_bf16[i]));
+    }
+    std::vector<float> w_f32(std::size_t(c) * 9);
+    std::vector<float> b_f32(static_cast<std::size_t>(c));
+    for (float& v : w_f32) v = dist(rng);
+    for (float& v : b_f32) v = dist(rng) * 0.5f;
+    const std::vector<double> ref = test_oracle::spatial_dwconv3x3_silu_f64(
+        x_f64, std::vector<double>(w_f32.begin(), w_f32.end()), std::vector<double>(b_f32.begin(), b_f32.end()), k_t,
+        k_h, k_w, c);
+
+    Arena arena;
+    arena.resize(elems * 4 + w_f32.size() * 4 + b_f32.size() * 4 + 4096);
+    Bump bm = Bump::over(arena.at(0), arena.capacity());
+    auto* d_x = bm.alloc<__nv_bfloat16>(elems, 256);
+    auto* d_w = bm.alloc<float>(w_f32.size(), 256);
+    auto* d_b = bm.alloc<float>(b_f32.size(), 256);
+    auto* d_y = bm.alloc<__nv_bfloat16>(elems, 256);
+    CUDA_CHECK(cudaMemcpyAsync(d_x, x_bf16.data(), elems * 2, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_w, w_f32.data(), w_f32.size() * 4, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_b, b_f32.data(), b_f32.size() * 4, cudaMemcpyHostToDevice, stream));
+    model::latent_upscaler::spatial_dwconv3x3_silu_ndhwc_bf16(d_x, d_w, d_b, d_y, k_t, k_h, k_w, c, stream);
+    std::vector<__nv_bfloat16> got_bf16(elems);
+    CUDA_CHECK(cudaMemcpyAsync(got_bf16.data(), d_y, elems * 2, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    std::vector<float> got_f32(elems);
+    for (std::size_t i = 0; i < elems; ++i) got_f32[i] = __bfloat162float(got_bf16[i]);
+    const Metrics m = compare_f64(got_f32, ref);
+    require(m.max_abs <= 1e-2 && m.cos_sim >= 0.9999, "spatial_dwconv3x3_silu parity");
+  }
+
+  TempDir td("mini_sr");
+  constexpr int k_t = 5, k_h1 = 4, k_w1 = 6, k_h2 = 8, k_w2 = 12, k_c = 64, k_emb = 16, k_kt = 5;
+  std::uniform_real_distribution<float> zdist(-1.2f, 1.2f);
+  std::vector<float> z_in(std::size_t(model::latent_channels) * k_t * k_h1 * k_w1);
+  for (float& v : z_in) v = zdist(rng);
+
+  const fs::path ckpt = td.dir / "mini_sr_f32.safetensors";
+  write_mini_upscaler_ckpt(ckpt, Dtype::f32, 426u, k_c, k_emb, k_kt, true);
+  const Safetensors st(ckpt);
+  const auto ref = test_oracle::mini_upscaler_forward_f64(st, z_in, k_t, k_h1, k_w1, k_h2, k_w2, k_c, k_emb, k_kt);
+
+  model::UpscaleExecOpts res_opts{};
+  res_opts.force_resident = true;
+  res_opts.force_slab = 16;
+  const auto out_res = model::LatentUpscaler::upscale(ckpt, z_in, k_t, k_h1, k_w1, k_h2, k_w2, res_opts, stream);
+  const Metrics m = compare_f64(out_res, ref);
+  require(m.psnr >= 46.0 && m.cos_sim >= 0.9999, "mini upscaler with spatial_residual oracle parity");
+
+  model::UpscaleExecOpts str_opts{};
+  str_opts.force_resident = false;
+  str_opts.force_slab = 16;
+  str_opts.force_host_tier = os::HostTier::disk;
+  const auto out_str = model::LatentUpscaler::upscale(ckpt, z_in, k_t, k_h1, k_w1, k_h2, k_w2, str_opts, stream);
+  require(out_res == out_str, "spatial_residual resident vs streamed disk must be 0 ULP identical");
+}
+
 }
 
 int main() {
@@ -573,5 +632,6 @@ int main() {
   test_e2e_mini_upscaler_and_streaming_exactness(stream);
   test_ring_cancel_raii_unwind(stream);
   test_locked_latent_audio_mask_roundtrip(stream);
+  test_spatial_residual_kernel_and_e2e(stream);
   return 0;
 }

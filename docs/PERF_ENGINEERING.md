@@ -1,11 +1,13 @@
 # Performance Engineering & Observability
 
-`tela` ships four lightweight tools so silent fusion fallbacks, GPU pipeline stalls, kernel bottlenecks, and host-RAM evictions never go unnoticed:
+`tela` ships six lightweight tools so silent fusion fallbacks, GPU pipeline stalls, register spills, warp races, kernel bottlenecks, and host-RAM/VRAM leaks never go unnoticed:
 
 1. **Runtime `[tela:perf]` telemetry + NVTX3 ranges** — printed automatically on every render.
-2. **Static `scripts/perf_lint.py`** — sub-second CI/local analyzer catching hot-path syncs, allocs, fallbacks, PDL races, and empty-vector traps.
+2. **Static `scripts/perf_lint.py`** — sub-second CI/local analyzer catching hot-path syncs, allocs, fallbacks, PDL races, static GPU buffers, capability-dispatch traps, layer/model leaks, and empty-vector traps.
 3. **1-command `scripts/profile_nsys.sh`** — NVIDIA Nsight Systems timeline capture + plain-English summary tables.
 4. **1-command `scripts/profile_ncu.sh`** — NVIDIA Nsight Compute single-pass kernel roofline & warp-stall table.
+5. **Static `scripts/check_spills.py`** — Law 4 zero-spill + arch ODR gate via `cuobjdump --dump-resource-usage` + `--dump-sass` + `--dump-elf` (`STACK`, `LOCAL`, `STL`, `LDL`, `REGS/cap`, `--baseline` ratchet).
+6. **`scripts/check_cuda_sanitizers.py` & `scripts/profile_mem.py`** — CTest-discovered CUDA `memcheck`/`synccheck`/`racecheck`/`initcheck` runner (fail-closed on `passed == 0`) and Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup v2 & `vram_balloon` stress caps.
 
 ---
 
@@ -42,6 +44,8 @@ Per-render isolation is enforced via RAII `perf::RunScope` (resetting on entry a
 - `pdl` records a warning `OffReason` while `launches == 0`.
 - `text_evictions > 0`, `heap_parks > 0`, or any `perf::state().note(...)` fallback fires.
 
+Pass `--strict-fastpath` (or `--strict-fastpath off`, or `TELA_STRICT_FASTPATH=1`) to throw `std::runtime_error("[tela:perf:strict] ...")` on any `[tela:perf:warn]` trigger instead of degrading silently. `tela serve` also exposes the last render's fast-path gates and warnings under `GET /health` (`perf` object).
+
 ### Adding a New Fallback Hook
 
 Include `"core/perf.h"` and add one line on the slow path (zero cost on the fast path; guard with `#ifndef TELA_W4A4_BUILDING_SHARED` inside files compiled into standalone `libtela_w4a4`):
@@ -66,8 +70,9 @@ Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in 
 # CI gate (default & --strict): fail (exit 1) on ANY unannotated violation
 python3 scripts/perf_lint.py
 
-# Full breakdown by rule and file (exits 0)
+# Full breakdown by rule and file (exits 0; --root scans another checkout read-only)
 python3 scripts/perf_lint.py --report
+python3 scripts/perf_lint.py --root /path/to/repo --report
 ```
 
 ### Rules Checked
@@ -86,6 +91,20 @@ python3 scripts/perf_lint.py --report
 - `unguarded-optional-data`: passing `.data()` of optional request vectors (`noise_video`, `clean_audio`, etc.) to `slice_*` / `memcpy` without checking `.empty()` / `.size()`.
 - `note-shadowing-perf-field`: calling `perf::state().note("<field>", ...)` with a top-level `[tela:perf]` field name (`cuda_graph`, `pdl`, `qkv_chunk`, etc.) instead of using the typed recorder or a suffixed tag (`cuda_graph_error`).
 - `raw-tela-perf-log`: raw `log("[tela:perf]", ...)` or `notice("[tela:perf]...")` inside DiT / `models/common/` / `nn/` code instead of `perf::state()`.
+- `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files copying from a stack scalar (`&x`), `const T&` param, `std::array`, `std::vector`, or local value `.data()` instead of a persistent pinned buffer (`model::PinnedStepStage` / `Pinned` / `PinnedUploader`), unless explicitly annotated or guarded by a `pageable_h2d` perf note.
+- `hot-arena-resize`: `Arena::resize()` / `try_resize()` or sized `DeviceBuf` allocation inside hot model step/forward/tile functions (outside setup/plan/prepare/ensure/stage-orchestrator functions) that triggers hidden synchronous `cudaMalloc`/`cudaFree`.
+- `silent-graph-disable` / `silent-graph-fallback`: CUDA graph disable or bypass branch inside `dit*.cpp` (or silent `graphs_enabled_ = false` without `perf::state()` reason telemetry).
+- `static-device-mailbox`: mutable `__device__` global scratch arrays in `native/src/kernels/` (must come from caller-owned `Arena`/`Bump` workspace).
+- `static-gpu-buffer`: function-local `static` or file-scope GPU buffer/stream/event/graph/arena/heap singletons (`DeviceBuf`, `Arena`, `Heap`, `Pinned`, `Stream`, `Event`, `Graph`) that cause cross-stream races, multi-GPU device-context corruption, or shutdown-order crashes.
+- `neg-capability-dispatch`: negated capability predicates (`!supports_*`, `!can_*`, `!has_*`) used directly in dispatch branches that silently drop fast paths instead of routing through one exhaustive `pick_*_path()` enum router.
+- `raw-sm-dispatch`: raw host-side `facts.cc >= ...` / `cc == ...` GPU-arch branching outside `gpu/`/`kernels/` capability routers.
+- `raw-mem-get-info`: raw `cudaMemGetInfo()` calls outside canonical `core/` capacity helpers (ratcheted down to zero non-core callers).
+- `ternary-bf16-shortcircuit`: `cond ? bf16_expr : fp32_expr` ternaries or short-circuit casts that silently widen or narrow BF16 math.
+- `silent-skip-test-loop`: parameterized `for` test loops with `if (!supports_*(...)) continue;` that allow broken shapes to skip silently instead of asserting `expect_supported(...)`.
+- `unguarded-tok-gather`: unguarded token/index gathers without explicit bounds checks before indexing device or host buffers.
+- `layer-include-leak` & `model-leak-identifier`: upward `#include` violations or model-family names leaked into shared layers (`core/`, `gpu/`, `kernels/`, `lora/`, `nn/`, `plan/`, `models/common/`).
+- `msvc-nested-lambda-capture`: nested generic-lambda `constexpr` captures in host code that fail on Windows MSVC / CUDA 12.8.
+- `splitk-relaxed-done` & `pdl-noncoherent-ldg`: relaxed `atomicAdd` on split-K completion counters or non-coherent `__ldg()` reads of mutable inter-kernel buffers inside PDL-launched kernels.
 
 ### Annotating Justified Exceptions
 
@@ -126,6 +145,25 @@ scripts/profile_nsys.sh -o <scratch>/tela_video -- \
 4. **`cuda_api_sum`** — Host-side CUDA runtime API call counts and durations (`cudaGraphLaunch`, `cudaLaunchKernel`, `cudaLaunchKernelExC`, `cudaStreamSynchronize`, `cudaDeviceSynchronize`).
 5. **CUDA Graph & Sync Sanity Check** — Concise post-summary block parsed from `cuda_api_sum` CSV reporting `cudaGraphLaunch` calls, eager `cudaLaunchKernel` / `cudaLaunchKernelExC` counts, and top sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`). Automatically flags when `cudaGraphLaunch == 0` while eager kernel launches dominate or when any `cudaDeviceSynchronize` stall occurs.
 6. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles and stream concurrency visually.
+
+### Automated SQLite Budget Gate (`scripts/check_nsys_budget.py`)
+
+Audit any exported Nsight Systems `.sqlite` trace (default-scoped to `dit_step` NVTX ranges, with explicit `--window-start-s`/`--window-end-s` or `--skip-first-nvtx` options) for steady-state regressions:
+
+```bash
+# Enforce 0 hot cudaMalloc/cudaFree, 0 pageable H2D, 0 cudaDeviceSynchronize, 0 live graph instantiations, and active CUDA graphs
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/tela_video.sqlite --skip-first-nvtx 2 --strict
+
+# Save and compare against a timing baseline (fail on >3% wall or GPU time regression)
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/base.sqlite --skip-first-nvtx 2 --save-baseline <scratch>/base.json --strict
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/after.sqlite --skip-first-nvtx 2 --baseline <scratch>/base.json --max-regress-pct 3.0 --strict
+```
+
+### Hard Kernel Concurrency & Arch Invariants
+
+- Never share process-global mutable scratch or static GPU buffers/mailboxes across concurrent CUDA streams (`static-gpu-buffer` / `static-device-mailbox`). Pass caller-owned `Arena`/`Bump` workspace pointers instead.
+- Never compute worklist slot indices via `atomicAdd` independently across multiple CTAs (single-CTA worklist or deterministic rank only), and never use relaxed `atomicAdd` on split-K completion counters (`splitk-relaxed-done`).
+- Gate `ld.relaxed.gpu.global` (`pdl_load_gpu_relaxed_*`) strictly on `defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900` — never emit `LDG.E.STRONG.GPU` L1-bypassing loads on `sm_86`/`sm_89` inside inner MMA loops, and never read mutable inter-kernel buffers via non-coherent `__ldg()` inside PDL-launched kernels (`pdl-noncoherent-ldg`).
 
 ---
 
@@ -202,4 +240,37 @@ python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_bas
 1. Look at `REGS/cap`. At the ceiling? Only fewer live values or wider launch bounds help — re-read the register budget before touching the code.
 2. Not at the ceiling? The spill is usually an out-of-line call (the callee's ABI frame forces a caller-visible slot) or a value that both branches of a hot loop keep live; recomputing it after the barrier is the usual fix.
 3. Confirm with `--arch` on the exact arch and with the corresponding `ncu` capture from §4 — a spill that the gate reports but `ncu` shows no local traffic on your GPU means the row is arch-specific and your card never executes that path.
+
+---
+
+## 6. GPU Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`) & Memory Profiler (`scripts/profile_mem.py`)
+
+### CUDA Compute-Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`)
+
+Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, passes `--fast` to `sanitizer_fast`-labeled tests, runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, and `racecheck` by default (`--full` adds `initcheck --initcheck-address-space all` and `--leak-check full`), supports Windows `CUDA_PATH` fallback, and **fails closed (exit `1`) when `passed == 0`** so an all-skip misconfiguration can never masquerade as green:
+
+```bash
+# Auto-detects build directory or pass an explicit path
+python3 scripts/check_cuda_sanitizers.py --build build
+python3 scripts/check_cuda_sanitizers.py --build build --filter "linear|attn"
+python3 scripts/check_cuda_sanitizers.py --build build --full
+```
+
+### Host RAM, Disk I/O & VRAM Leak Scorecard (`scripts/profile_mem.py`)
+
+Linux `/proc` + cgroup v2 (`systemd-run -p OOMPolicy=continue`) + NVML profiler measuring wall time, peak RSS/PSS/PrivateDirty, swap, cgroup peak, major/minor page faults, disk read/write MB, syscall I/O, FDs/VMAs/threads/orphans, and baseline/peak/delta/leak GPU VRAM across repeated runs, with optional hard RAM (`--ram-cap`) and VRAM (`--vram-leave-mib` / `--vram-balloon` via `build/vram_balloon`) stress caps:
+
+```bash
+# Cold + warm repeat profile with strict 0 MiB VRAM leak and 0 MB swap gates
+python3 scripts/profile_mem.py --repeat 2 --forbid-nonzero --forbid-oom --forbid-orphans \
+  --max-swap-mb 0 --max-vram-leak-mb 0 --warm-max-write-mb 1 -- \
+  ./build/tela render --prompt @<canonical_prompt.txt> --frames 22 -o <scratch>/out.mp4
+
+# Tight host-RAM + VRAM stress profile (Linux cgroup v2 + vram_balloon)
+python3 scripts/profile_mem.py --ram-cap 24G --vram-leave-mib 12288 \
+  --balloon-bin ./build/vram_balloon --json <scratch>/mem.json -- \
+  ./build/tela render --prompt @<canonical_prompt.txt> --frames 22 -o <scratch>/out.mp4
+```
+
+Key flags: `--ram-cap <size>`, `--vram-leave-mib <MiB|GiB>`, `--vram-balloon <size>` (explicit MiB/GiB balloon size to pin), `--balloon-bin <path>` (helper executable path, default `./build/vram_balloon`), `--gpu-index <N>`, `--poll-ms <ms>`, `--repeat <N>`, `--timeout-s <s>`, `--json <path>`, `--quiet-cmd`, `--keep-orphans`, `--forbid-nonzero`, `--forbid-oom`, `--forbid-orphans`, plus numeric pass/fail gates `--max-{wall-s,rss-mb,pss-mb,swap-mb,major-faults,minor-faults,read-mb,write-mb,rchar-mb,wchar-mb,vram-mb,vram-delta-mb,vram-leak-mb,fds,vmas,threads,syscw}` and warm-run gates `--warm-max-{write-mb,wall-s,major-faults,read-mb,rss-mb}`.
 

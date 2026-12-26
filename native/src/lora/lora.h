@@ -261,7 +261,12 @@ struct BranchSlice {
   __nv_bfloat16* y;
 };
 bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept;
-void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
+std::size_t down_packed_bytes(std::span<const Factors> factors, int rows);
+void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                        __nv_bfloat16* mid, cudaStream_t stream);
+void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid, int row_begin, int rows, int width,
+                      std::span<const BranchSlice> slices, cudaStream_t stream);
+void branch_slices(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols, int width,
                    std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream);
 bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                        __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols);

@@ -1,6 +1,7 @@
 #include "serve/internal.h"
 
 #include "core/fetch.h"
+#include "core/perf.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
 
@@ -223,7 +224,7 @@ std::string safe_url_base(const httplib::Request& req) {
 
 std::string read_file_bytes(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
-  if (!in) throw std::runtime_error("cannot read generated output: " + path.string());
+  if (!in) throw std::runtime_error("cannot read generated output: " + parse::utf8_from_path(path));
   return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
@@ -456,12 +457,38 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const bool has_live = static_cast<bool>(s.backend.residency_status);
   const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
   const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
+  nlohmann::json perf_json = {
+      {"strict_fastpath", s.backend.strict_fastpath || perf::strict_fastpath()},
+      {"has_render", false},
+  };
+  if (const auto lp = perf::state().last_emitted()) {
+    nlohmann::json fusions_json = nlohmann::json::object();
+    for (const auto& [name, f] : lp->snapshot.fusions) {
+      if (!f.seen) continue;
+      fusions_json[name] = f.off.reason ? std::format("OFF({})", f.off.reason) : std::string("ON");
+    }
+    nlohmann::json notes_json = nlohmann::json::array();
+    for (const auto& [tag, info] : lp->snapshot.notes) {
+      notes_json.push_back({{"tag", tag}, {"count", info.first}, {"reason", info.second}});
+    }
+    perf_json["has_render"] = true;
+    perf_json["cuda_graph"] = lp->cuda_graph;
+    perf_json["pdl"] = lp->pdl;
+    perf_json["fusions"] = std::move(fusions_json);
+    perf_json["text_evictions"] = lp->snapshot.text_evictions;
+    perf_json["heap_parks"] = lp->snapshot.heap_parks;
+    perf_json["warnings"] = lp->warnings;
+    perf_json["notes"] = std::move(notes_json);
+  }
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
+             {"vram_loaded", s.is_vram_loaded()},
+             {"idle_unload_seconds", s.backend.idle_unload_ms > 0 ? (s.backend.idle_unload_ms / 1000) : 0},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},
+             {"perf", std::move(perf_json)},
              {"residency",
               {{"has_aux_stages", rs.has_aux_stages},
                {"preload_requested", has_live ? rs.preload_requested : s.backend.preload_codecs},
@@ -571,6 +598,45 @@ std::string resolve_ref_json_item(const nlohmann::json& item, const char* field,
   return out;
 }
 
+struct MaskModifiers {
+  bool invert = false;
+  int grow = 0;
+  int feather = 0;
+};
+
+constexpr int k_max_mask_px = 256;
+
+bool try_parse_multipart_mask_mod(std::string_view norm, std::string_view value, MaskModifiers& mods) {
+  if (norm == "mask_invert") {
+    try {
+      mods.invert = parse::toggle("mask_invert", ascii_lower(parse::trim(value)));
+    } catch (const std::exception&) {
+      throw BadRequest("'mask_invert' must be boolean", "mask_invert");
+    }
+    return true;
+  }
+  if (norm == "mask_grow" || norm == "mask_feather") {
+    int px = 0;
+    if (!read_integer(value, px) || px < 0 || px > k_max_mask_px)
+      throw BadRequest("'" + std::string(norm) + "' must be an integer in 0.." + std::to_string(k_max_mask_px),
+                       std::string(norm));
+    if (norm == "mask_grow") mods.grow = px;
+    else mods.feather = px;
+    return true;
+  }
+  return false;
+}
+
+std::string build_mask_suffix(const MaskModifiers& mods, bool has_mask) {
+  std::string suffix;
+  if (mods.invert) suffix += ":invert";
+  if (mods.grow > 0) suffix += ":grow=" + std::to_string(mods.grow);
+  if (mods.feather > 0) suffix += ":feather=" + std::to_string(mods.feather);
+  if (!suffix.empty() && !has_mask)
+    throw BadRequest("mask_invert/mask_grow/mask_feather require 'mask' or 'inpaint_mask'", "inpaint_mask");
+  return suffix;
+}
+
 void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, const MediaResolver& resolver,
                                          std::string& mask_path_out, std::string& mask_suffix_out) {
   const std::pair<const char*, const char*> ref_fields[] = {
@@ -592,9 +658,7 @@ void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, co
     mask_path_out = resolver.resolve_media("mask", j["mask"].get<std::string>(), ".png");
     j.erase("mask");
   }
-  bool mask_invert = false;
-  int mask_grow = 0, mask_feather = 0;
-  constexpr int k_max_mask_px = 256;
+  MaskModifiers mods{};
   const auto parse_mask_px = [&](const char* key) -> int {
     if (!j.contains(key) || j[key].is_null()) return 0;
     const int px = read_json_int_in_range(j[key], key, 0, k_max_mask_px);
@@ -603,22 +667,17 @@ void extract_typed_refs_and_inpaint_mask(nlohmann::json& j, RenderSpec& spec, co
   };
   if (j.contains("mask_invert") && !j["mask_invert"].is_null()) {
     if (!j["mask_invert"].is_boolean()) throw BadRequest("'mask_invert' must be boolean", "mask_invert");
-    mask_invert = j["mask_invert"].get<bool>();
+    mods.invert = j["mask_invert"].get<bool>();
     j.erase("mask_invert");
   }
-  mask_grow = parse_mask_px("mask_grow");
-  mask_feather = parse_mask_px("mask_feather");
-  std::string mask_suffix;
-  if (mask_invert) mask_suffix += ":invert";
-  if (mask_grow > 0) mask_suffix += ":grow=" + std::to_string(mask_grow);
-  if (mask_feather > 0) mask_suffix += ":feather=" + std::to_string(mask_feather);
+  mods.grow = parse_mask_px("mask_grow");
+  mods.feather = parse_mask_px("mask_feather");
 
   const bool has_inpaint_mask = j.contains("inpaint_mask") && !j["inpaint_mask"].is_null();
   const bool has_existing_mask = !mask_path_out.empty();
   if (has_inpaint_mask && has_existing_mask)
     throw BadRequest("cannot pass both 'mask' and 'inpaint_mask'", "inpaint_mask");
-  if (!mask_suffix.empty() && !has_inpaint_mask && !has_existing_mask)
-    throw BadRequest("mask_invert/mask_grow/mask_feather require 'mask' or 'inpaint_mask'", "inpaint_mask");
+  std::string mask_suffix = build_mask_suffix(mods, has_inpaint_mask || has_existing_mask);
 
   if (has_inpaint_mask) {
     if (!j["inpaint_mask"].is_string()) throw BadRequest("'inpaint_mask' must be a string", "inpaint_mask");
@@ -672,12 +731,22 @@ void resolve_json_model(const serve_detail::ServerCore& s, nlohmann::json& j, st
 void preflight_validate_spec(const RenderSpec& spec, const engine::Family* family,
                              const std::optional<engine::ModelSpec>& mspec) {
   const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
-  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs()) {
-    std::vector<std::string> check_opts = spec.options;
+  std::vector<std::string> check_opts = spec.options;
+  if (spec.cfg > 0.0f) check_opts.push_back("cfg=" + std::format("{:g}", spec.cfg));
+  if (!spec.prompt_neg.empty()) check_opts.push_back("prompt-neg=" + spec.prompt_neg);
+  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs())
     check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
-    preflight_validate_options(check_opts, family, sp);
-  } else {
-    preflight_validate_options(spec.options, family, sp);
+  preflight_validate_options(check_opts, family, sp);
+
+  if (family && std::string_view(family->name) == "h3" && !(sp && sp->is_upscaler)) {
+    std::vector<std::string_view> views(check_opts.begin(), check_opts.end());
+    const engine::Options parsed = engine::parse(views);
+    const float eff_cfg = spec.cfg > 0.0f ? spec.cfg : parsed.cfg_scale;
+    const std::string_view eff_prompt_neg = !spec.prompt_neg.empty() ? std::string_view(spec.prompt_neg)
+                                                                     : std::string_view(parsed.prompt_neg);
+    if (eff_cfg > 1.0f && parse::trim(eff_prompt_neg).empty())
+      throw BadRequest("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)", "prompt_neg", 400,
+                       "invalid_value");
   }
 }
 
@@ -685,10 +754,12 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
                            ParsedImageRequest& out) {
   resolve_model_or_default(s, find_multipart_field_ci(req.form.fields, "model"), {}, out.spec.model, out.family, out.mspec);
   std::optional<std::string> size_val, width_val, height_val;
+  MaskModifiers mask_mods{};
   bool has_prompt = false;
   for (const auto& [k, field] : req.form.fields) {
     const std::string norm = ascii_lower(k);
     if (norm == "model" || is_openai_ignored_image_key(norm)) continue;
+    if (try_parse_multipart_mask_mod(norm, field.content, mask_mods)) continue;
     if (norm == "prompt") {
       apply_spec_field(out.spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
@@ -732,6 +803,7 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_multipart_upload_option(out.spec, resolver, k, f.content, f.filename, f.content_type, out.family);
     }
   }
+  out.mask_suffix = build_mask_suffix(mask_mods, !out.mask_path.empty());
 }
 
 void parse_image_json(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
@@ -819,8 +891,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   nlohmann::json data = nlohmann::json::array();
   int out_w = 0, out_h = 0;
 
-  s.active_image_renders.fetch_add(1, std::memory_order_acq_rel);
-  const ScopeGuard image_render_guard{[&] { s.active_image_renders.fetch_sub(1, std::memory_order_acq_rel); }};
+  serve_detail::SyncRenderGuard image_render_guard(s);
   for (int i = 0; i < parsed.count; ++i) {
     if (s.draining.load(std::memory_order_acquire))
       throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
@@ -834,9 +905,10 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     }
     const std::string img_id = next_id(s, "img");
     const fs::path out_path = s.work_dir / (img_id + ext);
-    item_spec.out = out_path.string();
+    item_spec.out = parse::utf8_from_path(out_path);
     auto out_art = std::make_shared<ArtifactFile>(out_path);
     const RenderResult rr = s.backend.render(item_spec, {});
+    image_render_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     out_w = rr.width, out_h = rr.height;
     std::error_code sz_ec;
@@ -850,7 +922,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   }
   for (auto& [img_id, art] : staged) s.store_image_artifact(img_id, std::move(art), ctype);
   const std::string resolved_model = parsed.spec.model.empty() ? s.current_default_model() : parsed.spec.model;
-  send_json(res, 200, {{"created", unix_now()}, {"model", resolved_model}, {"data", std::move(data)},
+  send_json(res, 200, {{"created", s.now_unix()}, {"model", resolved_model}, {"data", std::move(data)},
                        {"background", "opaque"}, {"output_format", parsed.output_format},
                        {"size", std::to_string(out_w) + "x" + std::to_string(out_h)}});
 }
@@ -861,6 +933,8 @@ struct ParsedVideoRequest {
   std::optional<std::string> size_val, width_val, height_val;
   std::string mask_path, mask_suffix;
   std::string response_format = "mp4";
+  std::vector<ShotEntry> shots;
+  bool has_preview = false;
   bool standalone_up = false;
 };
 
@@ -868,14 +942,24 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
                            std::string_view fallback_model, RenderSpec& spec, ParsedVideoRequest& out) {
   resolve_model_or_default(s, find_multipart_field_ci(req.form.fields, "model"), fallback_model, spec.model, out.family,
                            out.mspec);
+  MaskModifiers mask_mods{};
   bool has_prompt = false;
   for (const auto& [k, field] : req.form.fields) {
     const std::string norm = ascii_lower(k);
     if (norm == "model") continue;
     if (norm == "response_format") { out.response_format = ascii_lower(parse::trim(field.content)); continue; }
+    if (try_parse_multipart_mask_mod(norm, field.content, mask_mods)) continue;
     if (norm == "prompt") {
       apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
+    } else if (norm == "shots") {
+      out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
+    } else if (norm == "preview") {
+      const std::string low = ascii_lower(parse::trim(field.content));
+      if (low == "true" || low == "1") spec.preview = "on";
+      else if (low == "false" || low == "0") spec.preview = "off";
+      else spec.preview = validate_http_preview(field.content);
+      out.has_preview = true;
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -902,7 +986,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
     }
   }
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt, true, false);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt || !out.shots.empty(), true, false);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
   for (const auto& [k, f] : req.form.files) {
     const std::string norm = ascii_lower(k);
@@ -914,6 +999,7 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_multipart_upload_option(spec, resolver, k, f.content, f.filename, f.content_type, out.family);
     }
   }
+  out.mask_suffix = build_mask_suffix(mask_mods, !out.mask_path.empty());
 }
 
 void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
@@ -941,10 +1027,28 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     j.erase("input_reference");
   }
+  if (j.contains("shots") && !j["shots"].is_null()) {
+    out.shots = parse_shots_array(j["shots"], SpecPolicy::http_upload, out.family, &resolver);
+    j.erase("shots");
+  }
+  if (j.contains("preview") && !j["preview"].is_null()) {
+    const auto& pv = j["preview"];
+    if (pv.is_boolean()) {
+      spec.preview = pv.get<bool>() ? "on" : "off";
+    } else if (pv.is_string()) {
+      spec.preview = validate_http_preview(pv.get<std::string>());
+    } else {
+      throw BadRequest("'preview' must be a boolean or string", "preview");
+    }
+    out.has_preview = true;
+    j.erase("preview");
+  }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);
   parse_spec_json(j, spec, SpecPolicy::http_upload, out.family, &resolver, false);
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty(), true, true);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty() || !out.shots.empty(),
+                                        true, true);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
 }
 
@@ -982,6 +1086,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       rec->spec.frames = remix_src.frames;
       rec->spec.seconds = remix_src.seconds;
     }
+    if (!parsed.has_preview && !remix_src.preview.empty()) rec->spec.preview = remix_src.preview;
   }
   wire_mask(s, rec->spec, parsed.mask_path, rec->temp_inputs, parsed.family, parsed.mask_suffix, false);
 
@@ -995,6 +1100,17 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
   preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
+  if (!parsed.shots.empty()) {
+    if (!remix_from.empty()) throw BadRequest("shots cannot be combined with remix", "shots");
+    if (!rec->spec.prompt.empty()) throw BadRequest("shots cannot be combined with prompt", "shots");
+    engine::ModelSpec standalone_spec{};
+    standalone_spec.is_upscaler = true;
+    const engine::ModelSpec* eff_sp = parsed.mspec ? &*parsed.mspec : (parsed.standalone_up ? &standalone_spec : nullptr);
+    validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecPolicy::http_upload, parsed.family,
+                           eff_sp);
+    rec->shots = std::move(parsed.shots);
+    rec->family = parsed.family;
+  }
 
   if (!remix_from.empty()) {
     const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1003,7 +1119,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     std::error_code cp_ec;
     fs::copy_file(remix_src.file->path, copied, fs::copy_options::overwrite_existing, cp_ec);
     if (cp_ec) throw std::runtime_error("cannot copy source video for remix: " + cp_ec.message());
-    rec->spec.refs.insert(rec->spec.refs.begin(), copied.string());
+    rec->spec.refs.insert(rec->spec.refs.begin(), parse::utf8_from_path(copied));
   }
 
   const std::string& response_format = parsed.response_format;
@@ -1019,9 +1135,9 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
                         ? rec->spec.size
                         : (rec->spec.width > 0 ? std::to_string(rec->spec.width) + "x" + std::to_string(rec->spec.height)
                                                : std::string(k_default_video_size));
-  rec->created_at = unix_now();
+  rec->created_at = s.now_unix();
   rec->output_path = s.work_dir / (rec->id + (want_latent ? ".safetensors" : ".mp4"));
-  rec->spec.out = rec->output_path.string();
+  rec->spec.out = parse::utf8_from_path(rec->output_path);
 
   const auto reply = s.enqueue_video(rec);
   if (!reply) {
@@ -1068,7 +1184,9 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
     validate_spec_geometry(spec);
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
+    serve_detail::SyncRenderGuard legacy_guard(s);
     const RenderResult rr = s.backend.render(spec, {});
+    legacy_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
@@ -1085,6 +1203,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
+      single_segment_between(p, "/v1/videos/", "/preview") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
@@ -1141,7 +1260,7 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
     const std::string id(*id_sv);
     const auto art = s.find_image_artifact(id);
     if (!art || !art->file) send_json(res, 404, openai_error(404, "image artifact not found: " + id, "id"));
-    else stream_artifact(res, art->file, art->content_type, art->file->path.filename().string());
+    else stream_artifact(res, art->file, art->content_type, parse::utf8_from_path(art->file->path.filename()));
     return;
   }
   if (p == "/v1/videos") { handle_video_list(s, req, res); return; }
@@ -1173,6 +1292,31 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     return;
   }
+  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
+    const std::string id(*id_sv);
+    const auto lookup = s.get_video_preview(id);
+    switch (lookup.status) {
+      case serve_detail::PreviewLookup::Status::ok:
+        res.status = 200;
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("X-Tela-Preview-Step", std::to_string(lookup.frame.step));
+        res.set_header("X-Tela-Preview-Steps", std::to_string(lookup.frame.steps));
+        res.set_header("X-Tela-Preview-Seq", std::to_string(lookup.frame.seq));
+        res.set_content(*lookup.frame.png, "image/png");
+        break;
+      case serve_detail::PreviewLookup::Status::not_found:
+        send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+        break;
+      case serve_detail::PreviewLookup::Status::finished:
+        send_json(res, 404, openai_error(404, "preview is only available while a video job is in_progress", "id",
+                                         "preview_unavailable"));
+        break;
+      case serve_detail::PreviewLookup::Status::not_ready:
+        send_json(res, 404, openai_error(404, "no preview frame available yet", "id", "preview_not_ready"));
+        break;
+    }
+    return;
+  }
   if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/events")) {
     s.handle_video_events(res, *id_sv);
     return;
@@ -1195,7 +1339,7 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
   const std::string& p = req.path;
   if (p == "/free") {
     if (!s.backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
-    const auto [free_mb, total_mb] = s.backend.free_vram();
+    const auto [free_mb, total_mb] = s.free_vram_now();
     send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
     return;
   }
