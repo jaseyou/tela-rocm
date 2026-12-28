@@ -159,8 +159,8 @@ __device__ __forceinline__ std::uint8_t clamp_u8(__half h) {
 
 __global__ __launch_bounds__(k_threads) void pixel_shuffle2x_rgb24_kernel(const uint4* __restrict__ x, int h, int w,
                                                                           std::uint8_t* __restrict__ rgb) {
-  __shared__ alignas(16) std::uint8_t s_row0[k_threads * 6];
-  __shared__ alignas(16) std::uint8_t s_row1[k_threads * 6];
+  alignas(16) __shared__ std::uint8_t s_row0[k_threads * 6];
+  alignas(16) __shared__ std::uint8_t s_row1[k_threads * 6];
   const int bx = int(blockIdx.x) * k_threads;
   const int iy = int(blockIdx.y), b = int(blockIdx.z);
   const int tid = int(threadIdx.x);

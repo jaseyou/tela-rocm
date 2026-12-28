@@ -41,7 +41,7 @@ struct TileCoord {
   std::int32_t n;
 };
 
-// 双缓冲 32 KiB LDS（支持 gfx1201/gfx1100 每 CU 驻留 2 个 CTA = 16 Wave32）
+// 双缓冲 32 KiB LDS（单 CTA 占用 32 KiB LDS，实际每 WGP/CU 驻留数受 VGPR 与 LDS 共同约束）
 // 末尾写回阶段与 16 KiB Wave 私有 BF16x8 缓冲复用同一块共享内存
 union GemmSmem {
   struct {
@@ -176,7 +176,7 @@ gemv_i8_rdna_kernel(const std::int8_t* __restrict__ a_i8, const std::int8_t* __r
                     Gate gate, std::int32_t M, std::int32_t N, std::int32_t K) {
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   constexpr std::int32_t kMaxSmemBytes = 24576;
-  __shared__ alignas(16) std::int8_t s_a[kMaxSmemBytes];
+  alignas(16) __shared__ std::int8_t s_a[kMaxSmemBytes];
 
   const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
   const std::int32_t wave_id = tid >> 5;
@@ -258,7 +258,7 @@ dual_swiglu_gemv_i8_rdna_kernel(const std::int8_t* __restrict__ a_i8, const std:
                                 std::int32_t M, std::int32_t H, std::int32_t K) {
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   constexpr std::int32_t kMaxSmemBytes = 24576;
-  __shared__ alignas(16) std::int8_t s_a[kMaxSmemBytes];
+  alignas(16) __shared__ std::int8_t s_a[kMaxSmemBytes];
 
   const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
   const std::int32_t wave_id = tid >> 5;
@@ -345,7 +345,11 @@ dual_swiglu_gemv_i8_rdna_kernel(const std::int8_t* __restrict__ a_i8, const std:
 //    32 KiB 双缓冲 128-bit 零冲突 LDS + 无分支 2x 展开主循环 + 方向蛇形 L3 调度
 // ---------------------------------------------------------------------------
 template <bool KAligned64, bool IsGate, bool NMajor>
+#if defined(__gfx1201__) || defined(__gfx1200__)
+__global__ void __launch_bounds__(256, 4)
+#else
 __global__ void __launch_bounds__(256, 2)
+#endif
 gemm_i8_wmma_128x128x64_rdna_kernel(const std::int8_t* __restrict__ a_i8, const std::int8_t* __restrict__ b_i8,
                                     const float* __restrict__ a_scale, const float* __restrict__ b_scale,
                                     const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ out_bf16,
@@ -427,7 +431,6 @@ gemm_i8_wmma_128x128x64_rdna_kernel(const std::int8_t* __restrict__ a_i8, const 
            i32x2{b1_0[0], b1_0[1]}, i32x2{b2_0[0], b2_0[1]}, i32x2{b3_0[0], b3_0[1]});
       run8(i32x2{a0_0[2], a0_0[3]}, i32x2{a1_0[2], a1_0[3]}, i32x2{b0_0[2], b0_0[3]},
            i32x2{b1_0[2], b1_0[3]}, i32x2{b2_0[2], b2_0[3]}, i32x2{b3_0[2], b3_0[3]});
-      __builtin_amdgcn_sched_barrier(0);
       const i32x4 a0_1 = *reinterpret_cast<const i32x4*>(&sh.main.sA[kBuf][rA0][c1 ^ swA0]);
       const i32x4 a1_1 = *reinterpret_cast<const i32x4*>(&sh.main.sA[kBuf][rA1][c1 ^ swA1]);
       const i32x4 b0_1 = *reinterpret_cast<const i32x4*>(&sh.main.sB[kBuf][rB0][c1 ^ swB0]);
@@ -438,6 +441,7 @@ gemm_i8_wmma_128x128x64_rdna_kernel(const std::int8_t* __restrict__ a_i8, const 
            i32x2{b1_1[0], b1_1[1]}, i32x2{b2_1[0], b2_1[1]}, i32x2{b3_1[0], b3_1[1]});
       run8(i32x2{a0_1[2], a0_1[3]}, i32x2{a1_1[2], a1_1[3]}, i32x2{b0_1[2], b0_1[3]},
            i32x2{b1_1[2], b1_1[3]}, i32x2{b2_1[2], b2_1[3]}, i32x2{b3_1[2], b3_1[3]});
+      __builtin_amdgcn_sched_barrier(0);
     } else {
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
