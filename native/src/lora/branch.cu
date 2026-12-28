@@ -19,6 +19,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -97,8 +98,8 @@ lora_down_multi_kernel(DownArgs args) {
   const int gid = lane >> 2, t4 = lane & 3;
   const int num_k = (args.K + kBK - 1) / kBK;
 
-  __shared__ alignas(128) std::uint8_t sX[2][kBM * kBK * 2];
-  __shared__ alignas(128) std::uint8_t sA[2][MaxN * kBK * 2];
+  alignas(128) __shared__ std::uint8_t sX[2][kBM * kBK * 2];
+  alignas(128) __shared__ std::uint8_t sA[2][MaxN * kBK * 2];
 
   const std::uint64_t pf = l2::policy<l2::Evict::first>();
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
@@ -747,7 +748,15 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
     }
   }
   if (l.mid_cols == 0) return l;
+#if defined(TELA_ROCM)
+  static const bool allow_fast_tc = []() noexcept {
+    const char* v = std::getenv("TELA_BRANCH_FAST_TC");
+    return v && v[0] == '1';
+  }();
+  l.fast_tc = allow_fast_tc && !has_kron && all_r8;
+#else
   l.fast_tc = !has_kron && all_r8;
+#endif
   if (l.fast_tc) {
     for_each_slice_batch(factors, [&](const Factors* const*, int, int batch_rank) {
       const int strip = fast_strip_rows(rows, batch_rank);
@@ -955,7 +964,27 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
                                  bool gated, int out_cols) {
   const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
   if (l.mid_cols == 0) return 0;
-  return l.fast_tc ? l.mid_bytes : (l.act_bytes + l.mid_bytes + detail::k_blas_ws_bytes);
+  if (l.fast_tc) return l.mid_bytes;
+  std::size_t need = l.act_bytes + l.mid_bytes + detail::k_blas_ws_bytes;
+  // branch_slices() may still invoke run_branch_fast() (which packs sum of ranks across a batch);
+  // ensure scratch covers both the BLAS path and any fast packed slice path.
+  if (!gated && input == linear::Input::plain) {
+    bool has_kron = false, all_r8 = true;
+    for (const Factors& f : factors) {
+      if (!is_active(f)) continue;
+      if (f.kind == AdapterKind::kron) has_kron = true;
+      else if (f.kind == AdapterKind::lora && f.lora.rank % 8 != 0) all_r8 = false;
+    }
+    if (!has_kron && all_r8) {
+      for_each_slice_batch(factors, [&](const Factors* const*, int, int batch_rank) {
+        const int strip = fast_strip_rows(rows, batch_rank);
+        const std::size_t bytes =
+            round_up(std::size_t(strip) * std::size_t(batch_rank) * sizeof(__nv_bfloat16), detail::k_align);
+        need = std::max(need, bytes);
+      });
+    }
+  }
+  return need;
 }
 
 bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept {

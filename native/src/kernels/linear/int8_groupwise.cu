@@ -507,8 +507,8 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
   constexpr int k_bn = 64;
   constexpr int k_threads = 128;
 
-  __shared__ alignas(16) std::int8_t smem_a[2][k_bm * 64];
-  __shared__ alignas(16) std::int8_t smem_b[2][k_bn * 64];
+  alignas(16) __shared__ std::int8_t smem_a[2][k_bm * 64];
+  alignas(16) __shared__ std::int8_t smem_b[2][k_bn * 64];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
