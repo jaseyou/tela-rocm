@@ -322,13 +322,15 @@ Pinned::~Pinned() noexcept {
   }
 }
 
-Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader)
+Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute,
+           PinnedUploader* uploader, bool stage_unpinned_host)
     : pieces_(pieces),
       uploader_(uploader),
       window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
       device_(device),
       compute_(compute),
-      pending_release_(pieces.copies.size(), 0) {
+      pending_release_(pieces.copies.size(), 0),
+      stage_unpinned_host_(stage_unpinned_host) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
@@ -400,6 +402,7 @@ void Ring::upload_piece(int piece) {
         if (!off) throw std::invalid_argument("Ring: source outside mapped file");
         batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, copy.file, *off}});
       } else {
+        if (!copy.host && copy.bytes > 0) throw std::invalid_argument("Ring: null host copy pointer");
         batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, nullptr, 0}});
       }
     }
@@ -407,7 +410,10 @@ void Ring::upload_piece(int piece) {
   } else {
     for (const Copy& copy : copies) {
       if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
-      else {
+      else if (uploader_ && stage_unpinned_host_) {
+        if (!copy.host && copy.bytes > 0) throw std::invalid_argument("Ring: null host copy pointer");
+        uploader_->upload(dst + copy.offset, copy.host, copy.bytes, copy_);
+      } else {
         if (!copy.host && copy.bytes > 0) throw std::invalid_argument("Ring: null host copy pointer");
         CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
       }

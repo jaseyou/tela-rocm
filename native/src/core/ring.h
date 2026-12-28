@@ -317,7 +317,8 @@ class Ring {
     Guard g1_, g0_;
   };
 
-  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
+  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute,
+       PinnedUploader* uploader = nullptr, bool stage_unpinned_host = false);
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
@@ -344,6 +345,7 @@ class Ring {
   std::exception_ptr issue_error_;
   int dev_ = 0;
   bool copy_dirty_ = false;
+  bool stage_unpinned_host_ = false;
   std::unique_ptr<RingFeeder> feeder_;
   void upload_piece(int piece);
   void issue();

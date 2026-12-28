@@ -174,6 +174,7 @@ Heap& Heap::operator=(Heap&& o) noexcept {
     release();
     spill_dir_ = std::move(o.spill_dir_); spill_session_ = std::move(o.spill_session_);
     borrowed_ = std::move(o.borrowed_); uploader_ = std::move(o.uploader_);
+    pageable_stage_uploader_ = std::exchange(o.pageable_stage_uploader_, false);
     base_ = std::exchange(o.base_, 0); reserved_ = std::exchange(o.reserved_, 0);
     mapped_ = std::exchange(o.mapped_, 0); virtual_mapped_ = std::exchange(o.virtual_mapped_, 0);
     used_ = std::exchange(o.used_, 0); granularity_ = std::exchange(o.granularity_, 0);
@@ -263,7 +264,7 @@ void Heap::clear_allocations() noexcept {
   sizes_.clear();
   mapped_ = virtual_mapped_ = used_ = host_reserved_ = 0;
   tail_start_ = host_valid_from_ = k_no_tail;
-  uploader_.reset(); borrowed_.clear(); spill_session_.reset(); host_.reset();
+  uploader_.reset(); pageable_stage_uploader_ = false; borrowed_.clear(); spill_session_.reset(); host_.reset();
   unpin_shadow();
   is_parked_ = host_defer_pin_ = unmapped_since_grow_ = false;
 }
@@ -502,10 +503,35 @@ void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
     unpin_shadow();
     return;
   }
+  if (pageable_stage_uploader_ && uploader_) uploader_->release_staging();
   const bool ok = host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable");
+  if (ok) {
+    host_pin_from_ = from_bytes;
+    host_pin_end_ = end;
+    host_pin_failed_span_ = k_no_tail;
+    if (pageable_stage_uploader_ && borrowed_.empty()) {
+      uploader_.reset();
+      pageable_stage_uploader_ = false;
+    }
+    return;
+  }
+  // Full-tail pin failed: drop any retained partial pin from Pinned::pin() rollback so
+  // host_is_pinned() never misreports an unpinned tail prefix as registered memory.
+  if (host_->is_pinned()) host_->unpin();
   host_pin_from_ = from_bytes;
   host_pin_end_ = end;
-  host_pin_failed_span_ = ok ? k_no_tail : std::min(host_pin_failed_span_, end - from_bytes);
+  host_pin_failed_span_ = std::min(host_pin_failed_span_, end - from_bytes);
+  if (!uploader_) {
+    // Best-effort 2x32 MiB pinned staging pool so RingFeeder can overlap pageable H2D with GPU compute.
+    try {
+      uploader_ = std::make_unique<PinnedUploader>("heap_pageable_stage", std::size_t(32) << 20,
+                                                   PinnedUploader::k_default_threads, true);
+      pageable_stage_uploader_ = true;
+    } catch (const std::exception&) {
+      uploader_.reset();
+      pageable_stage_uploader_ = false;
+    }
+  }
 }
 
 void Heap::unpin_host() noexcept {
@@ -626,14 +652,17 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr
   if (end > virtual_mapped_) reserve_one(sizes_);
   if (file) {
     reserve_one(borrowed_);
-    if (!uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrowed");
+    if (!uploader_ || pageable_stage_uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrowed");
   }
   const bool defer_commit = (file != nullptr) || defer_host_commit;
   const std::size_t pin_from = (defer_commit || host_defer_pin_) ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
   ensure_host(end, pin_from, cur_used, defer_commit ? (file ? pad : std::size_t(0)) : (end - cur_used));
 
   if (file) {
-    if (first_uploader) uploader_ = std::move(first_uploader);
+    if (first_uploader) {
+      uploader_ = std::move(first_uploader);
+      pageable_stage_uploader_ = false;
+    }
     unpin_shadow();
     host_->decommit(offset, bytes);
     insert_borrowed(offset, bytes, std::move(file), file_offset);
@@ -735,9 +764,12 @@ void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<c
   if (file_offset > file->size() || bytes > file->size() - file_offset)
     throw std::out_of_range("Heap::borrow_range: file range past EOF");
   std::unique_ptr<PinnedUploader> first_uploader;
-  if (!uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrow");
+  if (!uploader_ || pageable_stage_uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrow");
   insert_borrowed(offset, bytes, std::move(file), file_offset);
-  if (first_uploader) uploader_ = std::move(first_uploader);
+  if (first_uploader) {
+    uploader_ = std::move(first_uploader);
+    pageable_stage_uploader_ = false;
+  }
   unpin_shadow();
   if (host_) host_->decommit(offset, bytes);
 }
@@ -773,7 +805,10 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
   }
   SpillSession& session = ensure_spill_session(unborrowed_bytes);
   ensure_host(limit, k_no_tail);
-  if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill");
+  if (pageable_stage_uploader_ && uploader_) uploader_->release_staging();
+  std::unique_ptr<PinnedUploader> spill_uploader;
+  if (!uploader_ || pageable_stage_uploader_) spill_uploader = std::make_unique<PinnedUploader>("heap_spill");
+  PinnedUploader& active_uploader = spill_uploader ? *spill_uploader : *uploader_;
   const auto* base_dev = static_cast<const std::byte*>(src_dev);
   struct StagedSpan {
     std::size_t abs_off;
@@ -782,12 +817,16 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
   std::vector<StagedSpan> staged;
   staged.reserve(unborrowed.size());
   for (const auto& [rel_off, span_bytes] : unborrowed) {
-    SpillRange spilled = session.write_device(base_dev + rel_off, span_bytes, stream, *uploader_);
+    SpillRange spilled = session.write_device(base_dev + rel_off, span_bytes, stream, active_uploader);
     staged.push_back({offset + rel_off, std::move(spilled)});
   }
   borrowed_.reserve(borrowed_.size() + staged.size());
   for (StagedSpan& s : staged) {
     insert_borrowed(s.abs_off, s.range.bytes, std::move(s.range.file), s.range.file_offset, true);
+  }
+  if (spill_uploader) {
+    uploader_ = std::move(spill_uploader);
+    pageable_stage_uploader_ = false;
   }
   if (!staged.empty()) unpin_shadow();
   if (host_) host_->decommit(offset, bytes);
@@ -980,7 +1019,12 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     }
   }
   is_parked_ = (mapped_ == 0 && used_ > 0);
-  if (uploader_ && (is_parked_ || mapped_ >= used_ || pin == HostPin::unpinned)) uploader_->release_staging();
+  if (mapped_ >= used_ && pageable_stage_uploader_ && borrowed_.empty()) {
+    uploader_.reset();
+    pageable_stage_uploader_ = false;
+  } else if (uploader_ && (is_parked_ || mapped_ >= used_ || pin == HostPin::unpinned)) {
+    uploader_->release_staging();
+  }
 }
 
 void Heap::park(cudaStream_t stream, HostPin pin) { set_resident(0, stream, pin); }

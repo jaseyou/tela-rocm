@@ -53,7 +53,8 @@ class PinnedUploader {
 
   explicit PinnedUploader(const char* note_tag = "uploader_unpinned",
                           std::size_t slot_bytes = k_default_slot_bytes,
-                          int threads = k_default_threads);
+                          int threads = k_default_threads,
+                          bool allow_slot_stepdown = false);
   ~PinnedUploader() noexcept;
   PinnedUploader(const PinnedUploader&) = delete;
   PinnedUploader& operator=(const PinnedUploader&) = delete;
@@ -119,7 +120,9 @@ class PinnedUploader {
   void release() noexcept;
 
   std::string note_tag_;
+  std::size_t requested_slot_bytes_ = k_default_slot_bytes;
   std::size_t slot_bytes_ = k_default_slot_bytes;
+  bool allow_slot_stepdown_ = false;
   int threads_ = k_default_threads;
   std::unique_ptr<Pinned> buf_[2];
   gpu::Event done_[2];

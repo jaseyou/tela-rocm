@@ -515,8 +515,15 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * pieces_per_block;
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
-    PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
+    // Only engage pageable staging when the main weight heap tail is unpinned; keep direct registered H2D
+    // when model.heap is pinned so large pinned base blocks are not bounced through a 32 MiB CPU staging pool.
+    const bool heap_unpinned = model.heap.used() > model.heap.mapped() && !model.heap.host_is_pinned();
+    PinnedUploader* ring_up = model.heap.stream_uploader()          ? model.heap.stream_uploader()
+                            : model.branch_heap.stream_uploader()   ? model.branch_heap.stream_uploader()
+                            : heap_unpinned                         ? model.heap.staging_uploader()
+                                                                    : nullptr;
+    const bool stage_unpinned = ring_up != nullptr && heap_unpinned;
+    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up, stage_unpinned);
     ring->prefetch();
   }
   gpu::PaceWindow pace_window;

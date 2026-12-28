@@ -84,7 +84,8 @@ class Heap {
   std::size_t borrowed_bytes() const noexcept;
   std::size_t spill_bytes() const noexcept;
   std::size_t host_shadow_bytes() const noexcept;
-  PinnedUploader* stream_uploader() const noexcept { return uploader_.get(); }
+  PinnedUploader* stream_uploader() const noexcept { return pageable_stage_uploader_ ? nullptr : uploader_.get(); }
+  PinnedUploader* staging_uploader() const noexcept { return uploader_.get(); }
   void reserve_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
   void pin_host_tail(std::size_t from_bytes);
   void unpin_host() noexcept;
@@ -125,6 +126,7 @@ class Heap {
   std::shared_ptr<SpillSession> spill_session_;
   std::vector<Borrowed> borrowed_;
   std::unique_ptr<PinnedUploader> uploader_;
+  bool pageable_stage_uploader_ = false;
   void insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
                        std::size_t file_offset, bool is_spill = false);
   std::vector<Copy> sources(std::size_t offset, std::size_t bytes) const;
