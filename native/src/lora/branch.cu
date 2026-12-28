@@ -955,7 +955,27 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
                                  bool gated, int out_cols) {
   const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
   if (l.mid_cols == 0) return 0;
-  return l.fast_tc ? l.mid_bytes : (l.act_bytes + l.mid_bytes + detail::k_blas_ws_bytes);
+  if (l.fast_tc) return l.mid_bytes;
+  std::size_t need = l.act_bytes + l.mid_bytes + detail::k_blas_ws_bytes;
+  // branch_slices() may still invoke run_branch_fast() (which packs sum of ranks across a batch);
+  // ensure scratch covers both the BLAS path and any fast packed slice path.
+  if (!gated && input == linear::Input::plain) {
+    bool has_kron = false, all_r8 = true;
+    for (const Factors& f : factors) {
+      if (!is_active(f)) continue;
+      if (f.kind == AdapterKind::kron) has_kron = true;
+      else if (f.kind == AdapterKind::lora && f.lora.rank % 8 != 0) all_r8 = false;
+    }
+    if (!has_kron && all_r8) {
+      for_each_slice_batch(factors, [&](const Factors* const*, int, int batch_rank) {
+        const int strip = fast_strip_rows(rows, batch_rank);
+        const std::size_t bytes =
+            round_up(std::size_t(strip) * std::size_t(batch_rank) * sizeof(__nv_bfloat16), detail::k_align);
+        need = std::max(need, bytes);
+      });
+    }
+  }
+  return need;
 }
 
 bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept {

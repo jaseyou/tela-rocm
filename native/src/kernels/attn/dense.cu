@@ -255,10 +255,12 @@ __device__ __forceinline__ void scores_ex2_pack_f16(uint32_t kt, const float2* k
       mma_s8(s, qa[2 * kp + 1], b[2], b[3]);
     }
     const float4 kq = *reinterpret_cast<const float4*>(ks + nt * 8 + c);
-    const float v0 = ex2(fmaf(fmaf(s32_to_f32_biased(s[0]), kq.x, kq.y), qs[0], ref0));
-    const float v1 = ex2(fmaf(fmaf(s32_to_f32_biased(s[1]), kq.z, kq.w), qs[0], ref0));
-    const float v2 = ex2(fmaf(fmaf(s32_to_f32_biased(s[2]), kq.x, kq.y), qs[1], ref1));
-    const float v3 = ex2(fmaf(fmaf(s32_to_f32_biased(s[3]), kq.z, kq.w), qs[1], ref1));
+    const bool pad0 = (kq.x == 0.f && kq.y < 0.f);
+    const bool pad1 = (kq.z == 0.f && kq.w < 0.f);
+    const float v0 = pad0 ? 0.f : ex2(fmaf(fmaf(s32_to_f32_biased(s[0]), kq.x, kq.y), qs[0], ref0));
+    const float v1 = pad1 ? 0.f : ex2(fmaf(fmaf(s32_to_f32_biased(s[1]), kq.z, kq.w), qs[0], ref0));
+    const float v2 = pad0 ? 0.f : ex2(fmaf(fmaf(s32_to_f32_biased(s[2]), kq.x, kq.y), qs[1], ref1));
+    const float v3 = pad1 ? 0.f : ex2(fmaf(fmaf(s32_to_f32_biased(s[3]), kq.z, kq.w), qs[1], ref1));
     sum[0] += v0 + v1;
     sum[1] += v2 + v3;
     const int kk = nt >> 1, off = (nt & 1) << 1;
@@ -292,7 +294,8 @@ __device__ __forceinline__ void scores_track_max(uint32_t kt, const float2* ks, 
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 1));
-    top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2)) * qs[r];
+    const float raw_top = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2));
+    top[r] = (raw_top <= -1e38f) ? -3e38f : (raw_top * qs[r]);
     up[r] = top[r] > m[r];
   }
   if (__any_sync(0xffffffffu, up[0] || up[1])) apply_max_rescale(top, up, m, l, o);
@@ -703,10 +706,10 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
       const float2 k1s = sm.k.ks[1 * 16 + k_hi * 8 + i];
       const float2 k2s = sm.k.ks[2 * 16 + k_hi * 8 + i];
       const float2 k3s = sm.k.ks[3 * 16 + k_hi * 8 + i];
-      sc0[i] = fmaf(__int_as_float(int(unsigned(a0[i]) + 0x4B400000u)), k0s.x, k0s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc0[i]);
-      sc1[i] = fmaf(__int_as_float(int(unsigned(a1[i]) + 0x4B400000u)), k1s.x, k1s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc1[i]);
-      sc2[i] = fmaf(__int_as_float(int(unsigned(a2[i]) + 0x4B400000u)), k2s.x, k2s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc2[i]);
-      sc3[i] = fmaf(__int_as_float(int(unsigned(a3[i]) + 0x4B400000u)), k3s.x, k3s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc3[i]);
+      sc0[i] = (k0s.x == 0.f && k0s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a0[i]) + 0x4B400000u)), k0s.x, k0s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc0[i]);
+      sc1[i] = (k1s.x == 0.f && k1s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a1[i]) + 0x4B400000u)), k1s.x, k1s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc1[i]);
+      sc2[i] = (k2s.x == 0.f && k2s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a2[i]) + 0x4B400000u)), k2s.x, k2s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc2[i]);
+      sc3[i] = (k3s.x == 0.f && k3s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a3[i]) + 0x4B400000u)), k3s.x, k3s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc3[i]);
     }
 #else
     rocm_int8v a0 = {0,0,0,0,0,0,0,0}, a1 = {0,0,0,0,0,0,0,0}, a2 = {0,0,0,0,0,0,0,0}, a3 = {0,0,0,0,0,0,0,0};
@@ -727,10 +730,10 @@ __global__ void __launch_bounds__(256, 3) attend_dense_rocm_gfx12(const Params p
       const float2 k1s = sm.k.ks[1 * 16 + 2 * i + k_hi];
       const float2 k2s = sm.k.ks[2 * 16 + 2 * i + k_hi];
       const float2 k3s = sm.k.ks[3 * 16 + 2 * i + k_hi];
-      sc0[i] = fmaf(__int_as_float(int(unsigned(a0[i]) + 0x4B400000u)), k0s.x, k0s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc0[i]);
-      sc1[i] = fmaf(__int_as_float(int(unsigned(a1[i]) + 0x4B400000u)), k1s.x, k1s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc1[i]);
-      sc2[i] = fmaf(__int_as_float(int(unsigned(a2[i]) + 0x4B400000u)), k2s.x, k2s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc2[i]);
-      sc3[i] = fmaf(__int_as_float(int(unsigned(a3[i]) + 0x4B400000u)), k3s.x, k3s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc3[i]);
+      sc0[i] = (k0s.x == 0.f && k0s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a0[i]) + 0x4B400000u)), k0s.x, k0s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc0[i]);
+      sc1[i] = (k1s.x == 0.f && k1s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a1[i]) + 0x4B400000u)), k1s.x, k1s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc1[i]);
+      sc2[i] = (k2s.x == 0.f && k2s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a2[i]) + 0x4B400000u)), k2s.x, k2s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc2[i]);
+      sc3[i] = (k3s.x == 0.f && k3s.y < 0.f) ? -3e38f : fmaf(__int_as_float(int(unsigned(a3[i]) + 0x4B400000u)), k3s.x, k3s.y) * q_sc; tile_max = rocm_dense_fmax(tile_max, sc3[i]);
     }
 #endif
     tile_max = rocm_dense_fmax(tile_max, __shfl_xor(tile_max, 16));
